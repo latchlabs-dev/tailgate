@@ -67,7 +67,7 @@
       },
       "derper_build": {
         "module": "tailscale.com/cmd/derper@v1.102.5",
-        "go_version": "1.27.1"
+        "go_version": "1.27.4"
       }
     },
     "nginx": {

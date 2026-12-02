@@ -41,7 +41,7 @@ central mode replaces it and never falls back to local grants.
   bridge with a /29 subnet and fixed private addresses. Do not attach other clients
   or services to the transit bridge. No published host ports.
 - Verified binaries and digest-pinned image prepared by `tools/gateway_image.py`.
-  No runtime package downloads. Go 1.27.1, standard library only.
+  No runtime package downloads. Go 1.27.4, standard library only.
 
 The service owns INPUT/FORWARD/OUTPUT filter policy **inside its container only**.
 It preserves Docker's embedded-DNS NAT and replaces only its `TG_GATEWAY` NAT

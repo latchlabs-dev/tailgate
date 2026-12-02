@@ -12,7 +12,7 @@ DNS distinguishes private MagicDNS resolution inside the client from default ups
 
 ## Local preview
 
-Build with the existing locked Go 1.27.1 toolchain. No package installation, frontend build, remote fonts, analytics or CDN assets are needed.
+Build with the existing locked Go 1.27.4 toolchain. No package installation, frontend build, remote fonts, analytics or CDN assets are needed.
 
 ```sh
 python3 tools/build-admin.py --platform darwin_arm64 --output .cache/darwin_arm64/tailgate-admin

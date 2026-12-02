@@ -10,7 +10,7 @@
 | DERP and Linux clients | Tailscale 1.102.5, published 2026-09-29 | [source](https://github.com/tailscale/tailscale/tree/v1.102.5), [packages](https://pkgs.tailscale.com/stable/) |
 | DNS-01 ACME client | lego 5.5.2, published 2026-09-23 | [release](https://github.com/go-acme/lego/releases/tag/v5.5.2), [Google DNS](https://go-acme.github.io/lego/dns/gcloud/) |
 | Proxy | Maintained host Nginx; exact package recorded by deployment | [proxy directives](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) |
-| Build toolchain | Go 1.27.1 | [Go release history](https://go.dev/doc/devel/release) |
+| Build toolchain | Go 1.27.4 | [Go release history](https://go.dev/doc/devel/release) |
 
 Headscale/Tailscale code uses BSD-3-Clause, lego uses MIT, Nginx BSD-2-Clause. Distribution of built artifacts must retain each project's notices. Existing official macOS/Windows GUI clients have different open-source boundaries; [Tailscale's open-source inventory](https://tailscale.com/opensource) is authoritative.
 
