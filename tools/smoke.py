@@ -75,7 +75,7 @@ def run(binary):
                     if any(u['name']=='smoke-user' for u in recovered):break
                 except RuntimeError:time.sleep(.1)
             else:raise RuntimeError('Restored controller identity not recovered')
-            result={'headscale_version':'0.29.4','configtest':'passed','health':'passed',
+            result={'headscale_version':cli('version').split()[2].removeprefix('v'),'configtest':'passed','health':'passed',
                     'policy_check':'passed','metrics':'passed','user_lifecycle':'passed',
                     'sqlite_integrity':'ok','restored_identity':'passed',
                     'public_activation':False,'client_enrollment':'not tested by this smoke check'}

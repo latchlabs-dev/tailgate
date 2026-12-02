@@ -50,7 +50,7 @@ deployment repository stages and verifies this proxy fragment alongside the page
 
 This requires Nginx's HTTP substitution module. It changes presentation outside
 the upstream binary, so no Headscale fork is maintained. Replacements are tied
-to the locked 0.29.4 templates; an upstream upgrade must review those templates
+to the locked 0.29.7 templates; an upstream upgrade must review those templates
 and rerun integration and browser checks. The original inline logo is hidden by
 CSS, while its class and the upstream CSRF field name remain in HTML source.
 Never globally replace the word Headscale: it can occur in a real device name

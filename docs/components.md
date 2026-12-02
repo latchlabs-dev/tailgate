@@ -4,7 +4,7 @@
 
 ## Controller, policy, DNS and enrollment
 
-Headscale 0.29.4 runs as an unprivileged systemd service. Linux ARM64 and AMD64 binaries are locked. It uses SQLite/WAL, private loopback HTTP/metrics/gRPC, a restricted local administrative socket, explicit policy, automatic device DNS, a watched A/AAAA record file, and a company relay map. Ninety-day human node expiry is the proposed baseline; tags remain non-expiring and require lifecycle review.
+Headscale 0.29.7 runs as an unprivileged systemd service. Linux ARM64 and AMD64 binaries are locked. It uses SQLite/WAL, private loopback HTTP/metrics/gRPC, a restricted local administrative socket, explicit policy, automatic device DNS, a watched A/AAAA record file, and a company relay map. Ninety-day human node expiry is the proposed baseline; tags remain non-expiring and require lifecycle review.
 
 Google is the initial OIDC adapter. Systemd `LoadCredential` supplies `oidc_client_secret`; the controller reads `${CREDENTIALS_DIRECTORY}/oidc_client_secret`. Require verified email, explicit domain/user filters, PKCE S256 and strict provider availability at startup. Google groups do not become policy groups automatically. Workload enrollment uses short-lived, narrowly tagged upstream pre-authentication keys; neither keys nor the local administrator socket should be exposed publicly.
 

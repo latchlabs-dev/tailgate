@@ -33,7 +33,7 @@ Supply a separately generated administrator login token of at least 32 character
   --config-file /private/path/headscale.json
 ```
 
-Defaults to read-only connected mode. Add `--allow-device-changes` only when intentionally enabling rename, expire and remove. The UI requires the current device name as confirmation before expiring/removing. Headscale remains authoritative and can reject an operation. The adapter is qualified against **Headscale 0.29.4**; do not assume other API versions are interchangeable.
+Defaults to read-only connected mode. Add `--allow-device-changes` only when intentionally enabling rename, expire and remove. The UI requires the current device name as confirmation before expiring/removing. Headscale remains authoritative and can reject an operation. The adapter is qualified against **Headscale 0.29.7**; do not assume other API versions are interchangeable.
 
 The config reader supports the renderer's **JSON** configuration, not arbitrary YAML. It projects only DNS, control URL, relay-map source and file-backed policy information. The config and its policy/record files must be readable by the process. Missing configuration is shown as unavailable. Config changes are displayed on refresh; this UI does not apply or reload them. REST does not expose client hardware or OS/version in this pinned node representation. Configure the optional device metadata collector below to display these fields for live devices.
 
@@ -185,7 +185,7 @@ Workflow tests use a fake authoritative Headscale adapter that enforces staged t
 
 The Node check executes the shipped JavaScript with a minimal DOM and controlled fetch responses. It covers logout while a snapshot is pending, clearing on 401, and stale login/mutation results. It uses only built-in Node modules and no packages. This deterministic lifecycle regression complements actual browser testing; it does not reproduce browser cookie handling, rendering or Google sign-in.
 
-Design references: [Tailscale machine filtering](https://tailscale.com/docs/features/access-control/device-management/how-to/filter), [Headscale API](https://headscale.net/0.29.1/ref/api/), [pinned API schema](https://github.com/juanfont/headscale/blob/v0.29.4/gen/openapiv2/headscale/v1/headscale.swagger.json). No Tailscale UI source/assets or Headplane code is incorporated.
+Design references: [Tailscale machine filtering](https://tailscale.com/docs/features/access-control/device-management/how-to/filter), [Headscale API](https://headscale.net/0.29.1/ref/api/), [pinned API schema](https://github.com/juanfont/headscale/blob/v0.29.7/gen/openapiv2/headscale/v1/headscale.swagger.json). No Tailscale UI source/assets or Headplane code is incorporated.
 
 ### Google sign-in error references
 
@@ -250,7 +250,7 @@ The Services tab lists named catalog entries and endpoints already present in th
 
 Manage access selects people and offers a separate review/apply step. Permissions bind to an opaque identifier derived from the verified Google subject, never an email or device ID. A grant applies to all of that person’s approved devices, including devices approved later; enrollment remains a separate requirement. Deselecting a person revokes that endpoint across their devices and overrides older company automatic-access settings. The Users page and recipient names open a permission detail view. Workload grants and unrelated endpoints are retained. Enforcement still uses exact, unclaimable device tags internally. Blocked or read-only workflows hide mutation controls. Services describe approved endpoints, not discovered listeners or application health.
 
-Headscale 0.29.4 deliberately removes tags on user reauthentication without requested tags ([upstream behavior](https://headscale.net/0.29.4/ref/tags/#convert-from-tagged-to-personal-node)). The periodic reconciler restores an existing tag only for a device still in the approved plan whose machine fingerprint, original Google subject/user/email, unexpired device and approval, and absent foreign tags match. Excluded devices, revoked company requests, workloads and changed identities are not repaired. The approval expiry is retained.
+Headscale 0.29.7 deliberately removes tags on user reauthentication without requested tags ([upstream behavior](https://headscale.net/0.29.7/ref/tags/#convert-from-tagged-to-personal-node)). The periodic reconciler restores an existing tag only for a device still in the approved plan whose machine fingerprint, original Google subject/user/email, unexpired device and approval, and absent foreign tags match. Excluded devices, revoked company requests, workloads and changed identities are not repaired. The approval expiry is retained.
 
 Repair validates the projected complete plan and existing policy, persists a pending transaction before writes, rechecks identity before each mutation, and verifies authoritative readback. Success changes no grants and increments the revision to invalidate stale proposals. Failure/interruption still fails closed. The pinned native test models reauthentication only in stopped disposable SQLite state and verifies repair via the real API.
 

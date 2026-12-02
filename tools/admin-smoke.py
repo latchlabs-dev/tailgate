@@ -21,7 +21,8 @@ from tailgate import ROOT, read_json, render
 def run(headscale, admin):
     headscale=Path(headscale).resolve();admin=Path(admin).resolve()
     target=platform.system().lower()+'_'+{'aarch64':'arm64','arm64':'arm64','x86_64':'amd64'}.get(platform.machine(),'unsupported')
-    expected=read_json(ROOT/'versions.lock.json')['components']['headscale']['artifacts'][target]['sha256']
+    lock=read_json(ROOT/'versions.lock.json')['components']['headscale']
+    expected=lock['artifacts'][target]['sha256']
     if hashlib.sha256(headscale.read_bytes()).hexdigest()!=expected:raise ValueError('Native Headscale differs from the locked artifact')
     processes=[]
     with tempfile.TemporaryDirectory(prefix='tailgate-admin-test-') as d:
@@ -95,7 +96,7 @@ def run(headscale, admin):
             request(route+'delete',{'confirmation':'renamed-device'})
             assert request('/api/snapshot')['nodes']==[]
             request('/api/logout',{});request('/api/snapshot',expected=401)
-            result={'headscale_version':'0.29.4','device_metadata':'passed','authenticated_inventory':'passed','credential_projection':'passed',
+            result={'headscale_version':lock['version'],'device_metadata':'passed','authenticated_inventory':'passed','credential_projection':'passed',
                     'policy_dns_display':'passed','csrf_rejection':'passed','destructive_confirmation':'passed',
                     'rename':'passed','expire':'passed','remove':'passed','session_revocation':'passed',
                     'company_state_used':False,'google_login_tested':False,'public_activation':False}

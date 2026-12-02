@@ -2,7 +2,7 @@
 import re
 
 
-# Presentation contract for the pinned upstream 0.29.4 HTML. Keep replacements
+# Presentation contract for the pinned upstream 0.29.7 HTML. Keep replacements
 # specific to markup; never replace "headscale" globally because it is also the
 # CSRF field/cookie name and may be present in a legitimate device/user name.
 UPSTREAM_MAIN = '<main class="md-typeset" style="max-width: min(800px, 90vw); width: 100%;">'
