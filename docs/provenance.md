@@ -7,7 +7,7 @@
 | Component | Baseline | Primary source |
 | --- | --- | --- |
 | Headscale | 0.29.7, published 2026-10-30 | [release](https://github.com/juanfont/headscale/releases/tag/v0.29.7), [configuration](https://github.com/juanfont/headscale/blob/v0.29.7/config-example.yaml) |
-| DERP and Linux clients | Tailscale 1.102.5, published 2026-09-29 | [source](https://github.com/tailscale/tailscale/tree/v1.102.5), [packages](https://pkgs.tailscale.com/stable/) |
+| DERP and Linux clients | Tailscale 1.104.7, published 2026-11-12 | [source](https://github.com/tailscale/tailscale/tree/v1.104.7), [packages](https://pkgs.tailscale.com/stable/) |
 | DNS-01 ACME client | lego 5.5.2, published 2026-09-23 | [release](https://github.com/go-acme/lego/releases/tag/v5.5.2), [Google DNS](https://go-acme.github.io/lego/dns/gcloud/) |
 | Proxy | Maintained host Nginx; exact package recorded by deployment | [proxy directives](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) |
 | Build toolchain | Go 1.27.4 | [Go release history](https://go.dev/doc/devel/release) |

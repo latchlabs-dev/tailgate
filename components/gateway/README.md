@@ -65,7 +65,7 @@ routes while `--accept-routes=false`. That warning is expected: unrelated subnet
 routers must not disable bridge access, and their routes remain unaccepted. All
 other messages, including unknown warnings or failures accompanying this warning,
 still close the gate. Recheck the exact exception when upgrading the official
-client ([upstream warning](https://github.com/tailscale/tailscale/blob/v1.102.5/health/healthmsg/healthmsg.go)).
+client ([upstream warning](https://github.com/tailscale/tailscale/blob/v1.104.7/health/healthmsg/healthmsg.go)).
 It refreshes device ownership from local client status every second; a failed
 status command times out after three seconds and exits closed. Revocation is
 subject to the control plane delivering the new identity/policy state. As with
@@ -177,5 +177,5 @@ suite. Lab state/secrets are temporary and cleanup is restricted to owned resour
 Upstream references: [netfilter modes](https://tailscale.com/docs/reference/netfilter-modes),
 [subnet routers](https://tailscale.com/docs/features/subnet-routers),
 [local Quad100](https://tailscale.com/docs/reference/quad100),
-[pinned identity status schema](https://github.com/tailscale/tailscale/blob/v1.102.5/ipn/ipnstate/ipnstate.go),
+[pinned identity status schema](https://github.com/tailscale/tailscale/blob/v1.104.7/ipn/ipnstate/ipnstate.go),
 [tailnet policy syntax](https://tailscale.com/docs/reference/syntax/policy-file).

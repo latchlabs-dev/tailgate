@@ -334,7 +334,7 @@ def run(artifacts):
                 if h['Privileged'] or h['NetworkMode']=='host' or h['PidMode']=='host' or h.get('PortBindings'):raise AssertionError('Host isolation violation')
                 if not h['ReadonlyRootfs'] or 'ALL' not in h['CapDrop']:raise AssertionError('Missing confinement')
             return {'company_state_used':False,'hosted_control':'disposable Headscale surrogate, not hosted vendor API',
-                    'official_clients':'1.102.5','separate_pools':True,'ipv4_tcp_udp_snat':'passed','both_acl_boundaries':'passed',
+                    'official_clients':lock['components']['tailscale']['version'],'separate_pools':True,'ipv4_tcp_udp_snat':'passed','both_acl_boundaries':'passed',
                     'dns_udp_tcp':'passed','dns_scope_and_aaaa':'passed','grant_revocation':'passed',
                     'gateway_user_allowlist_with_wildcard_hosted_acl':'passed','empty_allowlist_denies_tcp_udp_dns':'passed',
                     'unrelated_subnet_router_warning':'passed',

@@ -1,4 +1,4 @@
 module example.com/relay-build
 
 go 1.27.4
-require tailscale.com v1.102.5
+require tailscale.com v1.104.7

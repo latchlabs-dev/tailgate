@@ -49,7 +49,7 @@ func validLogin(s string) bool {
 	return true
 }
 
-// The pinned Tailscale 1.102.5 client reports this informational warning because
+// The pinned Tailscale 1.104.7 client reports this informational warning because
 // we intentionally disable route acceptance. Other subnet routers do not make
 // its authenticated peer identities unhealthy. Match only the exact upstream
 // health/healthmsg.WarnAcceptRoutesOff text; unknown/changed warnings stay closed.

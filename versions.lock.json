@@ -49,24 +49,24 @@
       }
     },
     "tailscale": {
-      "version": "1.102.5",
-      "published_at": "2026-09-29T18:47:23Z",
-      "source": "https://github.com/tailscale/tailscale/tree/v1.102.5",
+      "version": "1.104.7",
+      "published_at": "2026-11-12T22:56:51Z",
+      "source": "https://github.com/tailscale/tailscale/tree/v1.104.7",
       "license": "BSD-3-Clause",
       "artifacts": {
         "linux_arm64": {
-          "url": "https://pkgs.tailscale.com/stable/tailscale_1.102.5_arm64.tgz",
-          "sha256": "60d60109e33d097318c66adc1f1b4e78e528fa1c0357e8bfe82af99f21a18b89",
+          "url": "https://pkgs.tailscale.com/stable/tailscale_1.104.7_arm64.tgz",
+          "sha256": "d6bed2720310b328b861f943d7b4016c5358a9bad60575eb51e8143b79068484",
           "format": "tar.gz"
         },
         "linux_amd64": {
-          "url": "https://pkgs.tailscale.com/stable/tailscale_1.102.5_amd64.tgz",
-          "sha256": "65e6d7f19ad7e1c87d20c2a21e92f38a96795cb897af54b04536590e1c148d12",
+          "url": "https://pkgs.tailscale.com/stable/tailscale_1.104.7_amd64.tgz",
+          "sha256": "e56693ff74a64f2591b7e819c280635a100aae1ddfb0ef058fcd052b7cd8d16c",
           "format": "tar.gz"
         }
       },
       "derper_build": {
-        "module": "tailscale.com/cmd/derper@v1.102.5",
+        "module": "tailscale.com/cmd/derper@v1.104.7",
         "go_version": "1.27.4"
       }
     },

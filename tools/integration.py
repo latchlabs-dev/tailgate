@@ -396,7 +396,7 @@ location / { proxy_pass http://'''+ctrl+''':8089; }
             cli('--force','nodes','delete','--identifier',str(node['id']));time.sleep(1)
             try:request('alice');raise AssertionError('Deleted node remained reachable')
             except OSError:pass
-            result={'versions':{'headscale':lock['components']['headscale']['version'],'clients':'1.102.5','nginx':nginx},
+            result={'versions':{'headscale':lock['components']['headscale']['version'],'clients':lock['components']['tailscale']['version'],'nginx':nginx},
                     'tls_proxy_and_control_upgrade':'passed','official_client_enrollment':3,
                     'tailgate_signin_errors':'passed','signin_error_statuses':len(public_site.enrollment.ERRORS),
                     'auth_redirect_cookie_and_confirmation':'passed','protocol_error_passthrough':'passed',
