@@ -128,7 +128,11 @@ class SafetyContract(unittest.TestCase):
             with self.assertRaises(ValueError): tailgate.render(self.spec, d)
 
     def test_corrupt_upstream_download_never_becomes_executable(self):
-        with tempfile.TemporaryDirectory() as d, patch.object(tailgate.urllib.request,'urlopen',return_value=io.BytesIO(b'corrupt')):
+        lock = tailgate.read_json(ROOT / 'versions.lock.json')
+        lock['components']['headscale']['published_at'] = '2000-01-01T00:00:00Z'
+        with tempfile.TemporaryDirectory() as d, patch.object(
+            tailgate, 'read_json', return_value=lock
+        ), patch.object(tailgate.urllib.request, 'urlopen', return_value=io.BytesIO(b'corrupt')):
             with self.assertRaisesRegex(ValueError,'checksum mismatch'):
                 tailgate.fetch('headscale','linux_arm64',d)
             self.assertFalse((Path(d)/'headscale').exists())
