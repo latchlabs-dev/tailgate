@@ -100,15 +100,22 @@ func (w *workflow) sshAccessProjected(plan accessPlan, nodes []approvalNode) []s
 	}
 	for _, n := range nodes {
 		if _, ok := receipts[n.ID]; !ok && slices.Contains(plan.Devices, n.ID) {
-			receipts[n.ID] = deviceReceipt{ID: n.ID, Fingerprint: nodeFingerprint(n)}
+			receipts[n.ID] = deviceReceipt{
+				ID: n.ID, Fingerprint: nodeFingerprint(n), Expiry: n.Expiry,
+				Original: n.UserIdentity.user, ProviderID: n.UserIdentity.ProviderID,
+			}
 		}
 	}
 	return w.sshAccessWith(plan, receipts)
 }
 
 func (w *workflow) sshAccessWith(plan accessPlan, receipts map[string]deviceReceipt) []sshAccessStatus {
-	out := make([]sshAccessStatus, 0, len(w.sshAccess))
-	for _, pin := range w.sshAccess {
+	return sshAccessStatusFor(plan, receipts, w.sshPins(plan, receipts))
+}
+
+func sshAccessStatusFor(plan accessPlan, receipts map[string]deviceReceipt, pins []sshAccessPin) []sshAccessStatus {
+	out := make([]sshAccessStatus, 0, len(pins))
+	for _, pin := range pins {
 		action, period := pin.action()
 		s := sshAccessStatus{Source: pin.Source, Destination: pin.Destination, User: pin.User, Action: action, CheckPeriod: period}
 		src, srcOK := receipts[pin.Source]
@@ -140,18 +147,19 @@ func (w *workflow) sshAccessWith(plan accessPlan, receipts map[string]deviceRece
 
 func (w *workflow) compileAccess(plan accessPlan) (string, error) {
 	raw, err := compileAccess(plan, w.state.Receipts)
-	if err != nil || len(w.sshAccess) == 0 {
+	pins := w.sshPins(plan, w.state.Receipts)
+	if err != nil || len(pins) == 0 {
 		return raw, err
 	}
 	var policy compiledPolicy
 	if err = json.Unmarshal([]byte(raw), &policy); err != nil {
 		return "", err
 	}
-	for i, s := range w.sshAccessUnder(plan) {
+	for i, s := range sshAccessStatusFor(plan, w.state.Receipts, pins) {
 		if !s.Active {
 			continue
 		}
-		pin := w.sshAccess[i]
+		pin := pins[i]
 		policy.SSH = append(policy.SSH, compiledSSH{Action: s.Action, CheckPeriod: s.CheckPeriod, Src: []string{w.state.Receipts[pin.Source].Tag}, Dst: []string{w.state.Receipts[pin.Destination].Tag}, Users: []string{pin.User}})
 	}
 	b, err := json.MarshalIndent(policy, "", "  ")

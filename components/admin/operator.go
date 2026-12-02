@@ -14,14 +14,15 @@ import (
 // This mode has no HTTP listener. It requires existing private administrator
 // credentials and exclusive state locks; the public administrator must be stopped.
 type operatorRequest struct {
-	MigrateUserServices    bool       `json:"migrate_user_services"`
-	Actor                  string     `json:"actor"`
-	Revision               uint64     `json:"revision"`
-	Inventory              string     `json:"inventory"`
-	Plan                   accessPlan `json:"plan"`
-	Comment                string     `json:"comment"`
-	Reconcile              bool       `json:"reconcile"`
-	RestoreReauthenticated bool       `json:"restore_reauthenticated"`
+	MigrateUserServices    bool               `json:"migrate_user_services"`
+	UserService            *userServiceAccess `json:"user_service,omitempty"`
+	Actor                  string             `json:"actor"`
+	Revision               uint64             `json:"revision"`
+	Inventory              string             `json:"inventory"`
+	Plan                   accessPlan         `json:"plan"`
+	Comment                string             `json:"comment"`
+	Reconcile              bool               `json:"reconcile"`
+	RestoreReauthenticated bool               `json:"restore_reauthenticated"`
 }
 
 func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
@@ -52,6 +53,18 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 		return err
 	}
 	var userAccess []userServiceAccess
+	if request.UserService != nil {
+		if request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated {
+			return errors.New("a user service change must be reviewed separately")
+		}
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			return errors.New("restore workflow before changing user permissions")
+		}
+		request.Plan, userAccess, err = w.withUserService(nodes, w.state.UserAccess, *request.UserService)
+		if err != nil {
+			return err
+		}
+	}
 	if request.MigrateUserServices {
 		if w.state.Blocked != "" || w.state.Pending != "" {
 			return errors.New("restore workflow before migrating user permissions")
@@ -62,7 +75,7 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 		}
 		request.Plan = compileUserServices(w.state.Plan, userAccess, nodes, w)
 	}
-	if !request.MigrateUserServices && len(w.state.UserAccess) > 0 {
+	if userAccess == nil && len(w.state.UserAccess) > 0 {
 		request.Plan = compileUserServices(request.Plan, w.state.UserAccess, nodes, w)
 	}
 	validationNodes := nodes

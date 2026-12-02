@@ -198,7 +198,27 @@ A pre-tagged server can become eligible for the existing proposal/review workflo
 
 Approval replaces the enrollment tag with a unique unclaimable approval tag and stores a workload receipt without inventing a Google identity. Removed, changed or expired pins trigger the existing fail-closed reconciliation. Valid expired pins still load after restart so the monitor can withdraw access. Workload receipts persist the original enrollment tag and pin expiry; human receipt validation remains unchanged.
 
+### SSH across a person’s devices
+
+Set `ssh_identity_access` in the protected workflow configuration when SSH should follow a verified Google identity onto later devices. Each rule binds an exact Google subject and email to the destination receipt fingerprint and one non-root account.
+
+```json
+{
+  "ssh_identity_access": [{
+    "source_subject": "example-google-subject",
+    "source_email": "reviewer@example.com",
+    "destination_id": "2",
+    "destination_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "user": "reviewer"
+  }]
+}
+```
+
+Save and approve a user service permission for that identity on the destination’s TCP 22 service. The existing enrollment workflow can then admit eligible devices for that exact subject and email, including a first device for a reviewer without company-wide approval. Explicit device exclusions still apply. SSH authorizes individual approved device tags only where the reviewed plan permits TCP 22. Removing the service permission removes SSH reachability. Removing the identity rule removes the SSH login it supplied. Device-pinned SSH continues to work for existing configurations.
+
 For an authorized operator with existing server-side administrator credentials, `--operator-request-file=/private/request.json` reviews a plan without starting an HTTP listener. The normal administrator must be stopped because the same durable identity/approval files require exclusive locks. Run as their existing owner and retain the existing Google configuration and private Headscale API credential. There is no public token-login fallback or new credential.
+
+To update only one saved endpoint’s audience through this workflow, set `"user_service": {"destination_id": "2", "port": "tcp:22", "user_ids": [...]}` in the request. The IDs come from the workflow’s verified users. The review shows the projected plan and user permissions, and apply requires the reviewed revision and inventory digest.
 
 The request has `actor` (an explicit `operator:name` audit identity), `revision`, `inventory`, `plan`, `comment` and `reconcile`. Review output supplies the current revision and inventory digest. Applying requires `--operator-apply` with exactly those reviewed values; stale inventory/revisions fail. The same proposal, tag staging, policy validation/readback, durable receipts and audit transitions are used as browser approval. Bootstrap reconciliation is limited to an empty plan with no receipts. After a verified deny-all withdrawal, an operator may explicitly reconcile and apply a reviewed plan that excludes changed or expired devices; the current plan must be empty and the inventory/revision must still match. Operator attribution is distinct from a Google-authenticated browser actor.
 

@@ -97,12 +97,13 @@ type workflowState struct {
 	AutoExcluded   map[string]string        `json:"auto_excluded,omitempty"`
 }
 type workflow struct {
-	sshAccess []sshAccessPin
-	mu        sync.Mutex
-	store     *privateState
-	domains   map[string]bool
-	workloads map[string]workloadPin
-	state     workflowState
+	sshAccess         []sshAccessPin
+	sshIdentityAccess []sshIdentityAccess
+	mu                sync.Mutex
+	store             *privateState
+	domains           map[string]bool
+	workloads         map[string]workloadPin
+	state             workflowState
 }
 type pendingDevice struct {
 	ID       string `json:"id"`
@@ -164,10 +165,11 @@ func googleMemberIdentity(id string) bool {
 func loadWorkflow(path string) (*workflow, error) {
 	b, err := readBounded(path)
 	var c struct {
-		StatePath string         `json:"state_path"`
-		Domains   []string       `json:"allowed_domains"`
-		Workloads []workloadPin  `json:"workloads,omitempty"`
-		SSH       []sshAccessPin `json:"ssh_access,omitempty"`
+		StatePath     string              `json:"state_path"`
+		Domains       []string            `json:"allowed_domains"`
+		Workloads     []workloadPin       `json:"workloads,omitempty"`
+		SSH           []sshAccessPin      `json:"ssh_access,omitempty"`
+		SSHIdentities []sshIdentityAccess `json:"ssh_identity_access,omitempty"`
 	}
 	if err != nil || uniqueJSON(b) != nil {
 		return nil, errors.New("invalid workflow configuration")
@@ -181,7 +183,7 @@ func loadWorkflow(path string) (*workflow, error) {
 	if len(c.Workloads) > 512 {
 		return nil, errors.New("too many workload pins")
 	}
-	if len(c.Workloads) > 0 || len(c.SSH) > 0 {
+	if len(c.Workloads) > 0 || len(c.SSH) > 0 || len(c.SSHIdentities) > 0 {
 		info, e := os.Lstat(path)
 		if e != nil || !trustedWorkloadConfig(info) {
 			return nil, errors.New("workload configuration must be private or root-owned and service-readable without group write access")
@@ -208,6 +210,10 @@ func loadWorkflow(path string) (*workflow, error) {
 		}
 		w.domains[domain] = true
 	}
+	if err := w.validateSSHIdentityAccess(c.SSHIdentities); err != nil {
+		return nil, err
+	}
+	w.sshIdentityAccess = c.SSHIdentities
 	w.store, err = openPrivateState(c.StatePath)
 	if err != nil {
 		return nil, err

@@ -68,6 +68,12 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 			users[id] = &permissionUser{ID: id, Email: receipt.Original.Email, Name: name, Devices: []string{}, Services: []serviceDefinition{}}
 		}
 	}
+	for _, pin := range w.sshIdentityAccess {
+		id := permissionIdentity("accounts.google.com/" + pin.Subject)
+		if users[id] == nil {
+			users[id] = &permissionUser{ID: id, Email: pin.Email, Name: pin.Email, Devices: []string{}, Services: []serviceDefinition{}}
+		}
+	}
 	for _, n := range nodes {
 		id := w.nodePermissionIdentity(n)
 		if id == "" {
@@ -254,27 +260,38 @@ func (a *app) servicePermissionPlan(ctx context.Context, destination, port strin
 	if revision != w.state.Revision || inventory != inventoryDigest(nodes) {
 		return accessPlan{}, nil, errors.New("inventory or revision changed; refresh before proposing")
 	}
+	return w.withUserService(nodes, w.effectiveUserAccess(nodes), userServiceAccess{
+		Destination: destination, Port: port, Users: ids,
+	})
+}
+
+func (w *workflow) withUserService(nodes []approvalNode, prior []userServiceAccess, entry userServiceAccess) (accessPlan, []userServiceAccess, error) {
+	key := serviceKey(serviceDefinition{Destination: entry.Destination, Port: entry.Port})
+	if !slices.ContainsFunc(serviceInventory(w.state), func(service serviceDefinition) bool {
+		return serviceKey(service) == key
+	}) {
+		return accessPlan{}, nil, errors.New("choose a saved service")
+	}
 	known := map[string]bool{}
 	for _, u := range w.permissionUsers(nodes) {
 		known[u.ID] = true
 	}
-	for _, id := range ids {
+	for _, id := range entry.Users {
 		if !known[id] {
 			return accessPlan{}, nil, errors.New("choose a verified user")
 		}
 	}
-	access := w.effectiveUserAccess(nodes)
-	found := false
-	for i, s := range access {
-		if s.Destination == destination && s.Port == port {
-			access[i].Users = append([]string{}, ids...)
-			found = true
-		}
+	entry.Users = append([]string{}, entry.Users...)
+	access := append([]userServiceAccess{}, prior...)
+	index := slices.IndexFunc(access, func(assigned userServiceAccess) bool {
+		return assigned.Destination == entry.Destination && assigned.Port == entry.Port
+	})
+	if index < 0 {
+		access = append(access, entry)
+	} else {
+		access[index] = entry
 	}
-	if !found {
-		return accessPlan{}, nil, errors.New("choose a saved service")
-	}
-	if err = validateUserAccess(access); err != nil {
+	if err := validateUserAccess(access); err != nil {
 		return accessPlan{}, nil, err
 	}
 	return compileUserServices(w.state.Plan, access, nodes, w), access, nil

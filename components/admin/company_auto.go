@@ -117,12 +117,14 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 			continue
 		}
 		request := w.approvedRequestForIdentity(node.UserIdentity.Email, node.UserIdentity.ProviderID)
-		if request == nil {
+		if request == nil && !w.canAdmitSSHIdentity(node) {
 			continue
 		}
 		plan.Devices = append(plan.Devices, node.ID)
-		if err := addCompanyService(&plan, *request, node.ID); err != nil {
-			return err
+		if request != nil {
+			if err := addCompanyService(&plan, *request, node.ID); err != nil {
+				return err
+			}
 		}
 		newDevices++
 	}
@@ -152,7 +154,7 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 		w.state.Proposals = pruned
 	}
 	id := randomToken()
-	w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Plan: plan, Comment: "Automatic device admission for approved company requests", Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: "system:company-approval"})
+	w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Plan: plan, Comment: "Automatic device admission for authorized identities", Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: "system:company-approval"})
 	w.record("system:company-approval", "proposed", id)
 	if err := w.store.write(w.state); err != nil {
 		_ = json.Unmarshal(previous, &w.state)
