@@ -150,7 +150,7 @@ func (w *workflow) effectiveUserAccess(nodes []approvalNode) []userServiceAccess
 	return result
 }
 func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []approvalNode, w *workflow) accessPlan {
-	result := accessPlan{Devices: append([]string{}, plan.Devices...), Teams: []accessTeam{}, Grants: []accessGrant{}}
+	result := accessPlan{Devices: append([]string{}, plan.Devices...), Teams: []accessTeam{}, Grants: []accessGrant{}, Transport: plan.Transport}
 	endpoints := map[string]map[string]bool{}
 	definitions := map[string]userServiceAccess{}
 	for _, g := range plan.Grants {

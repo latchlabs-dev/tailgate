@@ -30,9 +30,10 @@ type accessGrant struct {
 	Ports        []string `json:"ports"`
 }
 type accessPlan struct {
-	Devices []string      `json:"device_ids"`
-	Teams   []accessTeam  `json:"teams"`
-	Grants  []accessGrant `json:"grants"`
+	Devices   []string         `json:"device_ids"`
+	Teams     []accessTeam     `json:"teams"`
+	Grants    []accessGrant    `json:"grants"`
+	Transport []transportGrant `json:"transport_grants,omitempty"`
 }
 type approvalNode struct {
 	node
@@ -132,9 +133,11 @@ type workflowView struct {
 	ProposalSSH map[string][]sshAccessStatus `json:"proposal_ssh_access"`
 }
 type compiledGrant struct {
-	Src []string `json:"src"`
-	Dst []string `json:"dst"`
-	IP  []string `json:"ip"`
+	Src []string         `json:"src"`
+	Dst []string         `json:"dst"`
+	IP  []string         `json:"ip,omitempty"`
+	Via []string         `json:"via,omitempty"`
+	App map[string][]any `json:"app,omitempty"`
 }
 type compiledPolicy struct {
 	TagOwners map[string][]string `json:"tagOwners"`
@@ -444,7 +447,7 @@ func validatePlan(p *accessPlan, nodes []approvalNode, w *workflow) error {
 		slices.Sort(p.Grants[i].Ports)
 	}
 	slices.SortFunc(p.Grants, func(a, b accessGrant) int { return strings.Compare(digest(a), digest(b)) })
-	return nil
+	return validateTransport(p.Transport, approved, w)
 }
 func compileAccess(p accessPlan, receipts map[string]deviceReceipt) (string, error) {
 	v := compiledPolicy{TagOwners: map[string][]string{}, Grants: []compiledGrant{}}
@@ -472,6 +475,13 @@ func compileAccess(p accessPlan, receipts map[string]deviceReceipt) (string, err
 		}
 		slices.Sort(rule.Src)
 		slices.Sort(rule.Dst)
+		v.Grants = append(v.Grants, rule)
+	}
+	for _, grant := range p.Transport {
+		rule, err := grant.compile(receipts)
+		if err != nil {
+			return "", err
+		}
 		v.Grants = append(v.Grants, rule)
 	}
 	b, err := json.MarshalIndent(v, "", "  ")
@@ -880,6 +890,7 @@ func withoutDevice(p accessPlan, id string) accessPlan {
 		}
 	}
 	p.Grants = grants
+	p.Transport = transportWithoutDevice(p.Transport, id)
 	return p
 }
 func (a *app) withdrawDevice(ctx context.Context, id string) error {

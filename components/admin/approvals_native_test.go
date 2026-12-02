@@ -389,4 +389,46 @@ func TestLockedNativeTaggedWorkloadApproval(t *testing.T) {
 	if len(compiled.Grants) != 1 || len(compiled.Grants[0].IP) != 1 || compiled.Grants[0].IP[0] != "tcp:22" || !a.workflow.state.Receipts[dst.ID].Workload {
 		t.Fatal("native workload approval did not retain exact SSH grant")
 	}
+
+	plan.Transport = []transportGrant{
+		{Kind: "exit-node", Sources: []string{src.ID}, Destination: dst.ID},
+		{Kind: "peer-relay", Sources: []string{src.ID}, Destination: dst.ID},
+	}
+	view, err = a.workflowSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = json.Marshal(map[string]any{"revision": view.Revision, "inventory": view.Inventory, "plan": plan})
+	if r := call(a, "POST", "/api/workflow/propose", string(b), cookie, csrf, a.o.origin, "admin.example.com"); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	id = a.workflow.state.Proposals[len(a.workflow.state.Proposals)-1].ID
+	b, _ = json.Marshal(map[string]string{"id": id})
+	if r := call(a, "POST", "/api/workflow/approve", string(b), cookie, csrf, a.o.origin, "admin.example.com"); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	if err = a.reconcileWorkflow(ctx, false, "system"); err != nil {
+		t.Fatal(err)
+	}
+	policy, err = a.currentPolicy(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = json.Unmarshal([]byte(policy), &compiled); err != nil || len(compiled.Grants) != 3 {
+		t.Fatalf("native transport policy was not retained: %v", err)
+	}
+	srcTag, dstTag := a.workflow.state.Receipts[src.ID].Tag, a.workflow.state.Receipts[dst.ID].Tag
+	exit, relay := compiled.Grants[1], compiled.Grants[2]
+	if !slices.Equal(exit.Src, []string{srcTag}) || !slices.Equal(exit.Dst, []string{"autogroup:internet"}) || !slices.Equal(exit.Via, []string{dstTag}) || !slices.Equal(exit.IP, []string{"*"}) {
+		t.Fatal("unexpected native exit-node rule")
+	}
+	if _, exists := relay.App["tailscale.com/cap/relay"]; !exists || !slices.Equal(relay.Src, []string{srcTag}) || !slices.Equal(relay.Dst, []string{dstTag}) || len(relay.IP) != 0 {
+		t.Fatal("unexpected native peer relay rule")
+	}
+	if err = a.withdrawDeviceLocked(ctx, dst.ID, "operator:test"); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.workflow.state.Plan.Transport) != 0 || len(a.workflow.state.Plan.Grants) != 0 {
+		t.Fatal("transport and TCP permissions survived destination withdrawal")
+	}
 }
