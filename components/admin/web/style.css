@@ -20,6 +20,10 @@
   --line: #e5e7e2;
   --accent: #2d654d;
   --pale: #edf5ef;
+  --focus-ring: #1d5fa7;
+  --control-border: #767d70;
+  --status-offline: #767d70;
+  --icon-muted: #5d6754;
 }
 * {
   box-sizing: border-box;
@@ -54,8 +58,10 @@ a {
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
-select:focus-visible {
-  outline: 3px solid #76a9dd;
+select:focus-visible,
+textarea:focus-visible,
+summary:focus-visible {
+  outline: 3px solid var(--focus-ring);
   outline-offset: 3px;
 }
 [hidden] {
@@ -108,12 +114,12 @@ select:focus-visible {
 .local-badge {
   font-size: 12px;
   color: #5c665b;
-  border: 1px solid #d9dfd5;
+  border: 1px solid var(--control-border);
   border-radius: 5px;
   padding: 3px 8px;
 }
 .health-summary {display:inline-flex;align-items:center;gap:7px;text-decoration:none;background:#fff}
-.health-summary::before {content:"";width:6px;height:6px;border-radius:50%;background:#a2a89d}
+.health-summary::before {content:"";width:6px;height:6px;border-radius:50%;background:var(--status-offline)}
 .health-summary.healthy::before {background:#3b9560}
 .health-summary.attention::before {background:#b88627}
 .health-summary:hover {border-color:#a7b9a8}
@@ -202,7 +208,7 @@ p {
 }
 .secondary {
   background: #fff;
-  border-color: #d8dcd4;
+  border-color: var(--control-border);
   color: #454b41;
 }
 .secondary:hover {
@@ -271,7 +277,7 @@ p {
 input,
 select {
   background: #fff;
-  border: 1px solid #d9ded4;
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   color: #333a2d;
   padding: 8px 10px;
@@ -307,7 +313,7 @@ select {
   flex-shrink: 0;
 }
 .dot.offline {
-  background: #b9c0b3;
+  background: var(--status-offline);
 }
 .table-scroll {
   overflow-x: auto;
@@ -393,7 +399,7 @@ tbody tr:hover {
 }
 .copy-ip .copy-mark {
   margin-left: 5px;
-  color: var(--text-muted-strong);
+  color: var(--icon-muted);
   font-size: 12px;
 }
 .owner {
@@ -714,7 +720,7 @@ dialog {
 dialog textarea {
   width: 100%;
   box-sizing: border-box;
-  border: 1px solid #d9ded4;
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   padding: 10px;
   font: 12px/1.5 monospace;
@@ -807,7 +813,7 @@ dialog label {
   font-size: 12px;
 }
 .member-panel { max-width: 560px; }
-.member-panel textarea { display:block; width:100%; margin:10px 0 20px; resize:vertical; }
+.member-panel textarea { display:block; width:100%; margin:10px 0 20px; border:1px solid var(--control-border); border-radius:6px; resize:vertical; }
 .member-panel .member-account { overflow-wrap:anywhere; font-size:13px; }
 .member-panel .member-steps { padding-left:24px; text-align:left; }
 .member-panel .member-steps li { margin-bottom:12px; }
@@ -995,7 +1001,7 @@ dialog label {
 .bridge-card-head h2 { margin-bottom: 3px; overflow-wrap: anywhere; }
 .bridge-meta { margin: 0; color: var(--text-muted); font-size: 12px; }
 .bridge-state { display: inline-flex; align-items: center; gap: 7px; flex-shrink: 0; padding: 4px 10px; border: 1px solid #dfe3dc; border-radius: 6px; background: #f6f7f4; color: var(--text-muted); font-size: 12px; font-weight: 550; }
-.bridge-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #8b9185; }
+.bridge-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--status-offline); }
 .bridge-state.enabled { background: var(--pale); color: #2d654d; border-color: #cfe2d3; }
 .bridge-state.enabled::before { background: #3b9560; }
 .bridge-card-body { padding: 24px; }
@@ -1006,9 +1012,9 @@ dialog label {
 .bridge-field { margin-top: 24px; }
 .bridge-field label { display: block; font-weight: 600; }
 .bridge-field-hint { margin: 3px 0 10px; font-size: 13px; }
-.bridge-field textarea { display: block; width: 100%; min-height: 132px; padding: 11px 13px; border: 1px solid #bdc5b8; border-radius: 6px; resize: vertical; font: inherit; line-height: 1.6; color: #242622; background: #fff; }
+.bridge-field textarea { display: block; width: 100%; min-height: 132px; padding: 11px 13px; border: 1px solid var(--control-border); border-radius: 6px; resize: vertical; font: inherit; line-height: 1.6; color: #242622; background: #fff; }
 .bridge-field textarea::placeholder { color: var(--text-muted); opacity: 1; }
-.bridge-field textarea:focus-visible { outline: 3px solid #76a9dd; outline-offset: 3px; border-color: #56794e; }
+.bridge-field textarea:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 3px; border-color: #56794e; }
 .bridge-field textarea:disabled { background: #f6f7f4; color: var(--text-muted); }
 .bridge-field-help { max-width: 720px; margin: 10px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 .bridge-card-footer { padding: 18px 24px; border-top: 1px solid var(--line); background: #fafbf8; }
@@ -1053,7 +1059,7 @@ dialog label {
 .service-picker input { width: auto; flex: 0 0 auto; }
 .person-link { padding: 0; border: 0; background: none; color: #242622; font: inherit; font-weight: 600; text-align: left; text-decoration: underline; text-decoration-color: #bac3b6; text-underline-offset: 4px; cursor: pointer; overflow-wrap: anywhere; }
 .person-link:hover { color: var(--accent); text-decoration-color: currentColor; }
-.person-link:focus-visible { outline: 2px solid #76a9dd; outline-offset: 4px; }
+.person-link:focus-visible { outline: 3px solid var(--focus-ring); outline-offset: 4px; }
 .service-people { display: grid; gap: 12px; margin: 16px 0; }
 .service-person small { display: block; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
 .permission-item { padding: 16px 0; border-bottom: 1px solid var(--line); }
