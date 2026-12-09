@@ -93,6 +93,8 @@ const toast = (message) => {
 };
 class StaleRequest extends Error {}
 function setConsoleVisible(visible) {
+  const skip = document.querySelector("#skip-link");
+  if (skip) skip.hidden = !visible;
   document.querySelector("#console-header").hidden = !visible;
   document.querySelector("#console-footer").hidden = !visible;
   main.className = visible ? "wrap" : "wrap login-shell";
@@ -1491,6 +1493,10 @@ document.querySelector("#signout").addEventListener("click", async () => {
     const submit = document.querySelector(".login .primary");
     if (submit) submit.disabled = false;
   }
+});
+document.querySelector("#skip-link")?.addEventListener("click", (e) => {
+  e.preventDefault();
+  main.focus();
 });
 window.addEventListener("hashchange", render);
 function restoreFocusIfConnected(target) {
