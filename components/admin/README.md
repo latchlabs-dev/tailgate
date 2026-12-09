@@ -4,7 +4,7 @@
 
 First-party UI inspired by Tailscale's administration layout, with original Tailgate styling and no copied Tailscale assets. Five views: Machines, Users, Access controls, DNS and Settings. The browser uses a narrow backend adapter rather than receiving the privileged Headscale API key.
 
-The console supports searchable/filterable inventory, address copying, device details, standard-client enrollment instructions, deliberate rename/expire/remove actions, and Google administrator sign-in with an explicit allowlist. A configured approval workflow adds reviewed per-device/team grants, unique protected tags and revocation. Users and DNS remain inventory views. Route approvals, user provisioning, enrollment-key issuance and team-specific administrator roles remain separate operations.
+The console supports searchable/filterable inventory, address copying, device details, standard-client enrollment instructions, deliberate rename/expire/remove actions, and Google administrator sign-in with an explicit allowlist. A configured approval workflow adds reviewed per-device/team grants, unique protected tags and revocation. Users supports searching by name, email, or assigned service, filtering by admission status (approved, revoked, legacy), and directly revoking approved company members; DNS remains an inventory view. Route approvals, user provisioning, enrollment-key issuance and team-specific administrator roles remain separate operations.
 
 Healthy operational checks appear as one status link in the header. Settings contains the health summary and a collapsed complete checklist; warnings and failures remain prominent. Blocked approvals and pending work have concise links to Access controls. An empty network shows enrollment guidance rather than irrelevant search/filter controls. No healthy checklist or technical service inventory is repeated above the machine list.
 
@@ -66,9 +66,7 @@ email match an approved request. It uses the same exact-node proposal, protected
 tag, durable receipt and policy read-back as manual approval. At request review,
 an administrator can optionally choose one already-approved destination and
 concrete port; those exact service permissions follow this member's current and
-later devices. Other services stay outside the grant. Revoking company access
-stops future automatic admission and withdraws the member's approved devices;
-Google account suspension remains a separate offboarding step. Google's Testing
+later devices. Other services stay outside the grant. Revoking company access from Users or Access controls stops future automatic admission and withdraws the member's approved devices and service grants; Google account suspension remains a separate offboarding step. Google's Testing
 audience still applies to both sign-in flows.
 
 Use a dedicated HTTPS administration hostname, separate from the controller and other applications. Keep the application listener on numeric loopback and terminate HTTPS with a trusted reverse proxy that preserves the exact configured Host. Disable request/query access logging for OAuth callbacks: authorization codes must not enter shared Nginx logs. Google mode rejects HTTP, numeric/localhost browser origins, preview mode and a simultaneous `--login-token-file`. There is no runtime provider override, insecure TLS option or token fallback.

@@ -764,3 +764,119 @@ test("blocked services hide mutation controls and a delayed proposal cannot rest
   const req=h.take('/api/workflow/service-propose');await h.run('showLogin()');req.reply({ok:true,proposal_id:'stale'});await action;
   assertSignedOut(h);assert.equal(h.requests.length,0);assert.equal(h.element('modal').open,false);
 });
+
+const directoryFixture = {
+  ...permissionsFixture,
+  users: [
+    {id:"person-elena-v", name:"Elena Vance", email:"elena.vance@acme.com", status:"approved", request_id:"req-old-001", reviewed_at:"2026-03-14T15:00:00Z", reviewer:"alice@acme.com", device_ids:["1"], services:[{name:"Satellite",destination_id:"3",port:"tcp:8443"}]},
+    {id:"person-elena-r", name:"Elena Rossi", email:"elena.rossi@acme.com", status:"revoked", request_id:"req-rev-002", reviewed_at:"2026-04-02T10:00:00Z", reviewer:"alice@acme.com", device_ids:[], services:[]},
+    {id:"person-legacy", name:"Legacy Admin", email:"legacy@acme.com", status:"legacy", device_ids:[], services:[]},
+  ],
+  requests: [
+    {id:"req-old-001", email:"elena.vance@acme.com", reason:"Initial onboarding", status:"approved", created_at:"2026-03-14T14:00:00Z", reviewed_at:"2026-03-14T15:00:00Z", reviewer:"alice@acme.com"},
+    ...Array.from({length: 20}, (_, i) => ({
+      id:`req-filler-${i+1}`, email:`member${i+1}@acme.com`, reason:`Access ${i+1}`, status:"rejected",
+      created_at:"2026-04-01T10:00:00Z", reviewed_at:"2026-04-01T11:00:00Z", reviewer:"alice@acme.com",
+    })),
+  ],
+};
+
+test("Users supports search by name, email, or service and filters by admission status", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow=${JSON.stringify(directoryFixture)};location.hash="#users";render();`);
+  const counts = () => h.element("main").querySelector(".counts").textContent;
+  assert.match(counts(), /3 users · 1 approved · 1 revoked · 1 legacy/);
+
+  const search = h.element("main").querySelector('input[type="search"]');
+  search.value = "satellite";
+  await search.dispatch("input");
+  assert.match(counts(), /1 user · 1 approved/);
+  assert.match(h.element("main").textContent, /Elena Vance/);
+  assert.doesNotMatch(h.element("main").textContent, /Elena Rossi/);
+
+  search.value = "elena";
+  await search.dispatch("input");
+  assert.match(counts(), /2 users · 1 approved · 1 revoked/);
+
+  const statusSelect = h.element("main").querySelector("select");
+  statusSelect.value = "revoked";
+  await statusSelect.dispatch("change");
+  assert.match(counts(), /1 user · 1 revoked/);
+  assert.match(h.element("main").textContent, /Elena Rossi/);
+  assert.equal(h.element("main").querySelectorAll("button").filter(b => b.textContent === "Revoke").length, 0);
+
+  // Revoked users are excluded from Manage access candidates in Services.
+  h.run(`manageService(data.workflow.services[0]);`);
+  const checks = h.element("modal").querySelectorAll("input").filter(i => i.attributes.get("type") === "checkbox");
+  assert.equal(checks.some(i => i.value === "person-elena-r"), false);
+});
+
+test("long-tenured approved members can be revoked from Users table row and detail drawer", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow=${JSON.stringify(directoryFixture)};location.hash="#users";render();`);
+
+  // 1. Revoke from table row opens confirmation modal and posts /api/requests/review.
+  const rowRevoke = h.element("main").querySelectorAll("button").find(b => b.textContent === "Revoke");
+  assert.ok(rowRevoke, "approved user has row Revoke button");
+  await rowRevoke.dispatch("click");
+  assert.equal(h.requests.length, 0, "clicking Revoke opens confirmation dialog first");
+  assert.match(h.element("modal").textContent, /Revoke company access/);
+  h.element("modal").querySelector("textarea").value = "Departing employee";
+  const confirmRow = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Revoke company access");
+  const action1 = confirmRow.dispatch("click");
+  const req1 = h.take("/api/requests/review");
+  assert.deepEqual(JSON.parse(req1.options.body), {id:"req-old-001", decision:"revoked", note:"Departing employee"});
+  assert.equal(req1.options.headers["X-CSRF-Token"], "original-csrf");
+  req1.reply({ok:true});
+  await settle();
+  h.take("/api/snapshot").reply({...privateSnapshot, workflow: directoryFixture});
+  await action1;
+
+  // 2. Open user detail drawer, verify admission metadata, and revoke from drawer.
+  await h.element("main").querySelectorAll("button").find(b => b.textContent === "Elena Vance").dispatch("click");
+  assert.equal(h.element("drawer").hidden, false);
+  assert.match(h.element("drawer").textContent, /Approved/);
+  assert.match(h.element("drawer").textContent, /alice@acme.com/);
+  const drawerRevoke = h.element("drawer").querySelectorAll("button").find(b => b.textContent === "Revoke company access");
+  assert.ok(drawerRevoke, "approved user drawer has Revoke company access button");
+  await drawerRevoke.dispatch("click");
+  assert.equal(h.requests.length, 0);
+  const confirmDrawer = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Revoke company access");
+  const action2 = confirmDrawer.dispatch("click");
+  const req2 = h.take("/api/requests/review");
+  assert.deepEqual(JSON.parse(req2.options.body), {id:"req-old-001", decision:"revoked", note:""});
+  req2.reply({ok:true});
+  await settle();
+  h.take("/api/snapshot").reply({...privateSnapshot, workflow: {...directoryFixture, users: [{...directoryFixture.users[0], status:"revoked", device_ids:[], services:[]}]}});
+  await action2;
+  assert.equal(h.element("drawer").hidden, true);
+  assert.equal(h.element("main").querySelectorAll("button").filter(b => b.textContent === "Revoke").length, 0);
+});
+
+test("Access controls reviewed company requests are searchable and expandable beyond 5 entries", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow=${JSON.stringify(directoryFixture)};location.hash="#access";render();`);
+  // Initially only the 5 most recent reviewed entries are visible, hiding req-old-001 (elena.vance@acme.com).
+  assert.doesNotMatch(h.element("main").textContent, /elena\.vance@acme\.com/);
+  const showAll = h.element("main").querySelectorAll("button").find(b => b.textContent.startsWith("Show all"));
+  assert.ok(showAll, "Show all control is shown when >5 reviewed requests exist");
+  await showAll.dispatch("click");
+  assert.match(h.element("main").textContent, /elena\.vance@acme\.com/);
+
+  // Collapse again and verify search reveals older entries directly.
+  const showFewer = h.element("main").querySelectorAll("button").find(b => b.textContent === "Show fewer");
+  await showFewer.dispatch("click");
+  assert.doesNotMatch(h.element("main").textContent, /elena\.vance@acme\.com/);
+  const search = h.element("main").querySelectorAll("input").find(i => i.attributes.get("aria-label") === "Search reviewed company requests");
+  search.value = "elena.vance";
+  await search.dispatch("input");
+  assert.match(h.element("main").textContent, /elena\.vance@acme\.com/);
+});
+
+test("Users falls back cleanly in non-workflow mode without status filters or revoke actions", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow = null; location.hash = "#users"; render();`);
+  assert.match(h.element("main").textContent, /alice@example\.com/);
+  assert.equal(h.element("main").querySelector("select"), null);
+  assert.equal(h.element("main").querySelectorAll("button").filter(b => b.textContent === "Revoke").length, 0);
+});

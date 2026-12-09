@@ -195,3 +195,122 @@ func TestUserServiceReconciliationDoesNotReapplyUnchangedPolicy(t *testing.T) {
 		t.Fatal("unchanged user policy was reapplied")
 	}
 }
+
+func TestPermissionUsersEnrichesRequestMetadataAndRejectsRevokedServiceGrants(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+
+	// Seed an older approved member more than 20 requests ago, plus a revoked member and a re-approved member.
+	oldReqID := randomToken()
+	revokedReqID := randomToken()
+	earlierRevokedID := randomToken()
+	reapprovedID := randomToken()
+	f.a.workflow.state.Requests = []companyRequest{
+		{
+			ID: oldReqID, Subject: "subject-1", Email: "alice@example.com",
+			Reason: "Initial engineering access", Status: "approved",
+			CreatedAt: "2026-01-01T10:00:00Z", ReviewedAt: "2026-01-01T11:00:00Z",
+			Reviewer: "admin@example.com [admin-subject]",
+		},
+		{
+			ID: revokedReqID, Subject: "subject-revoked", Email: "former@example.com",
+			Reason: "Contractor access", Status: "revoked",
+			CreatedAt: "2026-01-02T10:00:00Z", ReviewedAt: "2026-01-03T12:00:00Z",
+			Reviewer: "admin@example.com [admin-subject]",
+		},
+		{
+			ID: earlierRevokedID, Subject: "subject-reapproved", Email: "rehire@example.com",
+			Reason: "First stint", Status: "revoked",
+			CreatedAt: "2026-01-04T10:00:00Z", ReviewedAt: "2026-01-05T12:00:00Z",
+			Reviewer: "admin@example.com [admin-subject]",
+		},
+		{
+			ID: reapprovedID, Subject: "subject-reapproved", Email: "rehire@example.com",
+			Reason: "Returning member", Status: "approved",
+			CreatedAt: "2026-01-06T10:00:00Z", ReviewedAt: "2026-01-07T12:00:00Z",
+			Reviewer: "admin@example.com [admin-subject]",
+		},
+	}
+	for i := 0; i < 20; i++ {
+		f.a.workflow.state.Requests = append(f.a.workflow.state.Requests, companyRequest{
+			ID: randomToken(), Subject: "subject-filler-" + string(rune('a'+i)), Email: "filler" + string(rune('a'+i)) + "@example.com",
+			Reason: "Access", Status: "rejected",
+			CreatedAt: "2026-02-01T10:00:00Z", ReviewedAt: "2026-02-01T11:00:00Z",
+			Reviewer: "admin@example.com [admin-subject]",
+		})
+	}
+	// Add a node with a different Google subject reusing alice@example.com: must NOT inherit alice's request_id.
+	f.mu.Lock()
+	impostor := f.nodes[0]
+	impostor.ID = "9"
+	impostor.MachineKey = "impostor-key"
+	impostor.Tags = nil
+	impostor.UserIdentity.user = user{ID: "9", Email: "alice@example.com", DisplayName: "Alice Impostor", Provider: "oidc"}
+	impostor.UserIdentity.ProviderID = "accounts.google.com/other-subject"
+	f.nodes = append(f.nodes, impostor)
+	f.mu.Unlock()
+
+	aliceID := permissionIdentity("accounts.google.com/subject-1")
+	revokedID := permissionIdentity("accounts.google.com/subject-revoked")
+	reapprovedUserID := permissionIdentity("accounts.google.com/subject-reapproved")
+	impostorID := permissionIdentity("accounts.google.com/other-subject")
+
+	// Grant service access to alice first.
+	propID := proposeUserService(t, f, []string{aliceID})
+	if r := f.request("approve", map[string]string{"id": propID}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+
+	view, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]permissionUser{}
+	for _, u := range view.Users {
+		byID[u.ID] = u
+	}
+
+	alice := byID[aliceID]
+	if alice.RequestID != oldReqID || alice.Status != "approved" || alice.ReviewedAt != "2026-01-01T11:00:00Z" || alice.Reviewer != "admin@example.com [admin-subject]" {
+		t.Fatalf("unexpected alice metadata: %+v", alice)
+	}
+	former := byID[revokedID]
+	if former.RequestID != revokedReqID || former.Status != "revoked" || former.ReviewedAt != "2026-01-03T12:00:00Z" {
+		t.Fatalf("revoked member missing or wrong metadata: %+v", former)
+	}
+	rehire := byID[reapprovedUserID]
+	if rehire.RequestID != reapprovedID || rehire.Status != "approved" {
+		t.Fatalf("approved request did not take precedence over earlier revoked: %+v", rehire)
+	}
+	imp := byID[impostorID]
+	if imp.Status != "legacy" || imp.RequestID != "" {
+		t.Fatalf("email collision inherited request metadata: %+v", imp)
+	}
+
+	// Revoked users cannot be granted service permissions.
+	if r := f.request("service-propose", map[string]any{
+		"destination_id": "2", "port": "tcp:443", "user_ids": []string{revokedID},
+		"revision": view.Revision, "inventory": view.Inventory,
+	}); r.Code == 200 {
+		t.Fatalf("revoked user was allowed a service grant: %s", r.Body.String())
+	}
+
+	// Revoking the 20+ requests-old approved member via /api/requests/review withdraws devices and UserAccess and flips status to revoked.
+	w := call(f.a, "POST", "/api/requests/review", `{"id":"`+oldReqID+`","decision":"revoked","note":"Offboarded"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("revoke failed: %d %s", w.Code, w.Body.String())
+	}
+	after, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aliceAfter permissionUser
+	for _, u := range after.Users {
+		if u.ID == aliceID {
+			aliceAfter = u
+		}
+	}
+	if aliceAfter.Status != "revoked" || len(aliceAfter.Devices) != 0 || len(aliceAfter.Services) != 0 {
+		t.Fatalf("revoked member retained access or wrong status: %+v", aliceAfter)
+	}
+}
