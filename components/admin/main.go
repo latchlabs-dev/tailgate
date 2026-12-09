@@ -34,7 +34,7 @@ type options struct {
 	listen, origin, upstream, keyFile, loginFile, configFile, googleFile string
 	workflowFile, operationsFile, publicSite, configServiceFile          string
 	deviceMetadataFile                                                   string
-	demo, writes, accessWrites, configWrites                             bool
+	verifyLease, withdrawOnly, demo, writes, accessWrites, configWrites  bool
 }
 type session struct {
 	id      string
@@ -190,7 +190,7 @@ func newApp(o options) (*app, error) {
 			if settings, _, available := a.config(); available && settings.ControlURL == o.origin {
 				return nil, errors.New("Google administration requires a dedicated origin separate from the controller")
 			}
-		} else {
+		} else if !o.withdrawOnly && !o.verifyLease {
 			login, e := secret(o.loginFile, 32)
 			if e != nil {
 				return nil, e
@@ -792,7 +792,7 @@ func demoData() snapshot {
 }
 func main() {
 	var o options
-	var operatorFile string
+	var operatorFile, withdrawLedger string
 	var operatorApply bool
 	flag.StringVar(&operatorFile, "operator-request-file", "", "private reviewed access request; no HTTP listener is started")
 	flag.BoolVar(&operatorApply, "operator-apply", false, "apply the reviewed operator request; default is review only")
@@ -812,9 +812,15 @@ func main() {
 	flag.StringVar(&o.deviceMetadataFile, "device-metadata-file", "", "read-only device metadata projection")
 	flag.StringVar(&o.operationsFile, "operations-status-file", "", "read-only safe operational status JSON projection")
 	flag.StringVar(&o.publicSite, "public-site-url", "", "public HTTPS information-site origin for privacy, terms and support links")
+	flag.BoolVar(&o.withdrawOnly, "withdraw-inventory", false, "withdraw installed inventory grants under the ledger lock and exit")
+	flag.BoolVar(&o.verifyLease, "verify-inventory-baseline", false, "verify the pinned ledger and installed baseline without taking the writer lock")
+	flag.StringVar(&withdrawLedger, "inventory-ledger", "", "absolute installed ledger path for independent withdrawal")
 	flag.Parse()
 	if operatorApply && operatorFile == "" {
 		log.Fatal("operator apply requires a reviewed request file")
+	}
+	if (o.withdrawOnly || o.verifyLease) && (withdrawLedger == "" || operatorFile != "" || o.workflowFile != "" || o.demo) {
+		log.Fatal("withdrawal requires the pinned ledger and no workflow or operator request")
 	}
 	if o.origin == "" {
 		o.origin = "http://" + o.listen
@@ -822,6 +828,27 @@ func main() {
 	a, e := newApp(o)
 	if e != nil {
 		log.Fatal(e)
+	}
+	if o.withdrawOnly || o.verifyLease {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if o.verifyLease {
+			if err := a.verifyInventoryBaseline(ctx, withdrawLedger); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+		if err := a.withdrawFromLedger(ctx, withdrawLedger); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if a.workflow != nil && !o.accessWrites && operatorFile == "" && len(a.workflow.state.InventoryGrants) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if e = a.withdrawInventory(ctx); e != nil {
+			log.Fatal(e)
+		}
 	}
 	if operatorFile != "" {
 		if o.googleFile == "" || o.loginFile != "" {

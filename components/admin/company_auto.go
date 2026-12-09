@@ -26,11 +26,23 @@ func (w *workflow) approvedRequestForIdentity(email, providerID string) *company
 	if subject == "" {
 		return nil
 	}
+	var latest *companyRequest
 	for i := range w.state.Requests {
 		r := &w.state.Requests[i]
-		if r.Status == "approved" && r.Subject == subject && r.Email == email {
-			return r
+		if r.Subject != subject || (r.Status != "approved" && r.Status != "revoked" && r.Status != "rejected") {
+			continue
 		}
+		reviewed, _ := time.Parse(time.RFC3339Nano, r.ReviewedAt)
+		if latest != nil {
+			prev, _ := time.Parse(time.RFC3339Nano, latest.ReviewedAt)
+			if reviewed.Before(prev) || (reviewed.Equal(prev) && latest.Status != "approved") {
+				continue
+			}
+		}
+		latest = r
+	}
+	if latest != nil && latest.Status == "approved" && latest.Email == email {
+		return latest
 	}
 	return nil
 }

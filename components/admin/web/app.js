@@ -1097,6 +1097,17 @@ function approvals() {
 function serviceRecipients(service) {
   return data.workflow?.service_access?.find(entry => entry.destination_id === service.destination_id && entry.port === service.port)?.user_ids || [];
 }
+function inheritedRules(service) {
+  return (data.workflow.inherited_access || []).filter(({destinations,rule}) =>
+    destinations.includes(service.destination_id) && (rule.ports.includes("*") || rule.ports.includes(service.port)));
+}
+function inheritanceDetails(service) {
+  return inheritedRules(service).map(({rule,users}) => {
+    const names = permissionUsers().filter(u => users.includes(u.id)).map(u => u.email);
+    const tag = data.workflow.inventory_labels?.[rule.tag] || rule.tag;
+    return el("p", {class:"secondary-text"}, `Inherited via ${rule.group || "inventory"} · ${tag || "inventory rule"} · ${rule.ports.join(", ")} — ${names.join(", ")}`);
+  });
+}
 function serviceDevice(id) {
   const n = data.nodes.find(n => n.id === id);
   const owner = data.workflow?.devices.find(n => n.id === id)?.email;
@@ -1146,8 +1157,8 @@ function manageService(service) {
       if (epoch !== authEpoch || !data) return;
       showDialog("Review service access", el("h3", {}, service.name), el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
         el("h4", {}, "Grant access"), ...added.map(id => el("p", {}, label(id))), !added.length ? el("p", {}, "No additions") : null,
-        el("h4", {}, "Remove access"), ...removed.map(id => el("p", {}, label(id))), !removed.length ? el("p", {}, "No removals") : null,
-        el("p", {}, "Changes apply to these users’ approved devices after confirmation."),
+        el("h4", {}, "Remove direct access"), ...removed.map(id => el("p", {}, label(id))), !removed.length ? el("p", {}, "No removals") : null,
+        ...inheritanceDetails(service), el("p", {}, "Changes apply to these users’ approved devices after confirmation."),
         el("div", {class:"dialog-actions"}, button("Cancel proposal", "secondary", () => workflowAction("reject", {id:result.proposal_id})),
           button("Apply access", "primary", () => workflowAction("approve", {id:result.proposal_id}))));
     } catch(e) {if(epoch === authEpoch && !(e instanceof StaleRequest)) {error.textContent=e.message; review.disabled=false;}}
@@ -1155,7 +1166,7 @@ function manageService(service) {
   updateCount();
   review.disabled = !candidates.length;
   showDialog("Access to "+service.name, el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
-    el("p", {}, "Select the people who should have access through their approved devices."), search, count, list, noMatches,
+    el("p", {}, "Select people for direct access. Group access is managed by the inventory rules."), ...inheritanceDetails(service), search, count, list, noMatches,
     !candidates.length ? el("p", {}, "Approve a company member before assigning service access.") : null, error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), review));
 }
@@ -1168,12 +1179,12 @@ function services() {
   if (!catalog.length) section.append(el("div", {class:"empty"}, el("h2", {}, "No services yet"), el("p", {}, "Add an approved destination and a port, then choose who can access it.")));
   const grid = el("div", {class:"services-grid"});
   for (const service of catalog) {
-    const recipients = serviceRecipients(service), destination = w.devices.find(n => n.id === service.destination_id);
+    const recipients = [...new Set([...serviceRecipients(service), ...inheritedRules(service).flatMap(row => row.users)])], destination = w.devices.find(n => n.id === service.destination_id);
     const people = permissionUsers().filter(u => recipients.includes(u.id));
     grid.append(card(service.name, el("p", {class:"service-endpoint"}, serviceDevice(service.destination_id)), el("span", {class:"badge blue"}, service.port.toUpperCase().replace(":", " ")),
-      el("h3", {}, `${recipients.length} ${recipients.length === 1 ? "person has" : "people have"} access`),
+      el("h3", {}, w.inherited_unverified ? "Effective group access could not be verified" : `${recipients.length} ${recipients.length === 1 ? "person has" : "people have"} access`),
       el("div", {class:"service-people"}, ...people.map(u => el("div", {class:"service-person"}, personButton(u), el("small", {}, u.email)))),
-      !recipients.length ? el("p", {class:"secondary-text"}, "No user permissions assigned.") : null,
+      ...inheritanceDetails(service), !recipients.length && !w.inherited_unverified ? el("p", {class:"secondary-text"}, "No user permissions assigned.") : null,
       w.writes && !w.blocked && destination?.eligible && destination.approved ? el("div", {class:"dialog-actions"}, button("Rename", "secondary", () => editService(service)), button("Manage access", "primary", () => manageService(service))) : el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable.")));
   }
   section.append(grid); return section;

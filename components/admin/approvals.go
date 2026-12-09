@@ -81,23 +81,28 @@ type workflowAudit struct {
 	Revision uint64 `json:"revision"`
 }
 type workflowState struct {
-	InventoryGrants []compiledGrant          `json:"inventory_grants,omitempty"`
-	UserAccess      []userServiceAccess      `json:"user_access,omitempty"`
-	Services        []serviceDefinition      `json:"services,omitempty"`
-	Version         int                      `json:"version"`
-	Revision        uint64                   `json:"revision"`
-	Plan            accessPlan               `json:"plan"`
-	Receipts        map[string]deviceReceipt `json:"receipts"`
-	Proposals       []accessProposal         `json:"proposals"`
-	Audit           []workflowAudit          `json:"audit"`
-	PolicyHash      string                   `json:"policy_hash"`
-	Pending         string                   `json:"pending"`
-	Blocked         string                   `json:"blocked"`
-	DenialVerified  bool                     `json:"denial_verified"`
-	Requests        []companyRequest         `json:"requests,omitempty"`
-	AutoExcluded    map[string]string        `json:"auto_excluded,omitempty"`
+	InventoryGeneration string                   `json:"inventory_generation,omitempty"`
+	InventoryDigest     string                   `json:"inventory_digest,omitempty"`
+	InventoryExpires    int64                    `json:"inventory_expires,omitempty"`
+	InventoryOrigins    []inventoryAccessRule    `json:"inventory_origins,omitempty"`
+	InventoryGrants     []compiledGrant          `json:"inventory_grants,omitempty"`
+	UserAccess          []userServiceAccess      `json:"user_access,omitempty"`
+	Services            []serviceDefinition      `json:"services,omitempty"`
+	Version             int                      `json:"version"`
+	Revision            uint64                   `json:"revision"`
+	Plan                accessPlan               `json:"plan"`
+	Receipts            map[string]deviceReceipt `json:"receipts"`
+	Proposals           []accessProposal         `json:"proposals"`
+	Audit               []workflowAudit          `json:"audit"`
+	PolicyHash          string                   `json:"policy_hash"`
+	Pending             string                   `json:"pending"`
+	Blocked             string                   `json:"blocked"`
+	DenialVerified      bool                     `json:"denial_verified"`
+	Requests            []companyRequest         `json:"requests,omitempty"`
+	AutoExcluded        map[string]string        `json:"auto_excluded,omitempty"`
 }
 type workflow struct {
+	guardHeartbeat    string
 	inventoryAccess   *inventoryAccessConfig
 	sshAccess         []sshAccessPin
 	sshIdentityAccess []sshIdentityAccess
@@ -116,6 +121,8 @@ type pendingDevice struct {
 	Approved bool   `json:"approved"`
 }
 type workflowView struct {
+	InheritedUnverified  bool                  `json:"inherited_unverified,omitempty"`
+	Inherited            []inventoryAudience   `json:"inherited_access,omitempty"`
 	InventoryRules       []inventoryAccessRule `json:"inventory_rules,omitempty"`
 	InventoryUnavailable bool                  `json:"inventory_unavailable,omitempty"`
 	InventoryCounts      map[string]int        `json:"inventory_counts,omitempty"`
@@ -187,7 +194,7 @@ func loadWorkflow(path string) (*workflow, error) {
 	if d.Decode(&c) != nil || len(c.Domains) == 0 || len(c.Domains) > 16 {
 		return nil, errors.New("invalid workflow configuration")
 	}
-	w := &workflow{domains: map[string]bool{}, workloads: map[string]workloadPin{}}
+	w := &workflow{guardHeartbeat: "/run/tailgate-inventory-guard/heartbeat", domains: map[string]bool{}, workloads: map[string]workloadPin{}}
 	if len(c.Workloads) > 512 {
 		return nil, errors.New("too many workload pins")
 	}
@@ -526,11 +533,29 @@ func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 		return nil, err
 	}
 	v := &workflowView{Users: w.permissionUsers(nodes), ServiceAccess: w.effectiveUserAccess(nodes), Services: serviceInventory(w.state), Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	v.Inherited, v.InheritedUnverified = a.inventoryAudience(ctx)
+	usersByID := map[string]*permissionUser{}
+	for i := range v.Users {
+		usersByID[v.Users[i].ID] = &v.Users[i]
+	}
+	for _, g := range v.Inherited {
+		for _, s := range v.Services {
+			if !slices.Contains(g.Destinations, s.Destination) || !(slices.Contains(g.Rule.Ports, "*") || slices.Contains(g.Rule.Ports, s.Port)) {
+				continue
+			}
+			for _, id := range g.Users {
+				if u := usersByID[id]; u != nil && !slices.Contains(u.Services, s) {
+					u.Services = append(u.Services, s)
+				}
+			}
+		}
+	}
 	if c := w.inventoryAccess; c != nil {
 		v.InventoryRules = c.Rules
 		snapshot, err := c.load(time.Now())
-		v.InventoryUnavailable = err != nil
-		if err == nil {
+		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
+		v.InventoryUnavailable = err != nil || snapshot.Generated.Before(prior) || (snapshot.Generated.Equal(prior) && digest(snapshot) != w.state.InventoryDigest)
+		if !v.InventoryUnavailable {
 			v.InventoryTags = make(map[string][]string)
 			v.InventoryLabels = snapshot.Labels
 			v.InventoryCounts = make(map[string]int)

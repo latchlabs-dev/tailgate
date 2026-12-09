@@ -298,3 +298,25 @@ An exporter publishes this format with its actual UTC collection time. Place the
 ```
 
 The normal approval monitor checks the snapshot every 30 seconds. Membership and binding changes in private configuration take effect after the administrator service reloads its configuration on restart. Expiry, an unreadable snapshot, deletion, or a fingerprint mismatch withdraws the affected inventory-derived grants. The controller checks and reads back policy updates through its existing single-writer workflow. Removing this configuration withdraws its saved grants on reconciliation. A stopped controller cannot push revocations.
+
+### Independent inventory expiry
+
+Install the four units from inventory-guard/ in /etc/systemd/system and
+guard.py as root-owned /opt/tailgate/lib/inventory-guard.py. The withdrawal unit
+uses the admin service account, the same private controller credential, the
+same workflow ledger, and HEADSCALE_URL from /etc/tailgate-admin/inventory-guard.env.
+Match these paths to the installation. Pin the exact ledger path in the guard, verification and withdrawal units. Before migrating
+the ledger, withdraw and verify the installed grants against its old path. Run systemctl daemon-reload,
+then systemctl enable --now tailgate-inventory-guard.timer. Verify a successful
+guard run before enabling inventory rules. On a shared host, publisher_uid
+may name the dedicated local snapshot producer by numeric UID. The file must
+be regular and protected against group and other writes.
+
+The writer requires a recent guard heartbeat for its own ledger. The independent
+five-second timer checks the durably installed expiry. When due, it fences the
+console, takes the exclusive policy lock, withdraws the derived grants, verifies
+policy readback, and restarts a previously running console. Read-only startup
+also withdraws outstanding grants. Check and alert on failed timer jobs.
+Withdrawal requires a reachable Headscale controller and propagation to peers.
+The ledger retains the most recent accepted source timestamp and digest even
+when a newer snapshot makes no policy changes.
