@@ -148,13 +148,14 @@ func sshAccessStatusFor(plan accessPlan, receipts map[string]deviceReceipt, pins
 func (w *workflow) compileAccess(plan accessPlan) (string, error) {
 	raw, err := compileAccess(plan, w.state.Receipts)
 	pins := w.sshPins(plan, w.state.Receipts)
-	if err != nil || len(pins) == 0 {
+	if err != nil || (len(pins) == 0 && len(w.state.InventoryGrants) == 0) {
 		return raw, err
 	}
 	var policy compiledPolicy
 	if err = json.Unmarshal([]byte(raw), &policy); err != nil {
 		return "", err
 	}
+	policy.Grants = append(policy.Grants, w.activeInventoryGrants(plan)...)
 	for i, s := range sshAccessStatusFor(plan, w.state.Receipts, pins) {
 		if !s.Active {
 			continue

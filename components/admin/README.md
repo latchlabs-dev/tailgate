@@ -255,3 +255,46 @@ Repair validates the projected complete plan and existing policy, persists a pen
 An already-blocked older deployment can use private operator requests with `restore_reauthenticated: true`, `reconcile: true` and an exact reviewed recovery plan. Review projects safe restoration without mutation; apply checks the original inventory/revision before restoring tags and using normal deny-all reconciliation and approval. It never infers a recovery plan or restores revoked devices.
 
 Existing installations can explicitly migrate personal source grants using an operator request with `migrate_user_services: true`. Review returns the expanded plan and user permission intent without changing state; apply requires the same inventory/revision. This preserves workload sources and expands each existing personal grant to the same verified user’s other approved devices. Managed endpoint revocations remain durable even with no current devices. Service catalog entries and intent survive device withdrawal; an unavailable destination grants nothing until approved again.
+
+## Out-of-band inventory tags and group access
+
+The optional inventory_access section of the private workflow configuration links approved devices to an external inventory. A separate job publishes a complete JSON snapshot to a local file. The controller needs only read access to that file. The Machines page filters verified nodes by inventory tag and shows the total external inventory count for each label.
+
+Example workflow configuration fragment (replace both illustrative fingerprints with verified SHA-256 values):
+
+```json
+{
+  "inventory_access": {
+    "snapshot": "/var/lib/inventory-export/inventory.json",
+    "max_age_seconds": 900,
+    "groups": {"support": ["subject-1"], "operators": ["subject-2"]},
+    "bindings": {
+      "kiosk-17": {
+        "node_id": "17",
+        "fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "external_fingerprint": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "rules": [
+      {"group": "support", "tag": "folder:west", "ports": ["tcp:22", "tcp:443"]},
+      {"group": "operators", "tag": "device:kiosk-17", "ports": ["*"]}
+    ]
+  }
+}
+```
+
+Use the verified Google subject from the company approval for each group member. The node fingerprint comes from the approved Tailgate receipt. Independently verify the external fingerprint at binding time. Full access permits all IP protocols and ports to matching devices. Restricted rules list exact TCP or UDP ports. Host firewalls, login credentials, and Tailgate SSH login rules continue to apply. Access from overlapping groups and existing device grants is additive.
+
+An exporter publishes this format with its actual UTC collection time. Place the file in a trusted directory with root ownership and service-group read permission (0640), or private service ownership (0600). Use atomic replacement. Labels are display text, while rule selectors use stable tag IDs.
+
+```json
+{
+  "version": 1,
+  "generated_at": "2026-12-09T12:00:00Z",
+  "devices": {"kiosk-17": ["folder:west", "device:kiosk-17"]},
+  "identities": {"kiosk-17": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+  "labels": {"folder:west": "West office"}
+}
+```
+
+The normal approval monitor checks the snapshot every 30 seconds. Membership and binding changes in private configuration take effect after the administrator service reloads its configuration on restart. Expiry, an unreadable snapshot, deletion, or a fingerprint mismatch withdraws the affected inventory-derived grants. The controller checks and reads back policy updates through its existing single-writer workflow. Removing this configuration withdraws its saved grants on reconciliation. A stopped controller cannot push revocations.

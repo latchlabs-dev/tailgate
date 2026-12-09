@@ -7,6 +7,7 @@ let data = null,
   query = "",
   filter = "all",
   owner = "all",
+  inventoryTag = "",
   userQuery = "",
   userStatus = "all",
   requestQuery = "",
@@ -113,6 +114,7 @@ function clearProtectedState() {
   query = "";
   filter = "all";
   owner = "all";
+  inventoryTag = "";
   userQuery = "";
   userStatus = "all";
   requestQuery = "";
@@ -546,6 +548,14 @@ function machines() {
       el("option", { value: u.id }, u.displayName || u.email || u.name),
     );
   ownerSelect.value = owner;
+  const tags = data.workflow?.inventory_tags || {};
+  const labels = data.workflow?.inventory_labels || {};
+  const tagSelect = el("select", {"aria-label": "Inventory tag"}, el("option", {value: ""}, "All inventory tags"));
+  const options = [...new Set([...Object.keys(labels), ...Object.values(tags).flat()])].sort();
+  for (const tag of options) tagSelect.append(el("option", {value: tag}, labels[tag] || tag));
+  if (!options.includes(inventoryTag)) inventoryTag = "";
+  tagSelect.value = inventoryTag;
+  tagSelect.addEventListener("change", () => { inventoryTag = tagSelect.value; fill(); });
   const counts = el("div", { class: "counts" }),
     list = el("div", { class: "table-scroll" });
   const fill = () => {
@@ -562,6 +572,7 @@ function machines() {
           .join(" ")
           .toLowerCase()
           .includes(query.toLowerCase()) &&
+        (!inventoryTag || (tags[n.id] || []).includes(inventoryTag)) &&
         (owner === "all" || n.user.id === owner) &&
         (filter === "all" ||
           (filter === "online" && n.online && !expired(n)) ||
@@ -569,7 +580,9 @@ function machines() {
           (filter === "expired" && expired(n))),
     );
     counts.replaceChildren(
-      `${matching.length} ${matching.length === 1 ? "device" : "devices"}`,
+      inventoryTag && data.workflow?.inventory_counts
+        ? `${matching.length} shown · ${data.workflow.inventory_counts[inventoryTag] || 0} in inventory`
+        : `${matching.length} ${matching.length === 1 ? "device" : "devices"}`,
       el(
         "span",
         { class: "connected" },
@@ -643,6 +656,7 @@ function machines() {
                   devicePlatform(n),
                 ),
                 badges(n),
+                ...(tags[n.id]?.length ? [el("div", {class: "secondary-text"}, tags[n.id].map(tag => labels[tag] || tag).join(" · "))] : []),
               ),
             ),
           ),
@@ -713,6 +727,7 @@ function machines() {
       ),
       state,
       ownerSelect,
+      ...(options.length ? [tagSelect] : []),
       button("↻ Refresh", "secondary refresh", refresh),
     ),
     counts,
@@ -1010,6 +1025,13 @@ function approvals() {
   const section = el("section", {}, heading("Access approvals", "Approve devices, select team members and grant exact services. Revision " + w.revision,
     w.writes && !w.blocked ? button("Propose changes", "primary", planEditor) : null));
   if (w.blocked) section.append(card("Access changes blocked", el("p", {class: "error"}, w.blocked), el("p", {}, "Reconciliation installs and verifies deny-all. Recreate and review a fresh plan before restoring access."), w.writes ? button("Reconcile to deny-all", "danger", () => showDialog("Reconcile access", el("p", {}, "This withdraws all network grants. It does not restore personal ownership of tagged devices."), button("Verify deny-all and reconcile", "danger", () => workflowAction("reconcile", {})))) : null));
+  if (w.inventory_unavailable) section.append(el("p", {class: "notice"}, "The inventory snapshot is unavailable or expired."));
+  if (w.inventory_rules?.length) {
+    const rules = w.inventory_rules.map(rule => el("p", {},
+      el("strong", {}, rule.group), " → ", w.inventory_labels?.[rule.tag] || rule.tag,
+      " · ", rule.ports.includes("*") ? "Full network access" : rule.ports.join(", ")));
+    section.append(card("Configured inventory access", ...rules));
+  }
   const company = w.requests || [];
   const reviewed = company.filter(r => r.status !== "pending").slice().reverse();
   const companyCard = card("Company access requests", el("p", {}, "Review new users before they begin device setup."),
