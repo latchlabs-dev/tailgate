@@ -10,9 +10,10 @@ UPSTREAM_FOOTER = ('<footer style="color: var(--md-default-fg-color--light); fon
                    'line-height: 1.6; margin-top: 4rem; text-align: center;">Powered by '
                    '<a href="https://github.com/juanfont/headscale" rel="noreferrer noopener" '
                    'target="_blank">Headscale</a></footer>')
+SKIP_LINK = '<a class="skip-link" href="#main">Skip to main content</a>'
 BRAND = ('<header class="enrollment-brand"><a href="/" aria-label="Tailgate home">'
          '<img src="/assets/tailgate-logo.svg" width="38" height="38" alt="">Tailgate</a></header>')
-FOOTER = ('<footer class="enrollment-footer"><span>Tailgate</span><nav aria-label="Information">'
+FOOTER = ('<footer class="enrollment-footer"><span>Tailgate</span><nav aria-label="Footer">'
           '<a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/support">Support</a></nav></footer>')
 
 
@@ -22,7 +23,7 @@ def replacements():
         ('<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect">', ''),
         ('<link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&family=Roboto+Mono:wght@400;700&display=swap" rel="stylesheet">', ''),
         ('</head>', '<link href="/assets/enrollment.css" rel="stylesheet"><meta name="robots" content="noindex"></head>'),
-        (UPSTREAM_MAIN, '<main class="tailgate-enrollment">'+BRAND),
+        (UPSTREAM_MAIN, SKIP_LINK+BRAND+'<main id="main" tabindex="-1" class="tailgate-enrollment">'),
         (UPSTREAM_FOOTER, FOOTER),
         ('<title>Headscale - Confirm node registration</title>', '<title>Confirm your device · Tailgate</title>'),
         ('<h2>Confirm node registration</h2>', '<h1>Confirm your device</h1>'),

@@ -22,7 +22,7 @@ TOKEN_SURFACE_PAIRS = {
 EXPLICIT_SURFACE_SELECTORS = (
     ":root",
     "dialog",
-    ".drawer",
+    "dialog.drawer",
     ".badge",
     ".badge.blue",
     ".badge.purple",

@@ -76,6 +76,10 @@ class PublicSiteTest(unittest.TestCase):
         self.assertIn('Confirm your device · Tailgate',body)
         self.assertIn('Tailgate home',body)
         self.assertNotIn('Powered by',body)
+        self.assertIn('<a class="skip-link" href="#main">Skip to main content</a><header class="enrollment-brand">',body)
+        self.assertIn('</header><main id="main" tabindex="-1" class="tailgate-enrollment">',body)
+        self.assertIn('<nav aria-label="Footer">',body)
+        self.assertNotIn('aria-label="Information"',body)
         self.assertIn(f'action="{action}"',body)
         self.assertIn('name="headscale_register_confirm"',body)
         self.assertIn('value="Headscale-CSRF-FIXTURE"',body)
@@ -123,6 +127,32 @@ class PublicSiteTest(unittest.TestCase):
         root=output.parent;config=root/'config.json'
         with self.assertRaises(ValueError):site.render(config,output)
         self.assertEqual((output/'unexpected-secret.json').read_text(),'unrelated')
+
+    def test_skip_links_and_unique_navigation_landmarks(self):
+        output, receipt = self.render(self.config)
+        pages = [
+            ('index.html', None),
+            ('privacy/index.html', '/privacy'),
+            ('terms/index.html', '/terms'),
+            ('support/index.html', '/support'),
+        ] + [(f'enrollment-errors/{status}.html', None) for status in receipt['enrollment_error_statuses']]
+        for filename, active_href in pages:
+            with self.subTest(filename=filename):
+                body = (output/filename).read_text()
+                self.assertIn('<body><a class="skip-link" href="#main">Skip to main content</a><header>', body)
+                self.assertIn('<main id="main" tabindex="-1">', body)
+                self.assertIn('<nav aria-label="Primary">', body)
+                self.assertIn('<nav aria-label="Footer">', body)
+                self.assertNotIn('aria-label="Information"', body)
+                header_part, footer_part = body.split('</header>', 1)
+                self.assertIn('<nav aria-label="Primary">', header_part)
+                self.assertIn('<nav aria-label="Footer">', footer_part)
+                if active_href:
+                    expected_link = f'href="{active_href}" aria-current="page"'
+                    self.assertEqual(body.count(expected_link), 2)
+                    self.assertEqual(body.count('aria-current="page"'), 2)
+                else:
+                    self.assertNotIn('aria-current="page"', body)
 
 
 if __name__=='__main__':unittest.main()

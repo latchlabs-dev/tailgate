@@ -82,8 +82,15 @@ def validate(c):
 def escape(value):return html.escape(value,quote=True)
 
 
-def navigation():
-    return '<nav aria-label="Information"><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/support">Support</a></nav>'
+NAV_LINKS = (('/privacy', 'Privacy'), ('/terms', 'Terms'), ('/support', 'Support'))
+
+
+def navigation(label, current_path=''):
+    links = ''.join(
+        f'<a href="{href}"' + (' aria-current="page"' if href == current_path else '') + f'>{name}</a>'
+        for href, name in NAV_LINKS
+    )
+    return f'<nav aria-label="{escape(label)}">{links}</nav>'
 
 
 def page(c,title,description,content,path):
@@ -92,8 +99,8 @@ def page(c,title,description,content,path):
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{escape(title)} · Tailgate</title><meta name="description" content="{escape(description)}">
 <link rel="canonical" href="{canonical}"><link rel="icon" href="/assets/tailgate-logo.svg" type="image/svg+xml"><link rel="stylesheet" href="/assets/site.css"></head>
-<body><header><a class="brand" href="/"><img src="/assets/tailgate-logo.svg" alt="" width="38" height="38">Tailgate</a>{navigation()}</header>
-<main>{content}</main><footer><span>Tailgate · Operated by {escape(c['operator_name'])}</span>{navigation()}</footer></body></html>\n'''
+<body><a class="skip-link" href="#main">Skip to main content</a><header><a class="brand" href="/"><img src="/assets/tailgate-logo.svg" alt="" width="38" height="38">Tailgate</a>{navigation('Primary', path)}</header>
+<main id="main" tabindex="-1">{content}</main><footer><span>Tailgate · Operated by {escape(c['operator_name'])}</span>{navigation('Footer', path)}</footer></body></html>\n'''
 
 
 def home(c):
