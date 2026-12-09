@@ -46,7 +46,8 @@ a {
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
-select:focus-visible {
+select:focus-visible,
+summary:focus-visible {
   outline: 3px solid #76a9dd;
   outline-offset: 3px;
 }
@@ -679,8 +680,12 @@ main.login-shell {
 }
 .toast {
   position: fixed;
+  top: auto;
+  right: auto;
   bottom: 26px;
   left: 50%;
+  margin: 0;
+  border: 0;
   transform: translateX(-50%);
   background: #293a27;
   color: #fff;
@@ -740,12 +745,23 @@ dialog label {
   margin-top: 25px;
 }
 .close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
   background: transparent;
   border: 0;
+  border-radius: 6px;
   color: #7b8d6b;
   font-size: 21px;
-  padding: 0 3px;
+  line-height: 1;
+  padding: 0;
   float: right;
+}
+.close:hover {
+  background: #f0f3ec;
+  color: #2e3826;
 }
 .platforms {
   display: flex;
@@ -757,16 +773,18 @@ dialog label {
   border-color: #b8caa5;
   color: #4d6835;
 }
-.drawer {
+dialog.drawer {
   position: fixed;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  z-index: 10;
+  inset: 0 0 0 auto;
+  margin: 0 0 0 auto;
   width: 440px;
   max-width: 100%;
+  height: 100dvh;
+  max-height: none;
   background: #fff;
+  border: 0;
   border-left: 1px solid #d8e1ce;
+  border-radius: 0;
   padding: 29px;
   box-shadow: -10px 0 40px #1f331b18;
   overflow-y: auto;
@@ -958,8 +976,9 @@ dialog label {
   .footer span:last-child {
     display: none;
   }
-  .drawer {
+  dialog.drawer {
     width: 100%;
+    border-left: 0;
   }
   .counts {
     margin-bottom: 8px;

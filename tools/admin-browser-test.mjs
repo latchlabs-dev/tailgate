@@ -80,9 +80,30 @@ class Element extends DOMNode {
       ),
     );
   }
-  focus() {}
+  focus() {
+    if (this._doc) this._doc.activeElement = this;
+  }
+  get isConnected() {
+    let node = this;
+    while (node.parent) node = node.parent;
+    return node.tagName === "body";
+  }
+  contains(other) {
+    for (let node = other; node; node = node.parent) {
+      if (node === this) return true;
+    }
+    return false;
+  }
+  closest(selector) {
+    for (let node = this; node; node = node.parent) {
+      if (node instanceof Element && matches(node, selector)) return node;
+    }
+    return null;
+  }
   close() {
+    const wasOpen = this.open;
     this.open = false;
+    if (wasOpen) this.dispatch("close");
   }
   showModal() {
     this.open = true;
@@ -134,7 +155,37 @@ function matches(element, selector) {
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 function harness() {
   const root = new Element("body");
-  const header = new Element("header"), footer = new Element("footer");
+  const docEvents = new Map();
+  const document = {
+    title: "Tailgate",
+    body: root,
+    activeElement: root,
+    querySelector: (selector) => root.querySelector(selector),
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
+    createElement: (tag) => {
+      const el = new Element(tag);
+      el._doc = document;
+      return el;
+    },
+    createTextNode: (text) => {
+      const node = new DOMNode();
+      node.textContent = text;
+      return node;
+    },
+    addEventListener(type, callback) {
+      if (!docEvents.has(type)) docEvents.set(type, []);
+      docEvents.get(type).push(callback);
+    },
+    dispatch(type, event = {}) {
+      return Promise.all(
+        (docEvents.get(type) || []).map((callback) =>
+          callback({ target: root, preventDefault() {}, ...event }),
+        ),
+      );
+    },
+  };
+  root._doc = document;
+  const header = document.createElement("header"), footer = document.createElement("footer");
   header.setAttribute("id", "console-header");
   footer.setAttribute("id", "console-footer");
   // Model the hard-hidden attributes from the shipped document, before JS runs.
@@ -147,7 +198,7 @@ function harness() {
     "main", "modal", "drawer", "toast", "signout", "network-name",
     "mode-badge", "updated", "public-links",
   ]) {
-    const element = new Element(id === "modal" ? "dialog" : "div");
+    const element = document.createElement(id === "modal" || id === "drawer" ? "dialog" : "div");
     element.setAttribute("id", id);
     if (["signout", "network-name", "mode-badge"].includes(id)) header.append(element);
     else if (["updated", "public-links"].includes(id)) footer.append(element);
@@ -155,22 +206,10 @@ function harness() {
   }
   root.append(footer);
   for (const page of ["machines", "users", "access", "dns", "settings"]) {
-    const link = new Element("a");
+    const link = document.createElement("a");
     link.setAttribute("data-page", page);
     header.append(link);
   }
-  const document = {
-    title: "Tailgate",
-    querySelector: (selector) => root.querySelector(selector),
-    querySelectorAll: (selector) => root.querySelectorAll(selector),
-    createElement: (tag) => new Element(tag),
-    createTextNode: (text) => {
-      const node = new DOMNode();
-      node.textContent = text;
-      return node;
-    },
-    addEventListener() {},
-  };
   const requests = [];
   const navigations = [];
   const context = createContext({
@@ -259,7 +298,7 @@ function assertSignedOut(h) {
   assert.ok(h.document.querySelector(".login"));
   assert.equal(h.run("data"), null);
   assert.equal(h.run("csrf"), "");
-  assert.equal(h.element("drawer").hidden, true);
+  assert.equal(h.element("drawer").open, false);
   assert.equal(h.element("drawer").textContent, "");
   assert.equal(h.element("modal").open, false);
   assert.equal(h.element("modal").textContent, "");
@@ -711,7 +750,7 @@ test("Services shows people and user detail shows their exact assigned services"
   assert.match(h.element("main").textContent,/1 person has access/);
   const person=h.element("main").querySelectorAll("button").find(b=>b.textContent==="Alice Example");
   await person.dispatch("click");
-  assert.equal(h.element("drawer").hidden,false);
+  assert.equal(h.element("drawer").open,true);
   assert.match(h.element("drawer").textContent,/Service permissions/);
   assert.match(h.element("drawer").textContent,/Dashboard/);
   assert.match(h.element("drawer").textContent,/TCP 8443/);
@@ -763,4 +802,83 @@ test("blocked services hide mutation controls and a delayed proposal cannot rest
   const action=h.element('modal').querySelectorAll('button').find(b=>b.textContent==='Review changes').dispatch('click');
   const req=h.take('/api/workflow/service-propose');await h.run('showLogin()');req.reply({ok:true,proposal_id:'stale'});await action;
   assertSignedOut(h);assert.equal(h.requests.length,0);assert.equal(h.element('modal').open,false);
+});
+
+test("overlay close buttons expose accessible labels and hide decorative glyph", async () => {
+  const h = await signedIn();
+  h.run('location.hash = "#machines"; render();');
+  const deviceBtn = h.element("main").querySelector(".device-link");
+  deviceBtn.focus();
+  await deviceBtn.dispatch("click");
+  const drawerClose = h.element("drawer").querySelector(".close");
+  assert.equal(h.element("drawer").open, true);
+  assert.equal(drawerClose.attributes.get("aria-label"), "Close device details");
+  assert.equal(drawerClose.querySelector("span").attributes.get("aria-hidden"), "true");
+  assert.equal(drawerClose.querySelector("span").textContent, "×");
+  assert.equal(h.document.activeElement, drawerClose);
+  await drawerClose.dispatch("click");
+  assert.equal(h.element("drawer").open, false);
+  assert.equal(h.document.activeElement, deviceBtn);
+
+  h.run('showDialog("Test modal", el("p", {}, "body"))');
+  const modalClose = h.element("modal").querySelector(".close");
+  assert.equal(modalClose.attributes.get("aria-label"), "Close dialog");
+  assert.equal(modalClose.querySelector("span").attributes.get("aria-hidden"), "true");
+  await modalClose.dispatch("click");
+  assert.equal(h.element("modal").open, false);
+
+  h.run(`data.workflow = ${JSON.stringify(permissionsFixture)}; location.hash = "#users"; render();`);
+  const personBtn = h.element("main").querySelector(".person-link");
+  personBtn.focus();
+  await personBtn.dispatch("click");
+  const userClose = h.element("drawer").querySelector(".close");
+  assert.equal(userClose.attributes.get("aria-label"), "Close user details");
+  assert.equal(userClose.querySelector("span").attributes.get("aria-hidden"), "true");
+  await userClose.dispatch("click");
+  assert.equal(h.element("drawer").open, false);
+  assert.equal(h.document.activeElement, personBtn);
+});
+
+test("row-action menu restores focus to summary on Escape, outside click, drawer close, and modal close", async () => {
+  const h = await signedIn();
+  h.run('location.hash = "#machines"; render();');
+  const rowAction = h.element("main").querySelector(".row-action");
+  const summary = rowAction.querySelector("summary");
+  const menuButtons = rowAction.querySelectorAll(".menu button");
+  const viewDetails = menuButtons.find((b) => b.textContent === "View details");
+  const renameBtn = menuButtons.find((b) => b.textContent === "Rename…");
+
+  // Escape inside row menu returns focus to summary
+  rowAction.open = true;
+  viewDetails.focus();
+  await h.document.dispatch("keydown", { key: "Escape" });
+  assert.equal(rowAction.open, false);
+  assert.equal(h.document.activeElement, summary);
+
+  // Outside click while focus is inside row menu returns focus to summary
+  rowAction.open = true;
+  viewDetails.focus();
+  await h.document.dispatch("pointerdown", { target: h.element("main") });
+  h.document.activeElement = h.document.body;
+  await h.document.dispatch("click", { target: h.element("main") });
+  assert.equal(rowAction.open, false);
+  assert.equal(h.document.activeElement, summary);
+
+  // Opening drawer from row menu and closing restores focus to summary
+  rowAction.open = true;
+  viewDetails.focus();
+  await viewDetails.dispatch("click");
+  assert.equal(rowAction.open, false);
+  assert.equal(h.element("drawer").open, true);
+  h.element("drawer").close();
+  assert.equal(h.document.activeElement, summary);
+
+  // Opening modal from row menu and closing restores focus to summary
+  rowAction.open = true;
+  renameBtn.focus();
+  await renameBtn.dispatch("click");
+  assert.equal(rowAction.open, false);
+  assert.equal(h.element("modal").open, true);
+  h.element("modal").close();
+  assert.equal(h.document.activeElement, summary);
 });
