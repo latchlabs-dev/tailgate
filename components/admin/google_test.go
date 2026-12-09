@@ -550,12 +550,12 @@ func TestGoogleErrorPageAndCorrelation(t *testing.T) {
 	if w.Code != http.StatusForbidden || w.Header().Get("Content-Type") != "text/html; charset=utf-8" || sessionCookie(w) != nil {
 		t.Fatal("error page is not unauthenticated HTML")
 	}
-	for _, expected := range []string{"Sign-in unsuccessful", "approved administrator account", u.Query().Get("ref"), `href="/auth/google/start"`, `href="/start"`, "https://control.example.com/privacy"} {
+	for _, expected := range []string{"Sign-in unsuccessful", "approved administrator account", u.Query().Get("ref"), `href="/auth/google/start"`, `aria-label="Sign in with Google"`, `href="/start"`, "https://control.example.com/privacy"} {
 		if !strings.Contains(w.Body.String(), expected) {
 			t.Fatal("error page missing safe retry, disclosure or correlation")
 		}
 	}
-	for _, forbidden := range []string{"console-header", "data-page", "<script", "good-code", state, "mallory@example.com", "alice@example.com", googleTestSecret} {
+	for _, forbidden := range []string{"Try Google sign-in again", "console-header", "data-page", "<script", "good-code", state, "mallory@example.com", "alice@example.com", googleTestSecret} {
 		if strings.Contains(w.Body.String(), forbidden) || strings.Contains(u.String(), forbidden) {
 			t.Fatal("error page exposed console or private callback data")
 		}
