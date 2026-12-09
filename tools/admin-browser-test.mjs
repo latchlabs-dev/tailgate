@@ -60,6 +60,7 @@ class Element extends DOMNode {
     this.className = "";
     this.classList = {add: (...names) => {this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" ");}};
     this.style = {};
+    this.focusCount = 0;
   }
   setAttribute(key, value) {
     this.attributes.set(key, String(value));
@@ -80,7 +81,9 @@ class Element extends DOMNode {
       ),
     );
   }
-  focus() {}
+  focus() {
+    this.focusCount++;
+  }
   close() {
     this.open = false;
   }
@@ -134,15 +137,17 @@ function matches(element, selector) {
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 function harness() {
   const root = new Element("body");
-  const header = new Element("header"), footer = new Element("footer");
+  const skip = new Element("a"), header = new Element("header"), footer = new Element("footer");
+  skip.setAttribute("id", "skip-link");
+  skip.setAttribute("href", "#main");
   header.setAttribute("id", "console-header");
   footer.setAttribute("id", "console-footer");
   // Model the hard-hidden attributes from the shipped document, before JS runs.
-  for (const node of [header, footer]) {
+  for (const node of [skip, header, footer]) {
     const tag = html.match(new RegExp(`<${node.tagName}[^>]*id="${node.attributes.get("id")}"[^>]*>`))?.[0];
     node.hidden = !!tag && /\bhidden\b/.test(tag);
   }
-  root.append(header);
+  root.append(skip, header);
   for (const id of [
     "main", "modal", "drawer", "toast", "signout", "network-name",
     "mode-badge", "updated", "public-links",
@@ -231,6 +236,7 @@ function visible(element) {
   return true;
 }
 function assertConsoleHidden(h) {
+  assert.equal(visible(h.element("skip-link")), false);
   assert.equal(visible(h.element("console-header")), false);
   assert.equal(visible(h.element("console-footer")), false);
   for (const link of h.document.querySelectorAll("[data-page]"))
@@ -239,6 +245,7 @@ function assertConsoleHidden(h) {
     assert.equal(visible(h.element(id)), false, `${id} is hidden`);
 }
 function assertConsoleVisible(h) {
+  assert.equal(visible(h.element("skip-link")), true);
   assert.equal(visible(h.element("console-header")), true);
   assert.equal(visible(h.element("console-footer")), true);
   for (const link of h.document.querySelectorAll("[data-page]"))
@@ -763,4 +770,22 @@ test("blocked services hide mutation controls and a delayed proposal cannot rest
   const action=h.element('modal').querySelectorAll('button').find(b=>b.textContent==='Review changes').dispatch('click');
   const req=h.take('/api/workflow/service-propose');await h.run('showLogin()');req.reply({ok:true,proposal_id:'stale'});await action;
   assertSignedOut(h);assert.equal(h.requests.length,0);assert.equal(h.element('modal').open,false);
+});
+test("skip link stays hidden on login and focuses main without changing the active route", async () => {
+  const h = await signedIn();
+  assert.ok(html.includes('<a class="skip-link" id="skip-link" href="#main" hidden>Skip to main content</a>'));
+  assert.ok(html.includes('id="main" tabindex="-1"'));
+  for (const page of ["users", "services", "access", "bridge", "dns", "settings"]) {
+    h.run(`location.hash = '#${page}'; render();`);
+    const beforeFocus = h.element("main").focusCount;
+    let prevented = false;
+    await h.element("skip-link").dispatch("click", {
+      preventDefault() { prevented = true; },
+    });
+    assert.equal(prevented, true, `skip link prevents hash navigation on #${page}`);
+    assert.equal(h.element("main").focusCount, beforeFocus + 1, `skip link focuses #main on #${page}`);
+    assert.equal(h.run("location.hash"), `#${page}`, `skip link preserves #${page} route`);
+  }
+  await h.run("showLogin()");
+  assertSignedOut(h);
 });
