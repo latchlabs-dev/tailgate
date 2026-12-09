@@ -14,7 +14,7 @@
         <h1 id="error-title">Sign-in unsuccessful</h1>
         <div class="login-error" role="alert">{{.Message}}</div>
         {{if .Reference}}<p class="error-reference">Error reference<br><code>{{.Reference}}</code></p>{{end}}
-        <a class="primary google-signin" href="/auth/google/start" aria-label="Try Google sign-in again"><img src="/google-sign-in.png" alt="Sign in with Google" width="177" height="40"></a>
+        <a class="primary google-signin" href="/auth/google/start" aria-label="Sign in with Google"><img src="/google-sign-in.png" alt="Sign in with Google" width="177" height="40"></a>
         <p>Requesting company access? <a href="/start">Get started</a></p>
         {{if .PublicSiteURL}}<nav class="information-links" aria-label="Tailgate information"><a href="{{.PublicSiteURL}}/privacy">Privacy</a><a href="{{.PublicSiteURL}}/terms">Terms</a><a href="{{.PublicSiteURL}}/support">Support</a></nav>{{end}}
       </section>
