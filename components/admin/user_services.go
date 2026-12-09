@@ -54,7 +54,7 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 		if id == "" {
 			continue
 		}
-		if r.Status == "revoked" && users[id] != nil && users[id].Status == "approved" {
+		if users[id] != nil && users[id].ReviewedAt > r.ReviewedAt {
 			continue
 		}
 		users[id] = &permissionUser{

@@ -213,6 +213,9 @@ func TestPermissionUsersEnrichesRequestMetadataAndRejectsRevokedServiceGrants(t 
 			Reviewer: "admin@example.com [admin-subject]",
 		},
 		{
+			ID: randomToken(), Subject: "subject-revoked", Email: "former@example.com", Status: "approved", ReviewedAt: "2026-01-01T12:00:00Z",
+		},
+		{
 			ID: revokedReqID, Subject: "subject-revoked", Email: "former@example.com",
 			Reason: "Contractor access", Status: "revoked",
 			CreatedAt: "2026-01-02T10:00:00Z", ReviewedAt: "2026-01-03T12:00:00Z",

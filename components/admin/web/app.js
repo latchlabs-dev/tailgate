@@ -15,7 +15,12 @@ let data = null,
   authEpoch = 0,
   signingOut = false,
   authMode = "unknown",
-  publicSiteURL = "";
+  publicSiteURL = "",
+  drawerReturnFocus = null,
+  drawerRestoreFocus = true,
+  modalReturnFocus = null,
+  modalRestoreFocus = true,
+  pointerDownRowAction = null;
 const pendingRequests = new Set();
 const el = (tag, attrs = {}, ...children) => {
   const n = document.createElement(tag);
@@ -32,6 +37,12 @@ const el = (tag, attrs = {}, ...children) => {
 };
 const button = (label, cls, fn) =>
   el("button", { class: cls, type: "button", onclick: fn }, label);
+const closeButton = (label, onClose) =>
+  el(
+    "button",
+    { class: "close", type: "button", "aria-label": label, onclick: onClose },
+    el("span", { "aria-hidden": "true" }, "×"),
+  );
 const humanDate = (value) => {
   if (!value || value.startsWith("0001-")) return "Not reported";
   const d = new Date(value);
@@ -59,17 +70,35 @@ const noExpiry = (n) => !n.expiry || n.expiry.startsWith("0001-");
 const expired = (n) => !noExpiry(n) && new Date(n.expiry) < new Date();
 const isExit = (n) =>
   (n.approvedRoutes || []).some((r) => r === "0.0.0.0/0" || r === "::/0");
+function hideToast() {
+  const t = document.querySelector("#toast");
+  if (!t) return;
+  if (typeof t.hidePopover === "function") {
+    try {
+      if (t.matches?.(":popover-open")) t.hidePopover();
+    } catch {}
+  }
+  t.hidden = true;
+}
 const toast = (message) => {
   const t = document.querySelector("#toast");
   t.textContent = message;
   t.hidden = false;
+  if (typeof t.showPopover === "function") {
+    try {
+      if (t.matches?.(":popover-open")) t.hidePopover();
+      t.showPopover();
+    } catch {}
+  }
   clearTimeout(timer);
   timer = setTimeout(() => {
-    t.hidden = true;
+    hideToast();
   }, 3000);
 };
 class StaleRequest extends Error {}
 function setConsoleVisible(visible) {
+  const skip = document.querySelector("#skip-link");
+  if (skip) skip.hidden = !visible;
   document.querySelector("#console-header").hidden = !visible;
   document.querySelector("#console-footer").hidden = !visible;
   main.className = visible ? "wrap" : "wrap login-shell";
@@ -88,13 +117,13 @@ function clearProtectedState() {
   userStatus = "all";
   requestQuery = "";
   showAllRequests = false;
-  drawer.hidden = true;
+  closeDrawer({ restoreFocus: false });
   drawer.replaceChildren();
-  modal.close();
+  closeModal({ restoreFocus: false });
   modal.replaceChildren();
   clearTimeout(timer);
   const notice = document.querySelector("#toast");
-  notice.hidden = true;
+  hideToast();
   notice.textContent = "";
   document.querySelector("#signout").hidden = true;
   document.querySelector("#network-name").textContent = "Your network";
@@ -203,13 +232,53 @@ function icon(n) {
     "▣";
   return el("span", { class: "os-icon", "aria-hidden": "true" }, symbol);
 }
-function showDialog(title, ...content) {
-  modal.replaceChildren(
-    button("×", "close", () => modal.close()),
-    el("h2", { id: "modal-title" }, title),
-    ...content.filter(node => node !== null && node !== undefined),
+function activeFocusTarget(explicitTarget) {
+  if (explicitTarget) return explicitTarget;
+  const active = document.activeElement;
+  if (!active || active === document.body) return null;
+  const rowAction = active.closest?.(".row-action");
+  return rowAction ? rowAction.querySelector("summary") : active;
+}
+function openDrawer(nodes, returnFocusTarget) {
+  if (returnFocusTarget) drawerReturnFocus = returnFocusTarget;
+  else if (!drawer.open) drawerReturnFocus = activeFocusTarget();
+  drawerRestoreFocus = true;
+  drawer.replaceChildren(
+    ...nodes.filter((node) => node !== null && node !== undefined),
   );
-  modal.showModal();
+  if (!drawer.open) drawer.showModal();
+  drawer.querySelector(".close")?.focus();
+}
+function closeDrawer({ restoreFocus = true } = {}) {
+  drawerRestoreFocus = restoreFocus;
+  if (!restoreFocus) drawerReturnFocus = null;
+  if (drawer.open) drawer.close();
+}
+function closeModal({ restoreFocus = true } = {}) {
+  modalRestoreFocus = restoreFocus;
+  if (!restoreFocus) modalReturnFocus = null;
+  if (modal.open) modal.close();
+}
+function showDialog(title, ...content) {
+  let returnFocusTarget;
+  const last = content[content.length - 1];
+  if (
+    last &&
+    typeof last === "object" &&
+    !(last instanceof Node) &&
+    "returnFocusTarget" in last
+  ) {
+    returnFocusTarget = content.pop().returnFocusTarget;
+  }
+  if (returnFocusTarget) modalReturnFocus = returnFocusTarget;
+  else if (!modal.open) modalReturnFocus = activeFocusTarget();
+  modalRestoreFocus = true;
+  modal.replaceChildren(
+    closeButton("Close dialog", () => modal.close()),
+    el("h2", { id: "modal-title" }, title),
+    ...content.filter((node) => node !== null && node !== undefined),
+  );
+  if (!modal.open) modal.showModal();
 }
 function informationLinks() {
   if (!publicSiteURL) return null;
@@ -236,15 +305,12 @@ function closeActions(details) {
   });
 }
 function actions(n) {
-  const details = el(
-    "details",
-    { class: "row-action" },
-    el("summary", { "aria-label": "Actions for " + deviceName(n) }, "⋯"),
-  );
+  const summary = el("summary", { "aria-label": "Actions for " + deviceName(n) }, "⋯");
+  const details = el("details", { class: "row-action" }, summary);
   details.addEventListener("toggle", () => {
     if (details.open) {
       closeActions(details);
-      const rect = details.querySelector("summary").getBoundingClientRect();
+      const rect = summary.getBoundingClientRect();
       menu.style.top = `${Math.max(8, Math.min(innerHeight - 160, rect.bottom + 6))}px`;
       menu.style.right = `${Math.max(16, innerWidth - rect.right)}px`;
     }
@@ -254,7 +320,7 @@ function actions(n) {
     { class: "menu" },
     button("View details", "", () => {
       details.open = false;
-      showDevice(n);
+      showDevice(n, summary);
     }),
   );
   if (data.writes)
@@ -266,21 +332,13 @@ function actions(n) {
       menu.append(
         button(title, action === "delete" ? "remove" : "", () => {
           details.open = false;
-          changeDevice(n, action);
+          changeDevice(n, action, summary);
         }),
       );
   details.append(menu);
   return details;
 }
-function showDevice(n) {
-  drawer.hidden = false;
-  drawer.replaceChildren(
-    button("×", "close", () => (drawer.hidden = true)),
-    icon(n),
-    el("h2", { id: "drawer-title" }, deviceName(n)),
-    status(n),
-    badges(n),
-  );
+function showDevice(n, returnFocusTarget) {
   const rows = [
     ["Address", (n.ipAddresses || []).join("\n") || "Not reported"],
     [
@@ -303,14 +361,22 @@ function showDevice(n) {
   ];
   const dl = el("dl", { class: "definition" });
   for (const [k, v] of rows) dl.append(el("dt", {}, k), el("dd", {}, v));
-  drawer.append(dl);
-  if (n.ipAddresses?.length)
-    drawer.append(
-      button("Copy address", "secondary", () => copy(n.ipAddresses[0])),
-    );
-  drawer.querySelector(".close").focus();
+  openDrawer(
+    [
+      closeButton("Close device details", () => closeDrawer()),
+      icon(n),
+      el("h2", { id: "drawer-title" }, deviceName(n)),
+      status(n),
+      badges(n),
+      dl,
+      n.ipAddresses?.length
+        ? button("Copy address", "secondary", () => copy(n.ipAddresses[0]))
+        : null,
+    ],
+    returnFocusTarget,
+  );
 }
-function changeDevice(n, action) {
+function changeDevice(n, action, returnFocusTarget) {
   const name = deviceName(n),
     input = el("input", {
       id: "device-change",
@@ -351,7 +417,7 @@ function changeDevice(n, action) {
         );
         if (epoch !== authEpoch) return;
         modal.close();
-        drawer.hidden = true;
+        closeDrawer({ restoreFocus: false });
         await refresh();
         if (epoch !== authEpoch || !data) return;
         toast(data.demo ? "Sample device updated" : "Device updated");
@@ -379,6 +445,7 @@ function changeDevice(n, action) {
       button("Cancel", "secondary", () => modal.close()),
       save,
     ),
+    { returnFocusTarget },
   );
   input.focus();
 }
@@ -567,7 +634,9 @@ function machines() {
               el(
                 "div",
                 {},
-                button(deviceName(n), "device-link", () => showDevice(n)),
+                button(deviceName(n), "device-link", (e) =>
+                  showDevice(n, e?.currentTarget || e?.target),
+                ),
                 el(
                   "div",
                   { class: "secondary-text" },
@@ -662,7 +731,9 @@ function permissionUsers() {
 }
 const personName = u => u.name || u.displayName || u.email || "Unnamed user";
 function personButton(u) {
-  return button(personName(u), "person-link", () => showUser(u));
+  return button(personName(u), "person-link", (e) =>
+    showUser(u, e?.currentTarget || e?.target),
+  );
 }
 function userAdmissionStatus(u) {
   if (u.status === "approved" || u.status === "revoked" || u.status === "legacy") return u.status;
@@ -699,7 +770,7 @@ function reviewCompanyRequest(entry, decision) {
       await request("/api/requests/review", {id:entry.id, decision, note:note.value, auto_access});
       if (epoch !== authEpoch) return;
       modal.close();
-      drawer.hidden = true;
+      closeDrawer({ restoreFocus: false });
       await refresh();
       if (epoch === authEpoch) toast(decision === "revoked" ? "Company access revoked" : "Company request reviewed");
     } catch (e) { if (epoch === authEpoch && !(e instanceof StaleRequest)) { error.hidden=false; error.textContent=e.message; submit.disabled=false; } }
@@ -715,12 +786,11 @@ function revokeUser(u) {
   const entry = (data.workflow?.requests || []).find(r => r.id === u.request_id) || { id: u.request_id, email: u.email || personName(u), reason: "" };
   reviewCompanyRequest(entry, "revoked");
 }
-function showUser(u) {
+function showUser(u, returnFocusTarget) {
   const permissions = u.services || [];
   const devices = (u.device_ids || []).map(id => data.nodes.find(n => String(n.id) === String(id))).filter(Boolean);
   const st = data.workflow ? userAdmissionStatus(u) : null;
-  drawer.hidden = false;
-  drawer.replaceChildren(...[button("×", "close", () => (drawer.hidden = true)),
+  openDrawer([closeButton("Close user details", () => closeDrawer()),
     el("h2", {id:"drawer-title"}, personName(u)), el("p", {class:"secondary-text"}, u.email || "Email not reported"),
     st ? el("div", {class:"drawer-status"}, userStatusBadge(st), el("span", {class:"secondary-text"}, userReviewMeta(u))) : null,
     el("h3", {}, "Service permissions"),
@@ -728,13 +798,12 @@ function showUser(u) {
     ...permissions.map(service => el("div", {class:"permission-item"}, el("strong", {}, service.name),
       el("p", {}, serviceDevice(service.destination_id)), el("span", {class:"badge blue"}, service.port.toUpperCase().replace(":", " ")))),
     !permissions.length ? el("p", {class:"permission-empty"}, data.workflow ? "No service permissions assigned." : "Service permissions are managed by your network policy.") : null,
-    data.workflow ? el("a", {href:"#services", onclick:() => (drawer.hidden = true)}, "Manage permissions in Services") : null,
+    data.workflow ? el("a", {href:"#services", onclick:() => closeDrawer({ restoreFocus: false })}, "Manage permissions in Services") : null,
     el("h3", {}, "Devices"), ...devices.map(n => el("p", {}, deviceName(n))),
     !devices.length ? el("p", {class:"secondary-text"}, "No enrolled devices.") : null,
     canRevokeUser(u) ? el("div", {class:"drawer-offboard"},
       el("p", {class:"secondary-text"}, "Stops future automatic device admission and withdraws all approved devices and service grants."),
-      button("Revoke company access", "danger", () => revokeUser(u))) : null].filter(node => node !== null));
-  drawer.querySelector(".close").focus();
+      button("Revoke company access", "danger", () => revokeUser(u))) : null], returnFocusTarget);
 }
 function users() {
   const workflow = !!data.workflow;
@@ -1388,7 +1457,7 @@ function bridge() {
 }
 function render() {
   if (!data) return;
-  drawer.hidden = true;
+  closeDrawer({ restoreFocus: false });
   const page = ["machines", "users", "services", "access", "bridge", "dns", "settings"].includes(
     location.hash.slice(1),
   )
@@ -1551,25 +1620,101 @@ document.querySelector("#signout").addEventListener("click", async () => {
     if (submit) submit.disabled = false;
   }
 });
+document.querySelector("#skip-link")?.addEventListener("click", (e) => {
+  e.preventDefault();
+  main.focus();
+});
 window.addEventListener("hashchange", render);
+function restoreFocusIfConnected(target) {
+  if (target?.isConnected && typeof target.focus === "function") target.focus();
+}
+function dismissOnBackdropClick(dialogEl, onClose) {
+  dialogEl.addEventListener("click", (e) => {
+    if (e.target === dialogEl) {
+      const r = dialogEl.getBoundingClientRect();
+      if (
+        e.clientX < r.left ||
+        e.clientX > r.right ||
+        e.clientY < r.top ||
+        e.clientY > r.bottom
+      )
+        onClose();
+    }
+  });
+}
+function trapTabInDialog(dialogEl) {
+  dialogEl.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab" || !dialogEl.open) return;
+    const focusable = [
+      ...dialogEl.querySelectorAll(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
+      ),
+    ].filter((el) => !el.hidden && el.offsetParent !== null);
+    if (!focusable.length) return;
+    const first = focusable[0],
+      last = focusable[focusable.length - 1];
+    if (
+      e.shiftKey &&
+      (document.activeElement === first ||
+        !dialogEl.contains?.(document.activeElement))
+    ) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  });
+}
+drawer.addEventListener("close", () => {
+  const target = drawerRestoreFocus ? drawerReturnFocus : null;
+  drawerReturnFocus = null;
+  drawerRestoreFocus = true;
+  restoreFocusIfConnected(target);
+});
+modal.addEventListener("close", () => {
+  const target = modalRestoreFocus ? modalReturnFocus : null;
+  modalReturnFocus = null;
+  modalRestoreFocus = true;
+  restoreFocusIfConnected(target);
+});
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    drawer.hidden = true;
-    document.querySelectorAll(".row-action").forEach((d) => (d.open = false));
+    const active = document.activeElement;
+    let restoreSummary = null;
+    document.querySelectorAll(".row-action[open]").forEach((d) => {
+      if (active && d.contains?.(active))
+        restoreSummary = d.querySelector("summary");
+      d.open = false;
+    });
+    restoreFocusIfConnected(restoreSummary);
   }
 });
-modal.addEventListener("click", (e) => {
-  if (e.target === modal) {
-    const r = modal.getBoundingClientRect();
-    if (
-      e.clientX < r.left ||
-      e.clientX > r.right ||
-      e.clientY < r.top ||
-      e.clientY > r.bottom
-    )
-      modal.close();
-  }
+document.addEventListener("pointerdown", (e) => {
+  const active = document.activeElement;
+  pointerDownRowAction = null;
+  document.querySelectorAll(".row-action[open]").forEach((d) => {
+    if (!d.contains?.(e.target) && active && d.contains?.(active))
+      pointerDownRowAction = d;
+  });
 });
+document.addEventListener("click", (e) => {
+  const active = document.activeElement;
+  const focusedMenu = pointerDownRowAction;
+  pointerDownRowAction = null;
+  document.querySelectorAll(".row-action[open]").forEach((d) => {
+    if (d.contains?.(e.target)) return;
+    const hadFocus =
+      (active && d.contains?.(active)) ||
+      (focusedMenu === d && (!active || active === document.body));
+    d.open = false;
+    if (hadFocus) restoreFocusIfConnected(d.querySelector("summary"));
+  });
+});
+dismissOnBackdropClick(modal, () => modal.close());
+dismissOnBackdropClick(drawer, () => closeDrawer());
+trapTabInDialog(modal);
+trapTabInDialog(drawer);
 (async () => {
   const epoch = authEpoch;
   try {
