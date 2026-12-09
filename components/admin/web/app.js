@@ -7,6 +7,10 @@ let data = null,
   query = "",
   filter = "all",
   owner = "all",
+  userQuery = "",
+  userStatus = "all",
+  requestQuery = "",
+  showAllRequests = false,
   timer,
   authEpoch = 0,
   signingOut = false,
@@ -109,6 +113,10 @@ function clearProtectedState() {
   query = "";
   filter = "all";
   owner = "all";
+  userQuery = "";
+  userStatus = "all";
+  requestQuery = "";
+  showAllRequests = false;
   closeDrawer({ restoreFocus: false });
   drawer.replaceChildren();
   closeModal({ restoreFocus: false });
@@ -727,62 +735,161 @@ function personButton(u) {
     showUser(u, e?.currentTarget || e?.target),
   );
 }
+function userAdmissionStatus(u) {
+  if (u.status === "approved" || u.status === "revoked" || u.status === "legacy") return u.status;
+  return u.request_id ? "approved" : "legacy";
+}
+function userStatusBadge(st) {
+  const label = { approved: "Approved", revoked: "Revoked", legacy: "Legacy" }[st] || "Legacy";
+  return el("span", { class: "pill" + (st === "approved" ? "" : " muted") }, label);
+}
+function userReviewMeta(u) {
+  const st = userAdmissionStatus(u);
+  if (st === "legacy") return "Device or legacy access (no company request)";
+  const parts = [st === "approved" ? "Approved" : "Revoked"];
+  if (u.reviewed_at) parts.push(humanDate(u.reviewed_at));
+  if (u.reviewer) parts.push("by " + u.reviewer);
+  return parts.join(" ");
+}
+function canRevokeUser(u) {
+  return !!(data.workflow?.writes && userAdmissionStatus(u) === "approved" && u.request_id);
+}
+function reviewCompanyRequest(entry, decision) {
+  const w = data.workflow;
+  const note = el("textarea", {rows:"3", maxlength:"1000", "aria-label":"Note for the requester", placeholder:"Optional note for the requester"});
+  const destination = el("select", {"aria-label":"Service device"}, el("option", {value:""}, "No service grant"), ...(w.devices || []).filter(n => n.approved).map(n => el("option", {value:n.id}, n.name + " (#" + n.id + ")")));
+  const service = el("input", {type:"text", maxlength:"64", placeholder:"Service name (for example, Satellite)", "aria-label":"Service name"});
+  const port = el("input", {type:"text", placeholder:"tcp:8443", "aria-label":"Service port"});
+  const error = el("p", {class:"error", role:"alert"});
+  error.hidden = true;
+  const submit = button(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline request", decision === "approved" ? "primary" : "danger", async () => {
+    const epoch = authEpoch;
+    submit.disabled = true;
+    try {
+      const auto_access = decision === "approved" && destination.value ? {service:service.value.trim(), destination_id:destination.value, port:port.value.trim()} : undefined;
+      await request("/api/requests/review", {id:entry.id, decision, note:note.value, auto_access});
+      if (epoch !== authEpoch) return;
+      modal.close();
+      closeDrawer({ restoreFocus: false });
+      await refresh();
+      if (epoch === authEpoch) toast(decision === "revoked" ? "Company access revoked" : "Company request reviewed");
+    } catch (e) { if (epoch === authEpoch && !(e instanceof StaleRequest)) { error.hidden=false; error.textContent=e.message; submit.disabled=false; } }
+  });
+  showDialog(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline company access",
+    el("p", {}, entry.email),
+    entry.reason ? el("p", {}, entry.reason) : null,
+    el("p", {}, decision === "approved" ? "Devices enrolled with this verified Google account will be approved automatically. Choose an exact service and port if they should receive one." : decision === "revoked" ? "This stops future automatic device admission and withdraws this person's approved device and service grants. It does not disable their Google account." : "This request will be declined."),
+    decision === "approved" ? el("div", {}, el("label", {}, "Service device (optional)", destination), el("label", {}, "Service name", service), el("label", {}, "Service port", port)) : null,
+    note, error, submit);
+}
+function revokeUser(u) {
+  const entry = (data.workflow?.requests || []).find(r => r.id === u.request_id) || { id: u.request_id, email: u.email || personName(u), reason: "" };
+  reviewCompanyRequest(entry, "revoked");
+}
 function showUser(u, returnFocusTarget) {
   const permissions = u.services || [];
   const devices = (u.device_ids || []).map(id => data.nodes.find(n => String(n.id) === String(id))).filter(Boolean);
-  openDrawer(
-    [
-      closeButton("Close user details", () => closeDrawer()),
-      el("h2", { id: "drawer-title" }, personName(u)),
-      el("p", { class: "secondary-text" }, u.email || "Email not reported"),
-      el("h3", {}, "Service permissions"),
-      el("p", { class: "secondary-text" }, "Assigned access through this person’s approved devices."),
-      ...permissions.map((service) =>
-        el(
-          "div",
-          { class: "permission-item" },
-          el("strong", {}, service.name),
-          el("p", {}, serviceDevice(service.destination_id)),
-          el("span", { class: "badge blue" }, service.port.toUpperCase().replace(":", " ")),
-        ),
-      ),
-      !permissions.length
-        ? el(
-            "p",
-            { class: "permission-empty" },
-            data.workflow
-              ? "No service permissions assigned."
-              : "Service permissions are managed by your network policy.",
-          )
-        : null,
-      data.workflow
-        ? el(
-            "a",
-            { href: "#services", onclick: () => closeDrawer({ restoreFocus: false }) },
-            "Manage permissions in Services",
-          )
-        : null,
-      el("h3", {}, "Devices"),
-      ...devices.map((n) => el("p", {}, deviceName(n))),
-      !devices.length ? el("p", { class: "secondary-text" }, "No enrolled devices.") : null,
-    ],
-    returnFocusTarget,
-  );
+  const st = data.workflow ? userAdmissionStatus(u) : null;
+  openDrawer([closeButton("Close user details", () => closeDrawer()),
+    el("h2", {id:"drawer-title"}, personName(u)), el("p", {class:"secondary-text"}, u.email || "Email not reported"),
+    st ? el("div", {class:"drawer-status"}, userStatusBadge(st), el("span", {class:"secondary-text"}, userReviewMeta(u))) : null,
+    el("h3", {}, "Service permissions"),
+    el("p", {class:"secondary-text"}, "Assigned access through this person’s approved devices."),
+    ...permissions.map(service => el("div", {class:"permission-item"}, el("strong", {}, service.name),
+      el("p", {}, serviceDevice(service.destination_id)), el("span", {class:"badge blue"}, service.port.toUpperCase().replace(":", " ")))),
+    !permissions.length ? el("p", {class:"permission-empty"}, data.workflow ? "No service permissions assigned." : "Service permissions are managed by your network policy.") : null,
+    data.workflow ? el("a", {href:"#services", onclick:() => closeDrawer({ restoreFocus: false })}, "Manage permissions in Services") : null,
+    el("h3", {}, "Devices"), ...devices.map(n => el("p", {}, deviceName(n))),
+    !devices.length ? el("p", {class:"secondary-text"}, "No enrolled devices.") : null,
+    canRevokeUser(u) ? el("div", {class:"drawer-offboard"},
+      el("p", {class:"secondary-text"}, "Stops future automatic device admission and withdraws all approved devices and service grants."),
+      button("Revoke company access", "danger", () => revokeUser(u))) : null], returnFocusTarget);
 }
 function users() {
-  const people = data.workflow ? permissionUsers() : data.users;
-  const section = el("section", {}, preview(), heading("Users", "See each person’s devices and assigned service permissions."));
-  const table = el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, "User"), el("th", {}, "Devices"), el("th", {}, "Service permissions"))));
-  const body = el("tbody");
-  for (const original of people) {
-    const u = data.workflow ? original : {...original, device_ids:data.nodes.filter(n => n.user?.id === original.id).map(n => n.id)};
-    body.append(el("tr", {},
-      el("td", {}, personButton(u), el("div", {class:"secondary-text"}, u.email || "Email not reported")),
-      el("td", {}, String((u.device_ids || []).length)),
-      el("td", {}, data.workflow ? `${(u.services || []).length} ${(u.services || []).length === 1 ? "service" : "services"}` : "Policy managed separately")));
+  const workflow = !!data.workflow;
+  const people = workflow ? permissionUsers() : (data.users || []);
+  const section = el("section", {}, preview(), heading("Users", workflow ? "See each person’s devices, admission status, and assigned service permissions." : "See each person’s devices and assigned service permissions."));
+  if (!people.length) {
+    section.append(el("div", {class:"empty"}, el("h2", {}, "No users yet"), el("p", {}, "Approved members appear here.")));
+    return section;
   }
-  table.append(body);
-  section.append(people.length ? el("div", {class:"table-scroll"}, table) : el("div", {class:"empty"}, el("h2", {}, "No users yet"), el("p", {}, "Approved members appear here.")));
+  const normalized = people.map(original => workflow ? original : {...original, device_ids:data.nodes.filter(n => n.user?.id === original.id).map(n => n.id)});
+  const search = el("input", {
+    type: "search",
+    placeholder: workflow ? "Search by name, email, or service…" : "Search by name or email…",
+    "aria-label": "Search users",
+    maxlength: 200,
+    value: userQuery,
+  });
+  let statusSelect = null;
+  if (workflow) {
+    statusSelect = el("select", { "aria-label": "Filter by status" });
+    for (const [v, t] of [["all", "All statuses"], ["approved", "Approved"], ["revoked", "Revoked"], ["legacy", "Legacy"]])
+      statusSelect.append(el("option", { value: v }, t));
+    statusSelect.value = userStatus;
+  }
+  const counts = el("div", { class: "counts" }),
+    list = el("div", { class: "table-scroll" });
+  const fill = () => {
+    const q = userQuery.trim().toLowerCase();
+    const matching = normalized.filter(u => {
+      const hay = [personName(u), u.email, ...(u.services || []).map(s => s.name)].join(" ").toLowerCase();
+      if (q && !hay.includes(q)) return false;
+      if (workflow && userStatus !== "all" && userAdmissionStatus(u) !== userStatus) return false;
+      return true;
+    });
+    const parts = [`${matching.length} ${matching.length === 1 ? "user" : "users"}`];
+    if (workflow) {
+      const approved = matching.filter(u => userAdmissionStatus(u) === "approved").length;
+      const revoked = matching.filter(u => userAdmissionStatus(u) === "revoked").length;
+      const legacy = matching.filter(u => userAdmissionStatus(u) === "legacy").length;
+      if (approved) parts.push(`${approved} approved`);
+      if (revoked) parts.push(`${revoked} revoked`);
+      if (legacy) parts.push(`${legacy} legacy`);
+    }
+    counts.textContent = parts.join(" · ");
+    list.replaceChildren();
+    if (!matching.length) {
+      list.append(el("div", { class: "empty" }, el("h2", {}, "No matching users"), el("p", {}, "Try another search or clear the filters.")));
+      return;
+    }
+    const headerRow = workflow
+      ? el("tr", {}, el("th", {}, "User"), el("th", {}, "Status"), el("th", {}, "Devices"), el("th", {}, "Service permissions"), el("th", { class: "actions-col" }, "Actions"))
+      : el("tr", {}, el("th", {}, "User"), el("th", {}, "Devices"), el("th", {}, "Service permissions"));
+    const table = el("table", {}, el("thead", {}, headerRow));
+    const body = el("tbody");
+    for (const u of matching) {
+      const st = workflow ? userAdmissionStatus(u) : null;
+      const svcCount = (u.services || []).length;
+      const row = el("tr", {},
+        el("td", {}, personButton(u), el("div", {class:"secondary-text"}, u.email || "Email not reported")),
+        workflow ? el("td", {}, userStatusBadge(st)) : null,
+        el("td", {}, String((u.device_ids || []).length)),
+        el("td", {}, workflow ? `${svcCount} ${svcCount === 1 ? "service" : "services"}` : "Policy managed separately"),
+        workflow ? el("td", { class: "actions-col" }, canRevokeUser(u) ? button("Revoke", "secondary", () => revokeUser(u)) : el("span", { class: "secondary-text" }, "—")) : null);
+      body.append(row);
+    }
+    table.append(body);
+    list.append(table);
+  };
+  search.addEventListener("input", () => {
+    userQuery = search.value;
+    fill();
+  });
+  if (statusSelect) {
+    statusSelect.addEventListener("change", () => {
+      userStatus = statusSelect.value;
+      fill();
+    });
+  }
+  fill();
+  section.append(
+    el("div", { class: "toolbar" },
+      el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), search),
+      statusSelect,
+      button("↻ Refresh", "secondary refresh", refresh)),
+    counts,
+    list);
   return section;
 }
 function card(title, ...content) {
@@ -903,33 +1010,52 @@ function approvals() {
   const section = el("section", {}, heading("Access approvals", "Approve devices, select team members and grant exact services. Revision " + w.revision,
     w.writes && !w.blocked ? button("Propose changes", "primary", planEditor) : null));
   if (w.blocked) section.append(card("Access changes blocked", el("p", {class: "error"}, w.blocked), el("p", {}, "Reconciliation installs and verifies deny-all. Recreate and review a fresh plan before restoring access."), w.writes ? button("Reconcile to deny-all", "danger", () => showDialog("Reconcile access", el("p", {}, "This withdraws all network grants. It does not restore personal ownership of tagged devices."), button("Verify deny-all and reconcile", "danger", () => workflowAction("reconcile", {})))) : null));
-  const review = (entry, decision) => {
-    const note = el("textarea", {rows:"3", maxlength:"1000", "aria-label":"Note for the requester", placeholder:"Optional note for the requester"});
-    const destination = el("select", {"aria-label":"Service device"}, el("option", {value:""}, "No service grant"), ...w.devices.filter(n => n.approved).map(n => el("option", {value:n.id}, n.name + " (#" + n.id + ")")));
-    const service = el("input", {type:"text", maxlength:"64", placeholder:"Service name (for example, Satellite)", "aria-label":"Service name"});
-    const port = el("input", {type:"text", placeholder:"tcp:8443", "aria-label":"Service port"});
-    const error = el("p", {class:"error", role:"alert"});
-    error.hidden = true;
-    const submit = button(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline request", decision === "approved" ? "primary" : "danger", async () => {
-      const epoch = authEpoch;
-      submit.disabled = true;
-      try {
-        const auto_access = decision === "approved" && destination.value ? {service:service.value.trim(), destination_id:destination.value, port:port.value.trim()} : undefined;
-        await request("/api/requests/review", {id:entry.id, decision, note:note.value, auto_access});
-        if (epoch !== authEpoch) return;
-        modal.close(); await refresh();
-        if (epoch === authEpoch) toast("Company request reviewed");
-      } catch (e) { if (epoch === authEpoch && !(e instanceof StaleRequest)) { error.hidden=false; error.textContent=e.message; submit.disabled=false; } }
-    });
-    showDialog(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline company access", el("p", {}, entry.email), el("p", {}, entry.reason), el("p", {}, decision === "approved" ? "Devices enrolled with this verified Google account will be approved automatically. Choose an exact service and port if they should receive one." : decision === "revoked" ? "This stops future automatic device admission and withdraws this person's approved device and service grants. It does not disable their Google account." : "This request will be declined."), decision === "approved" ? el("div", {}, el("label", {}, "Service device (optional)", destination), el("label", {}, "Service name", service), el("label", {}, "Service port", port)) : null, note, error, submit);
-  };
   const company = w.requests || [];
-  section.append(card("Company access requests", el("p", {}, "Review new users before they begin device setup."),
+  const reviewed = company.filter(r => r.status !== "pending").slice().reverse();
+  const companyCard = card("Company access requests", el("p", {}, "Review new users before they begin device setup."),
     ...company.filter(r => r.status === "pending").map(r => el("div", {class:"card"}, el("strong", {}, r.email), el("p", {}, r.reason), el("p", {}, humanDate(r.created_at)),
-      w.writes ? button("Review request", "primary", () => review(r, "approved")) : null,
-      w.writes ? button("Decline", "secondary", () => review(r, "rejected")) : null)),
-    !company.some(r => r.status === "pending") ? el("p", {}, "No requests awaiting review.") : null,
-    ...company.filter(r => r.status !== "pending").slice(-5).reverse().map(r => el("div", {class:"rule-line"}, el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)), r.status === "approved" && w.writes ? button("Revoke", "secondary", () => review(r, "revoked")) : null))));
+      w.writes ? button("Review request", "primary", () => reviewCompanyRequest(r, "approved")) : null,
+      w.writes ? button("Decline", "secondary", () => reviewCompanyRequest(r, "rejected")) : null)),
+    !company.some(r => r.status === "pending") ? el("p", {}, "No requests awaiting review.") : null);
+  if (reviewed.length) {
+    const reqSearch = el("input", {
+      type: "search",
+      placeholder: "Search reviewed requests by email, status, or note…",
+      "aria-label": "Search reviewed company requests",
+      maxlength: 200,
+      value: requestQuery,
+    });
+    const reviewedList = el("div", { class: "reviewed-requests" });
+    const fillReviewed = () => {
+      const q = requestQuery.trim().toLowerCase();
+      const filtered = reviewed.filter(r => !q || [r.email, r.status, r.reason, r.note, r.reviewer].join(" ").toLowerCase().includes(q));
+      const visible = q || showAllRequests ? filtered : filtered.slice(0, 5);
+      reviewedList.replaceChildren();
+      if (!visible.length) {
+        reviewedList.append(el("p", { class: "secondary-text" }, "No matching reviewed requests."));
+        return;
+      }
+      for (const r of visible) {
+        reviewedList.append(el("div", { class: "rule-line" },
+          el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
+          r.status === "approved" && w.writes ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked")) : null));
+      }
+      if (!q && filtered.length > 5) {
+        reviewedList.append(el("div", { class: "reviewed-toggle-row" },
+          button(showAllRequests ? "Show fewer" : `Show all (${filtered.length})`, "secondary", () => {
+            showAllRequests = !showAllRequests;
+            fillReviewed();
+          })));
+      }
+    };
+    reqSearch.addEventListener("input", () => {
+      requestQuery = reqSearch.value;
+      fillReviewed();
+    });
+    fillReviewed();
+    companyCard.append(el("div", { class: "reviewed-toolbar" }, el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), reqSearch)), reviewedList);
+  }
+  section.append(companyCard);
   section.append(card("Devices", el("p", {}, "Devices of approved company members are admitted after their verified Google identity is matched. Existing tagged servers still need a separate administrator enrollment process."), ...w.devices.map(n => el("div", {class:"rule-line"},
     el("span", {}, n.name + " · " + (n.email || "No original owner") + " (#" + n.id + ")"),
     el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
@@ -967,7 +1093,7 @@ function editService(existing) {
 }
 function manageService(service) {
   const w = data.workflow, before = serviceRecipients(service), selected = new Set(before);
-  const candidates = permissionUsers();
+  const candidates = permissionUsers().filter(u => u.status !== "revoked" || before.includes(u.id));
   const list = el("div", {class:"approval-picker service-picker"});
   const count = el("p", {class:"selection-count", role:"status"});
   const error = el("p", {class:"login-error", role:"alert"});

@@ -1123,3 +1123,11 @@ dialog.drawer {
 .service-picker label:hover { background: #f6f7f4; }
 .service-picker input[type=checkbox] { width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); }
 .service-picker span { min-width: 0; overflow-wrap: anywhere; }
+.actions-col { text-align: right; }
+.drawer-status { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
+.drawer-status .secondary-text { margin-top: 0; }
+.drawer-offboard { margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--line); }
+.drawer-offboard .danger { margin-top: 12px; width: 100%; }
+.reviewed-toolbar { margin-top: 18px; }
+.reviewed-toggle-row { margin-top: 16px; }
+

@@ -14,11 +14,15 @@ type userServiceAccess struct {
 	Users       []string `json:"user_ids"`
 }
 type permissionUser struct {
-	ID       string              `json:"id"`
-	Email    string              `json:"email"`
-	Name     string              `json:"name"`
-	Devices  []string            `json:"device_ids"`
-	Services []serviceDefinition `json:"services"`
+	ID         string              `json:"id"`
+	Email      string              `json:"email"`
+	Name       string              `json:"name"`
+	Devices    []string            `json:"device_ids"`
+	Services   []serviceDefinition `json:"services"`
+	RequestID  string              `json:"request_id,omitempty"`
+	Status     string              `json:"status,omitempty"`
+	ReviewedAt string              `json:"reviewed_at,omitempty"`
+	Reviewer   string              `json:"reviewer,omitempty"`
 }
 
 func permissionIdentity(provider string) string {
@@ -43,9 +47,26 @@ func (w *workflow) nodePermissionIdentity(n approvalNode) string {
 func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 	users := map[string]*permissionUser{}
 	for _, r := range w.state.Requests {
-		if r.Status == "approved" {
-			id := permissionIdentity("accounts.google.com/" + r.Subject)
-			users[id] = &permissionUser{ID: id, Email: r.Email, Name: r.Email, Devices: []string{}, Services: []serviceDefinition{}}
+		if r.Status != "approved" && r.Status != "revoked" {
+			continue
+		}
+		id := permissionIdentity("accounts.google.com/" + r.Subject)
+		if id == "" {
+			continue
+		}
+		if users[id] != nil && users[id].ReviewedAt > r.ReviewedAt {
+			continue
+		}
+		users[id] = &permissionUser{
+			ID:         id,
+			Email:      r.Email,
+			Name:       r.Email,
+			Devices:    []string{},
+			Services:   []serviceDefinition{},
+			RequestID:  r.ID,
+			Status:     r.Status,
+			ReviewedAt: r.ReviewedAt,
+			Reviewer:   r.Reviewer,
 		}
 	}
 	for _, receipt := range w.state.Receipts {
@@ -53,6 +74,12 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 			continue
 		}
 		id := permissionIdentity(receipt.ProviderID)
+		if id == "" {
+			continue
+		}
+		if u := users[id]; u != nil && u.Name == u.Email && receipt.Original.DisplayName != "" {
+			u.Name = receipt.Original.DisplayName
+		}
 		assigned := false
 		for _, access := range w.state.UserAccess {
 			if slices.Contains(access.Users, id) {
@@ -65,13 +92,13 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 			if name == "" {
 				name = receipt.Original.Email
 			}
-			users[id] = &permissionUser{ID: id, Email: receipt.Original.Email, Name: name, Devices: []string{}, Services: []serviceDefinition{}}
+			users[id] = &permissionUser{ID: id, Email: receipt.Original.Email, Name: name, Devices: []string{}, Services: []serviceDefinition{}, Status: "legacy"}
 		}
 	}
 	for _, pin := range w.sshIdentityAccess {
 		id := permissionIdentity("accounts.google.com/" + pin.Subject)
-		if users[id] == nil {
-			users[id] = &permissionUser{ID: id, Email: pin.Email, Name: pin.Email, Devices: []string{}, Services: []serviceDefinition{}}
+		if id != "" && users[id] == nil {
+			users[id] = &permissionUser{ID: id, Email: pin.Email, Name: pin.Email, Devices: []string{}, Services: []serviceDefinition{}, Status: "legacy"}
 		}
 	}
 	for _, n := range nodes {
@@ -91,7 +118,9 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 			if name == "" {
 				name = original.Email
 			}
-			users[id] = &permissionUser{ID: id, Email: original.Email, Name: name, Devices: []string{}, Services: []serviceDefinition{}}
+			users[id] = &permissionUser{ID: id, Email: original.Email, Name: name, Devices: []string{}, Services: []serviceDefinition{}, Status: "legacy"}
+		} else if users[id].Name == users[id].Email && original.DisplayName != "" {
+			users[id].Name = original.DisplayName
 		}
 		if slices.Contains(w.state.Plan.Devices, n.ID) {
 			users[id].Devices = append(users[id].Devices, n.ID)
@@ -274,7 +303,9 @@ func (w *workflow) withUserService(nodes []approvalNode, prior []userServiceAcce
 	}
 	known := map[string]bool{}
 	for _, u := range w.permissionUsers(nodes) {
-		known[u.ID] = true
+		if u.Status != "revoked" {
+			known[u.ID] = true
+		}
 	}
 	for _, id := range entry.Users {
 		if !known[id] {
