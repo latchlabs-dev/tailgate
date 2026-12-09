@@ -1,0 +1,227 @@
+from pathlib import Path
+import re
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+STYLE_CSS = ROOT / "components/admin/web/style.css"
+
+WCAG_AA_MIN_CONTRAST = 4.5
+
+TOKEN_SURFACE_PAIRS = {
+    "--muted": ("#ffffff", "#fcfdfb", "#fafbf8", "#f6f7f4"),
+    "--text-muted": ("#ffffff", "#f3f5f0", "#eef3e7", "#fafbf8", "#f6f7f4"),
+    "--text-muted-strong": ("#ffffff", "#f6f7f4", "#f3f5f0"),
+    "--badge-neutral-text": ("#f0f4eb", "#eef3e7"),
+    "--badge-blue-text": ("#edf4fa",),
+    "--badge-purple-text": ("#f2eff8",),
+    "--pill-success-text": ("#edf4ed",),
+    "--pill-muted-text": ("#f5f6f2",),
+    "--preview-muted-text": ("#fffaf0",),
+}
+
+EXPLICIT_SURFACE_SELECTORS = (
+    ":root",
+    "dialog",
+    ".drawer",
+    ".badge",
+    ".badge.blue",
+    ".badge.purple",
+    ".pill",
+    ".pill.muted",
+    ".preview",
+)
+
+HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b")
+VAR_RE = re.compile(r"var\(\s*(--[a-zA-Z0-9-]+)\s*\)")
+
+
+def strip_comments(css: str) -> str:
+    return re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+
+
+def hex_to_rgb(hex_color: str):
+    value = hex_color.lstrip("#")
+    if len(value) == 3:
+        value = "".join(ch * 2 for ch in value)
+    if len(value) != 6:
+        raise ValueError(f"Unsupported hex color: {hex_color}")
+    return tuple(int(value[i : i + 2], 16) for i in (0, 2, 4))
+
+
+def relative_luminance(rgb) -> float:
+    channels = []
+    for channel in rgb:
+        srgb = channel / 255.0
+        if srgb <= 0.04045:
+            channels.append(srgb / 12.92)
+        else:
+            channels.append(((srgb + 0.055) / 1.055) ** 2.4)
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+
+def contrast_ratio(foreground: str, background: str) -> float:
+    l1 = relative_luminance(hex_to_rgb(foreground))
+    l2 = relative_luminance(hex_to_rgb(background))
+    lighter, darker = max(l1, l2), min(l1, l2)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def parse_declarations(body: str):
+    declarations = {}
+    for item in body.split(";"):
+        if ":" not in item:
+            continue
+        prop, val = item.split(":", 1)
+        prop = prop.strip().lower()
+        val = val.strip()
+        if prop:
+            declarations[prop] = val
+    return declarations
+
+
+def parse_rules(css: str):
+    cleaned = strip_comments(css)
+    rules = []
+    index = 0
+    length = len(cleaned)
+
+    while index < length:
+        brace = cleaned.find("{", index)
+        if brace == -1:
+            break
+        prelude = " ".join(cleaned[index:brace].split())
+        depth = 1
+        pos = brace + 1
+        while pos < length and depth > 0:
+            if cleaned[pos] == "{":
+                depth += 1
+            elif cleaned[pos] == "}":
+                depth -= 1
+            pos += 1
+        block = cleaned[brace + 1 : pos - 1]
+        if prelude.startswith("@"):
+            rules.extend(parse_rules(block))
+        else:
+            rules.append((prelude, parse_declarations(block)))
+        index = pos
+    return rules
+
+
+def extract_root_tokens(rules):
+    tokens = {}
+    for selector, declarations in rules:
+        if selector == ":root":
+            for prop, val in declarations.items():
+                if prop.startswith("--"):
+                    tokens[prop] = val
+    return tokens
+
+
+def resolve_hex_color(value: str, tokens):
+    if not value:
+        return None
+    var_match = VAR_RE.search(value)
+    if var_match:
+        token_name = var_match.group(1)
+        if token_name not in tokens:
+            raise ValueError(f"Unknown CSS custom property: {token_name}")
+        value = tokens[token_name]
+    hex_match = HEX_COLOR_RE.search(value)
+    if not hex_match:
+        return None
+    return "#" + hex_match.group(1).lower()
+
+
+def find_contrast_violations(css: str, min_ratio: float = WCAG_AA_MIN_CONTRAST):
+    rules = parse_rules(css)
+    tokens = extract_root_tokens(rules)
+    violations = []
+
+    for selector, declarations in rules:
+        if "color" not in declarations:
+            continue
+        fg_raw = declarations["color"]
+        if fg_raw.lower() in {"inherit", "currentcolor", "transparent"}:
+            continue
+        fg_hex = resolve_hex_color(fg_raw, tokens)
+        if fg_hex is None:
+            continue
+
+        bg_raw = declarations.get("background-color") or declarations.get("background")
+        bg_hex = resolve_hex_color(bg_raw, tokens) if bg_raw else None
+        effective_bg = bg_hex or "#ffffff"
+
+        ratio = contrast_ratio(fg_hex, effective_bg)
+        if ratio < min_ratio:
+            violations.append((selector, fg_raw, fg_hex, effective_bg, ratio))
+
+        # Raw text hex colors without an explicit dark surface background must
+        # also meet contrast on #ffffff to prevent accidental low-contrast literals.
+        if (
+            VAR_RE.search(fg_raw) is None
+            and bg_hex is None
+            and contrast_ratio(fg_hex, "#ffffff") < min_ratio
+        ):
+            violations.append((selector, fg_raw, fg_hex, "#ffffff", ratio))
+
+    return violations
+
+
+class AdminContrastTest(unittest.TestCase):
+    def setUp(self):
+        self.css = STYLE_CSS.read_text(encoding="utf-8")
+        self.rules = parse_rules(self.css)
+        self.tokens = extract_root_tokens(self.rules)
+
+    def test_root_semantic_text_tokens_meet_wcag_aa_on_documented_surfaces(self):
+        for token, backgrounds in TOKEN_SURFACE_PAIRS.items():
+            self.assertIn(token, self.tokens, f"Missing :root token {token}")
+            fg = resolve_hex_color(self.tokens[token], self.tokens)
+            self.assertIsNotNone(fg, f"Token {token} must resolve to a hex color")
+            for bg in backgrounds:
+                with self.subTest(token=token, fg=fg, bg=bg):
+                    ratio = contrast_ratio(fg, bg)
+                    self.assertGreaterEqual(
+                        ratio,
+                        WCAG_AA_MIN_CONTRAST,
+                        f"{token} ({fg}) on {bg} has contrast {ratio:.2f}:1 (< {WCAG_AA_MIN_CONTRAST}:1)",
+                    )
+
+    def test_surface_selectors_declare_explicit_backgrounds(self):
+        rules_by_selector = {}
+        for selector, declarations in self.rules:
+            rules_by_selector.setdefault(selector, {}).update(declarations)
+
+        for selector in EXPLICIT_SURFACE_SELECTORS:
+            with self.subTest(selector=selector):
+                declarations = rules_by_selector.get(selector, {})
+                bg_raw = declarations.get("background-color") or declarations.get("background")
+                bg_hex = resolve_hex_color(bg_raw, self.tokens) if bg_raw else None
+                self.assertIsNotNone(
+                    bg_hex,
+                    f"Selector '{selector}' must declare an explicit surface background to prevent WCAG F24",
+                )
+
+    def test_stylesheet_has_no_low_contrast_text_declarations(self):
+        violations = find_contrast_violations(self.css)
+        self.assertEqual(
+            violations,
+            [],
+            "Found text color declarations below 4.5:1 contrast:\n"
+            + "\n".join(
+                f"  {sel}: color {raw} ({fg}) on {bg} = {ratio:.2f}:1"
+                for sel, raw, fg, bg, ratio in violations
+            ),
+        )
+
+    def test_validator_rejects_deliberately_light_hex_color(self):
+        bad_css = self.css + "\n.regression-sample { color: #969d8c; }\n"
+        violations = find_contrast_violations(bad_css)
+        self.assertTrue(
+            any(sel == ".regression-sample" for sel, *_ in violations),
+            "Expected validator to fail on deliberately light hex color #969d8c",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
