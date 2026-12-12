@@ -815,10 +815,31 @@ dialog label {
   gap: 6px;
   margin: 20px 0;
 }
+.platforms button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.platforms .platform-check {
+  display: none;
+}
 .platforms button[aria-pressed="true"] {
-  background: #edf4e5;
-  border-color: #b8caa5;
-  color: #4d6835;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 650;
+}
+.platforms button[aria-pressed="true"]:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.platforms button[aria-pressed="true"] .platform-check {
+  display: inline;
+}
+@media (forced-colors: active) {
+  .platforms button[aria-pressed="true"] {
+    border: 2px solid Highlight;
+  }
 }
 dialog.drawer {
   position: fixed;
