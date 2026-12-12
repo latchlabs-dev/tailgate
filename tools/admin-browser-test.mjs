@@ -33,9 +33,16 @@ class DOMNode {
     }
   }
   replaceChildren(...children) {
+    const doc = this._doc;
+    const resetFocus =
+      doc &&
+      doc.activeElement &&
+      doc.activeElement !== this &&
+      this.contains?.(doc.activeElement);
     for (const child of this.children) child.parent = null;
     this.children = [];
     this.ownText = "";
+    if (resetFocus) doc.activeElement = doc.body;
     this.append(...children);
   }
   get textContent() {
@@ -61,6 +68,9 @@ class Element extends DOMNode {
     this.classList = {add: (...names) => {this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" ");}};
     this.style = {};
     this.focusCount = 0;
+  }
+  getAttribute(key) {
+    return this.attributes.has(key) ? this.attributes.get(key) : null;
   }
   setAttribute(key, value) {
     this.attributes.set(key, String(value));
@@ -105,6 +115,13 @@ class Element extends DOMNode {
   close() {
     const wasOpen = this.open;
     this.open = false;
+    if (
+      wasOpen &&
+      this._doc?.activeElement &&
+      this.contains(this._doc.activeElement)
+    ) {
+      this._doc.activeElement = this._doc.body;
+    }
     if (wasOpen) this.dispatch("close");
   }
   showModal() {
@@ -127,18 +144,27 @@ class Element extends DOMNode {
   }
 }
 function matches(element, selector) {
-  const pieces = selector.split(/\s+/);
+  if (selector.includes(",")) {
+    return selector.split(",").some((part) => matches(element, part.trim()));
+  }
+  const pieces = selector.trim().split(/\s+/);
   const last = pieces.pop();
   const simple = (node, pattern) => {
-    const tag = pattern.match(/^[a-z]+/);
+    const notMatches = [...pattern.matchAll(/:not\(([^)]+)\)/g)];
+    const base = pattern.replace(/:not\([^)]+\)/g, "");
+    for (const [, negated] of notMatches) {
+      if (simple(node, negated)) return false;
+    }
+    const tag = base.match(/^[a-z]+/);
     if (tag && node.tagName !== tag[0]) return false;
-    const id = pattern.match(/#([\w-]+)/);
+    const id = base.match(/#([\w-]+)/);
     if (id && node.attributes.get("id") !== id[1]) return false;
-    const cls = pattern.match(/\.([\w-]+)/);
+    const cls = base.match(/\.([\w-]+)/);
     if (cls && !node.className.split(/\s+/).includes(cls[1])) return false;
-    const attr = pattern.match(/\[([\w-]+)(?:=["']?([^"'\]]+)["']?)?\]/);
+    const attr = base.match(/\[([\w-]+)(?:=["']?([^"'\]]+)["']?)?\]/);
     if (attr) {
       if (attr[1] === "open") return node.open;
+      if (attr[1] === "disabled") return node.disabled || node.attributes.has("disabled");
       if (!node.attributes.has(attr[1])) return false;
       if (attr[2] !== undefined && node.attributes.get(attr[1]) !== attr[2])
         return false;
@@ -1021,4 +1047,230 @@ test("skip link stays hidden on login and focuses main without changing the acti
   }
   await h.run("showLogin()");
   assertSignedOut(h);
+});
+
+test("refresh in Devices, refresh in Users, and Save bridge rules keep focus on the activated button", async () => {
+  const h = await signedIn();
+
+  // Devices Refresh
+  h.run('location.hash = "#machines"; render();');
+  const devicesRefresh = h.element("main").querySelector('[data-focus-key="machines-refresh"]');
+  assert.ok(devicesRefresh, "Devices refresh button has data-focus-key");
+  devicesRefresh.focus();
+  const devicesPending = devicesRefresh.dispatch("click");
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await devicesPending;
+  assert.equal(h.document.activeElement.isConnected, true);
+  assert.notEqual(h.document.activeElement, devicesRefresh, "DOM was replaced");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "machines-refresh");
+
+  // Users Refresh
+  h.run(`data.workflow = ${JSON.stringify(directoryFixture)}; location.hash = "#users"; render();`);
+  const usersRefresh = h.element("main").querySelector('[data-focus-key="users-refresh"]');
+  assert.ok(usersRefresh, "Users refresh button has data-focus-key");
+  usersRefresh.focus();
+  const usersPending = usersRefresh.dispatch("click");
+  h.take("/api/snapshot").reply({ ...JSON.parse(JSON.stringify(privateSnapshot)), workflow: directoryFixture });
+  await usersPending;
+  assert.equal(h.document.activeElement.isConnected, true);
+  assert.notEqual(h.document.activeElement, usersRefresh, "DOM was replaced");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "users-refresh");
+
+  // Migration bridge Save bridge rules (including simulating real-browser blur when save.disabled becomes true)
+  h.run(`data.bridge = ${JSON.stringify(bridgeFixture)}; location.hash = "#bridge"; render();`);
+  const saveBridge = h.element("main").querySelector('[data-focus-key="bridge-save:migration"]');
+  assert.ok(saveBridge, "Bridge save button has data-focus-key");
+  saveBridge.focus();
+  const bridgePending = saveBridge.dispatch("click");
+  // Simulate real browser behavior where setting save.disabled = true drops activeElement to body.
+  h.document.activeElement = h.document.body;
+  h.take("/api/bridge-config").reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...JSON.parse(JSON.stringify(privateSnapshot)), bridge: { ...bridgeFixture, revision: 8 } });
+  await bridgePending;
+  assert.equal(h.document.activeElement.isConnected, true);
+  assert.notEqual(h.document.activeElement, saveBridge, "DOM was replaced");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "bridge-save:migration");
+});
+
+test("reviewed company requests Show all / Show fewer toggle preserves focus without stealing search focus", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow = ${JSON.stringify(directoryFixture)}; location.hash = "#access"; render();`);
+  const showAll = h.element("main").querySelector('[data-focus-key="reviewed-requests-toggle"]');
+  assert.ok(showAll, "Reviewed requests toggle has data-focus-key");
+  assert.match(showAll.textContent, /^Show all/);
+  showAll.focus();
+  await showAll.dispatch("click");
+  assert.equal(h.document.activeElement.isConnected, true);
+  assert.notEqual(h.document.activeElement, showAll, "Toggle button was recreated");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "reviewed-requests-toggle");
+  assert.equal(h.document.activeElement.textContent, "Show fewer");
+
+  const showFewer = h.document.activeElement;
+  await showFewer.dispatch("click");
+  assert.equal(h.document.activeElement.isConnected, true);
+  assert.notEqual(h.document.activeElement, showFewer, "Toggle button was recreated");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "reviewed-requests-toggle");
+  assert.match(h.document.activeElement.textContent, /^Show all/);
+
+  // Typing in the sibling search input keeps focus on the input while reviewedList updates.
+  const search = h.element("main").querySelectorAll("input").find(i => i.attributes.get("aria-label") === "Search reviewed company requests");
+  search.focus();
+  search.value = "elena.vance";
+  await search.dispatch("input");
+  assert.equal(h.document.activeElement, search);
+});
+
+test("manageService step transition moves focus inside modal and restores focus to refreshed Manage access button", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow = ${JSON.stringify(permissionsFixture)}; location.hash = "#services"; render();`);
+  const manageBtn = h.element("main").querySelector('[data-focus-key="service-manage:3:tcp:8443"]');
+  assert.ok(manageBtn, "Manage access button has data-focus-key");
+  manageBtn.focus();
+  await manageBtn.dispatch("click");
+  assert.equal(h.element("modal").open, true);
+  assert.equal(h.element("modal").contains(h.document.activeElement), true, "Step 1 focuses control inside modal");
+
+  // Toggle Bob so there is a change to review, then advance to step 2.
+  const bobBox = h.element("modal").querySelectorAll("input").find(i => i.attributes.get("aria-label") === "Access for bob@example.com");
+  bobBox.checked = true;
+  await bobBox.dispatch("change");
+  const reviewBtn = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Review changes");
+  reviewBtn.focus();
+  const step2 = reviewBtn.dispatch("click");
+  h.take("/api/workflow/service-propose").reply({ proposal_id: "prop-svc-1" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...JSON.parse(JSON.stringify(privateSnapshot)), workflow: permissionsFixture });
+  await step2;
+
+  assert.equal(h.element("modal").open, true);
+  assert.equal(manageBtn.isConnected, false, "Original trigger was detached by background refresh");
+  assert.equal(h.element("modal").contains(h.document.activeElement), true, "Step 2 moves focus inside modal instead of document.body");
+  assert.equal(h.document.activeElement.isConnected, true);
+
+  // Closing the modal directly restores focus to the live Manage access button.
+  h.element("modal").close();
+  assert.equal(h.document.activeElement.isConnected, true);
+  assert.notEqual(h.document.activeElement, manageBtn);
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "service-manage:3:tcp:8443");
+
+  // Re-open, advance to step 2, and apply the proposal via workflowAction.
+  const refreshedManageBtn = h.document.activeElement;
+  await refreshedManageBtn.dispatch("click");
+  const bobBox2 = h.element("modal").querySelectorAll("input").find(i => i.attributes.get("aria-label") === "Access for bob@example.com");
+  bobBox2.checked = true;
+  await bobBox2.dispatch("change");
+  const reviewBtn2 = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Review changes");
+  reviewBtn2.focus();
+  const step2Again = reviewBtn2.dispatch("click");
+  h.take("/api/workflow/service-propose").reply({ proposal_id: "prop-svc-2" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...JSON.parse(JSON.stringify(privateSnapshot)), workflow: permissionsFixture });
+  await step2Again;
+
+  const applyBtn = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Apply access");
+  applyBtn.focus();
+  const applyPending = applyBtn.dispatch("click");
+  h.take("/api/workflow/approve").reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...JSON.parse(JSON.stringify(privateSnapshot)), workflow: permissionsFixture });
+  await applyPending;
+
+  assert.equal(h.element("modal").open, false);
+  assert.equal(h.document.activeElement.isConnected, true);
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "service-manage:3:tcp:8443");
+});
+
+test("device rename, device removal, company request review, and workflow action restore live trigger or fall back to #main", async () => {
+  const h = await signedIn();
+  h.run('location.hash = "#machines"; render();');
+
+  // 1. Device rename restores focus to the refreshed row-action summary.
+  const summary1 = h.element("main").querySelector('[data-focus-key="device-actions:1"]');
+  const renameBtn = summary1.parent.querySelectorAll(".menu button").find(b => b.textContent === "Rename…");
+  renameBtn.focus();
+  await renameBtn.dispatch("click");
+  h.element("modal").querySelector("#device-change").value = "renamed-device";
+  const saveName = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Save name");
+  const renamePending = saveName.dispatch("click");
+  h.take("/api/machines/1/rename").reply({ ok: true });
+  await settle();
+  const renamedSnapshot = JSON.parse(JSON.stringify(privateSnapshot));
+  renamedSnapshot.nodes[0].givenName = "renamed-device";
+  h.take("/api/snapshot").reply(renamedSnapshot);
+  await renamePending;
+  assert.equal(h.document.activeElement.isConnected, true);
+  assert.notEqual(h.document.activeElement, summary1);
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "device-actions:1");
+
+  // 2. Device removal falls back cleanly to #main when the device row is removed.
+  const summary2 = h.document.activeElement;
+  const removeBtn = summary2.parent.querySelectorAll(".menu button").find(b => b.textContent === "Remove…");
+  removeBtn.focus();
+  await removeBtn.dispatch("click");
+  h.element("modal").querySelector("#device-change").value = "renamed-device";
+  const confirmRemove = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Remove device");
+  const removePending = confirmRemove.dispatch("click");
+  h.take("/api/machines/1/delete").reply({ ok: true });
+  await settle();
+  const emptySnapshot = JSON.parse(JSON.stringify(privateSnapshot));
+  emptySnapshot.nodes = [];
+  h.take("/api/snapshot").reply(emptySnapshot);
+  await removePending;
+  assert.equal(h.document.activeElement, h.element("main"));
+
+  // 3. Company request review removes the pending request trigger and falls back to #main.
+  const pendingWorkflow = {
+    ...workflowFixture,
+    requests: [{ id: "req-1", email: "bob@example.com", reason: "Need access", status: "pending", created_at: "2026-01-01T12:00:00Z" }],
+    proposals: [{ id: "prop-1", actor: "admin@example.com", revision: 1, status: "pending", comment: "Grant web", created_at: "2026-01-01T12:00:00Z", plan: workflowFixture.plan }],
+  };
+  h.run(`data.workflow = ${JSON.stringify(pendingWorkflow)}; location.hash = "#access"; render();`);
+  const reviewReqBtn = h.element("main").querySelector('[data-focus-key="company-request-approve:req-1"]');
+  reviewReqBtn.focus();
+  await reviewReqBtn.dispatch("click");
+  const approveReq = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Approve company access");
+  const reviewPending = approveReq.dispatch("click");
+  h.take("/api/requests/review").reply({ ok: true });
+  await settle();
+  const afterReqWorkflow = { ...pendingWorkflow, requests: [{ ...pendingWorkflow.requests[0], status: "approved", reviewed_at: "2026-01-01T12:05:00Z" }] };
+  h.take("/api/snapshot").reply({ ...JSON.parse(JSON.stringify(privateSnapshot)), workflow: afterReqWorkflow });
+  await reviewPending;
+  assert.equal(h.document.activeElement, h.element("main"));
+
+  // 4. Workflow proposal approval removes the pending proposal trigger and falls back to #main.
+  const approvePropTrigger = h.element("main").querySelector('[data-focus-key="proposal-approve:prop-1"]');
+  approvePropTrigger.focus();
+  await approvePropTrigger.dispatch("click");
+  const approveProp = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Approve and apply");
+  const propPending = approveProp.dispatch("click");
+  h.take("/api/workflow/approve").reply({ ok: true });
+  await settle();
+  const afterPropWorkflow = { ...afterReqWorkflow, proposals: [] };
+  h.take("/api/snapshot").reply({ ...JSON.parse(JSON.stringify(privateSnapshot)), workflow: afterPropWorkflow });
+  await propPending;
+  assert.equal(h.document.activeElement, h.element("main"));
+});
+
+test("refresh error state focuses Try again and background refresh does not steal header focus", async () => {
+  const h = await signedIn();
+  h.run('location.hash = "#machines"; render();');
+
+  // Background refresh while header nav is focused must not steal focus.
+  const navLink = h.document.querySelector('[data-page="users"]');
+  navLink.focus();
+  const bgRefresh = h.run("refresh()");
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await bgRefresh;
+  assert.equal(h.document.activeElement, navLink);
+
+  // Failed refresh renders error fallback and moves focus to Try again for keyboard recovery.
+  const devicesRefresh = h.element("main").querySelector('[data-focus-key="machines-refresh"]');
+  devicesRefresh.focus();
+  const failedRefresh = devicesRefresh.dispatch("click");
+  h.take("/api/snapshot").reply({ error: "Upstream unavailable" }, 503);
+  await failedRefresh;
+  assert.equal(h.document.activeElement.isConnected, true);
+  assert.equal(h.document.activeElement.textContent, "Try again");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "refresh-retry");
 });
