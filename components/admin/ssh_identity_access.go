@@ -48,15 +48,28 @@ func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) [
 		return w.sshAccess
 	}
 	pins := slices.Clone(w.sshAccess)
+	seen := make(map[sshAccessPin]bool, len(pins))
+	for _, pin := range pins {
+		seen[pin] = true
+	}
+	type sshIdentityKey struct {
+		email   string
+		subject string
+	}
+	rulesByIdentity := make(map[sshIdentityKey][]sshIdentityAccess, len(w.sshIdentityAccess))
+	for _, rule := range w.sshIdentityAccess {
+		key := sshIdentityKey{email: rule.Email, subject: rule.Subject}
+		rulesByIdentity[key] = append(rulesByIdentity[key], rule)
+	}
 	devices := slices.Sorted(slices.Values(plan.Devices))
 	for _, source := range devices {
 		receipt := receipts[source]
-		if receipt.Workload || expiredAt(receipt.Expiry) {
+		if receipt.Workload || expiredAt(receipt.Expiry) || receipt.Original.Provider != "oidc" {
 			continue
 		}
-		for _, rule := range w.sshIdentityAccess {
-			if source == rule.Destination || !rule.matches(receipt.Original, receipt.ProviderID) ||
-				!rule.matchesDestination(receipts[rule.Destination]) {
+		rules := rulesByIdentity[sshIdentityKey{email: receipt.Original.Email, subject: googleSubject(receipt.ProviderID)}]
+		for _, rule := range rules {
+			if source == rule.Destination || !rule.matchesDestination(receipts[rule.Destination]) {
 				continue
 			}
 			pin := sshAccessPin{
@@ -64,7 +77,8 @@ func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) [
 				Destination: rule.Destination, DestinationFingerprint: rule.DestinationFingerprint,
 				User: rule.User, Action: "accept",
 			}
-			if !slices.Contains(pins, pin) {
+			if !seen[pin] {
+				seen[pin] = true
 				pins = append(pins, pin)
 			}
 		}

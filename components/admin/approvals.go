@@ -452,8 +452,28 @@ func validatePlan(p *accessPlan, nodes []approvalNode, w *workflow) error {
 		slices.Sort(p.Grants[i].Destinations)
 		slices.Sort(p.Grants[i].Ports)
 	}
-	slices.SortFunc(p.Grants, func(a, b accessGrant) int { return strings.Compare(digest(a), digest(b)) })
+	sortGrantsByDigest(p.Grants)
 	return validateTransport(p.Transport, approved, w)
+}
+
+func sortGrantsByDigest(grants []accessGrant) {
+	if len(grants) < 2 {
+		return
+	}
+	type keyedGrant struct {
+		key   string
+		grant accessGrant
+	}
+	keyed := make([]keyedGrant, len(grants))
+	for i, g := range grants {
+		keyed[i] = keyedGrant{key: digest(g), grant: g}
+	}
+	slices.SortFunc(keyed, func(a, b keyedGrant) int {
+		return strings.Compare(a.key, b.key)
+	})
+	for i, item := range keyed {
+		grants[i] = item.grant
+	}
 }
 func compileAccess(p accessPlan, receipts map[string]deviceReceipt) (string, error) {
 	v := compiledPolicy{TagOwners: map[string][]string{}, Grants: []compiledGrant{}}
@@ -513,7 +533,13 @@ func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &workflowView{Users: w.permissionUsers(nodes), ServiceAccess: w.effectiveUserAccess(nodes), Services: serviceInventory(w.state), Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	services := serviceInventory(w.state)
+	access := w.effectiveUserAccessWithServices(nodes, services)
+	planDevices := make(map[string]bool, len(w.state.Plan.Devices))
+	for _, id := range w.state.Plan.Devices {
+		planDevices[id] = true
+	}
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
 	for _, n := range nodes {
 		ok, reason := w.eligible(n)
 		email := n.UserIdentity.Email
@@ -525,7 +551,7 @@ func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 		if name == "" {
 			name = n.Name
 		}
-		v.Devices = append(v.Devices, pendingDevice{ID: n.ID, Name: name, Email: email, Eligible: ok, Reason: reason, Approved: slices.Contains(w.state.Plan.Devices, n.ID)})
+		v.Devices = append(v.Devices, pendingDevice{ID: n.ID, Name: name, Email: email, Eligible: ok, Reason: reason, Approved: planDevices[n.ID]})
 	}
 	v.SSHAccess = w.sshAccessUnder(w.state.Plan)
 	v.ProposalSSH = map[string][]sshAccessStatus{}
