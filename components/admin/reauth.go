@@ -42,50 +42,68 @@ func (w *workflow) reauthProjection(plan accessPlan, nodes []approvalNode) ([]ap
 
 func (a *app) restoreReauthenticated(ctx context.Context, plan accessPlan, nodes []approvalNode, who string) ([]approvalNode, error) {
 	w := a.workflow
+	w.mu.RLock()
 	projected, ids := w.reauthProjection(plan, nodes)
 	if len(ids) == 0 {
+		w.mu.RUnlock()
 		return nodes, nil
 	}
 	checked := copyPlan(plan)
 	if err := validatePlan(&checked, projected, w); err != nil {
+		w.mu.RUnlock()
 		return nil, err
 	}
+	w.mu.RUnlock()
 	if err := a.policyGuard(ctx); err != nil {
 		return nil, err
 	}
+	w.mu.Lock()
 	if w.state.Pending != "" {
+		w.mu.Unlock()
 		return nil, errors.New("another approval transition is pending")
 	}
 	w.state.Pending = "reauth-" + randomToken()
 	w.record(who, "reauthentication tag restoration started", "")
 	if err := w.store.write(w.state); err != nil {
+		w.mu.Unlock()
 		return nil, err
 	}
+	w.mu.Unlock()
 	for _, id := range ids {
 		// Recheck the original identity immediately before each privileged mutation.
 		current, err := a.approvalInventory(ctx)
 		if err != nil {
 			return nil, a.failReauthentication("Reauthentication inventory could not be verified")
 		}
+		w.mu.RLock()
 		_, safe := w.reauthProjection(plan, current)
+		tag := w.state.Receipts[id].Tag
+		w.mu.RUnlock()
 		if !slices.Contains(safe, id) {
 			return nil, a.failReauthentication("Reauthentication identity changed during restoration")
 		}
-		if err = a.upstreamContext(ctx, "POST", "/api/v1/node/"+id+"/tags", map[string][]string{"tags": {w.state.Receipts[id].Tag}}, nil); err != nil {
+		if err = a.upstreamContext(ctx, "POST", "/api/v1/node/"+id+"/tags", map[string][]string{"tags": {tag}}, nil); err != nil {
 			return nil, a.failReauthentication("Reauthentication approval tag could not be restored")
 		}
+		w.mu.Lock()
 		w.record(who, "restored approval tag for device "+id, "")
+		w.mu.Unlock()
 	}
 	result, err := a.approvalInventory(ctx)
 	if err == nil {
+		w.mu.RLock()
 		err = validatePlan(&checked, result, w)
+		w.mu.RUnlock()
 	}
 	if err != nil {
 		return nil, a.failReauthentication("Reauthentication tag readback failed")
 	}
+	w.mu.Lock()
 	w.state.Pending = ""
 	w.state.Revision++
-	if err = w.store.write(w.state); err != nil {
+	err = w.store.write(w.state)
+	w.mu.Unlock()
+	if err != nil {
 		return nil, a.failReauthentication("Reauthentication receipt could not be saved")
 	}
 	return result, nil

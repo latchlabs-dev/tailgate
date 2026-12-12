@@ -43,6 +43,12 @@ func copyPlan(p accessPlan) accessPlan {
 	for i, grant := range p.Grants {
 		result.Grants[i] = accessGrant{Team: grant.Team, Destinations: append([]string{}, grant.Destinations...), Ports: append([]string{}, grant.Ports...)}
 	}
+	if len(p.Transport) > 0 {
+		result.Transport = make([]transportGrant, len(p.Transport))
+		for i, grant := range p.Transport {
+			result.Transport[i] = transportGrant{Kind: grant.Kind, Sources: append([]string{}, grant.Sources...), Destination: grant.Destination}
+		}
+	}
 	return result
 }
 
@@ -80,19 +86,23 @@ func addCompanyService(plan *accessPlan, request companyRequest, deviceID string
 	return nil
 }
 
-// Called under workflow.mu only after normal policy/inventory reconciliation.
+// Called under workflow.opMu only after normal policy/inventory reconciliation.
 // Each addition uses the same exact-node proposal, receipt, tag and read-back
 // transaction as an administrator's manual device approval.
 func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 	w := a.workflow
+	w.mu.RLock()
 	if w.state.Blocked != "" || w.state.Pending != "" {
+		w.mu.RUnlock()
 		return nil
 	}
+	w.mu.RUnlock()
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return err
 	}
 	slices.SortFunc(nodes, func(a, b approvalNode) int { return strings.Compare(a.ID, b.ID) })
+	w.mu.RLock()
 	plan := copyPlan(w.state.Plan)
 	before := digest(plan)
 	newDevices := 0
@@ -104,6 +114,7 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 			if slices.Contains(plan.Devices, node.ID) {
 				if request := w.approvedRequestForIdentity(receipt.Original.Email, receipt.ProviderID); request != nil {
 					if err := addCompanyService(&plan, *request, node.ID); err != nil {
+						w.mu.RUnlock()
 						return err
 					}
 				}
@@ -123,6 +134,7 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 		plan.Devices = append(plan.Devices, node.ID)
 		if request != nil {
 			if err := addCompanyService(&plan, *request, node.ID); err != nil {
+				w.mu.RUnlock()
 				return err
 			}
 		}
@@ -132,13 +144,22 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 		plan = compileUserServices(plan, w.state.UserAccess, nodes, w)
 	}
 	if digest(plan) == before {
+		w.mu.RUnlock()
 		return nil
 	}
 	if err := validatePlan(&plan, nodes, w); err != nil {
+		w.mu.RUnlock()
 		return err
+	}
+	w.mu.RUnlock()
+	w.mu.Lock()
+	if w.state.Blocked != "" || w.state.Pending != "" {
+		w.mu.Unlock()
+		return nil
 	}
 	previous, err := json.Marshal(w.state)
 	if err != nil {
+		w.mu.Unlock()
 		return err
 	}
 	if len(w.state.Proposals) >= 128 {
@@ -149,6 +170,7 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 			}
 		}
 		if len(pruned) >= 128 {
+			w.mu.Unlock()
 			return errors.New("pending proposal limit reached")
 		}
 		w.state.Proposals = pruned
@@ -158,9 +180,12 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 	w.record("system:company-approval", "proposed", id)
 	if err := w.store.write(w.state); err != nil {
 		_ = json.Unmarshal(previous, &w.state)
+		w.mu.Unlock()
 		return err
 	}
+	w.mu.Unlock()
 	if err := a.applyProposal(ctx, id, "system:company-approval"); err != nil {
+		w.mu.Lock()
 		if w.state.Blocked == "" && w.state.Pending == "" {
 			for i := range w.state.Proposals {
 				if w.state.Proposals[i].ID == id {
@@ -170,9 +195,11 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 			}
 			w.record("system:company-approval", "failed", id)
 			if persistErr := w.store.write(w.state); persistErr != nil {
+				w.mu.Unlock()
 				return fmt.Errorf("automatic approval failed and its failure could not be saved: %w", persistErr)
 			}
 		}
+		w.mu.Unlock()
 		return err
 	}
 	return nil

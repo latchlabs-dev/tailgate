@@ -286,6 +286,8 @@ func (a *app) servicePermissionPlan(ctx context.Context, destination, port strin
 	if err != nil {
 		return accessPlan{}, nil, err
 	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 	if revision != w.state.Revision || inventory != inventoryDigest(nodes) {
 		return accessPlan{}, nil, errors.New("inventory or revision changed; refresh before proposing")
 	}
