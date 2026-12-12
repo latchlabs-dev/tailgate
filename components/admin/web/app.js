@@ -21,7 +21,8 @@ let data = null,
   modalReturnFocus = null,
   modalRestoreFocus = true,
   pointerDownRowAction = null;
-const pendingRequests = new Set();
+const pendingRequests = new Set(),
+  selectedDevices = new Set();
 const el = (tag, attrs = {}, ...children) => {
   const n = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -108,6 +109,7 @@ function clearProtectedState() {
   authEpoch++;
   for (const controller of pendingRequests) controller.abort();
   pendingRequests.clear();
+  selectedDevices.clear();
   data = null;
   csrf = "";
   query = "";
@@ -361,6 +363,39 @@ function showDevice(n, returnFocusTarget) {
   ];
   const dl = el("dl", { class: "definition" });
   for (const [k, v] of rows) dl.append(el("dt", {}, k), el("dd", {}, v));
+  const copyButtons = [];
+  if (n.ipAddresses?.length)
+    copyButtons.push(
+      button("Copy address", "secondary", () => copy(n.ipAddresses[0])),
+    );
+  if (data.settings.deviceDomain)
+    copyButtons.push(
+      button("Copy DNS name", "secondary", () =>
+        copy(deviceName(n) + "." + data.settings.deviceDomain),
+      ),
+    );
+  const copyRow = copyButtons.length
+    ? el("div", { class: "drawer-copy-actions" }, ...copyButtons)
+    : null;
+  const lifecycleRow = data.writes
+    ? el(
+        "div",
+        { class: "drawer-lifecycle" },
+        el(
+          "div",
+          { class: "drawer-lifecycle-group" },
+          button("Rename…", "secondary", (e) =>
+            changeDevice(n, "rename", e?.currentTarget || e?.target),
+          ),
+          button("Expire access…", "secondary", (e) =>
+            changeDevice(n, "expire", e?.currentTarget || e?.target),
+          ),
+        ),
+        button("Remove…", "danger", (e) =>
+          changeDevice(n, "delete", e?.currentTarget || e?.target),
+        ),
+      )
+    : null;
   openDrawer(
     [
       closeButton("Close device details", () => closeDrawer()),
@@ -369,9 +404,8 @@ function showDevice(n, returnFocusTarget) {
       status(n),
       badges(n),
       dl,
-      n.ipAddresses?.length
-        ? button("Copy address", "secondary", () => copy(n.ipAddresses[0]))
-        : null,
+      copyRow,
+      lifecycleRow,
     ],
     returnFocusTarget,
   );
@@ -449,6 +483,104 @@ function changeDevice(n, action, returnFocusTarget) {
   );
   input.focus();
 }
+function bulkChangeDevices(action, returnFocusTarget) {
+  const targets = data.nodes.filter((n) => selectedDevices.has(n.id));
+  if (!targets.length) return;
+  const verb = action === "expire" ? "expire" : "remove",
+    phrase = `${verb} ${targets.length}`,
+    noun = targets.length === 1 ? "device" : "devices",
+    title =
+      action === "expire"
+        ? `Expire access for ${targets.length} ${noun}`
+        : `Remove ${targets.length} ${noun}`,
+    explanation =
+      action === "expire"
+        ? "Selected devices will need to authenticate again to regain access."
+        : "Remove these devices from the network. They must enroll again to reconnect.",
+    input = el("input", {
+      id: "bulk-device-change",
+      autocomplete: "off",
+      maxlength: 63,
+    }),
+    error = el("div", { class: "login-error", role: "alert" }),
+    cancel = button("Cancel", "secondary", () => modal.close());
+  let keepDisabled = false;
+  const save = button(
+    action === "expire" ? "Expire selected" : "Remove selected",
+    "danger",
+    async () => {
+      if (input.value.trim() !== phrase) {
+        error.textContent = `Type "${phrase}" to confirm.`;
+        return;
+      }
+      const epoch = authEpoch;
+      save.disabled = true;
+      error.replaceChildren();
+      try {
+        const result = await request("/api/machines/bulk", {
+          action,
+          devices: targets.map((n) => ({ id: n.id, name: deviceName(n) })),
+        });
+        if (epoch !== authEpoch) return;
+        const succeeded = result.succeeded || [],
+          failed = result.failed || [];
+        for (const item of succeeded) selectedDevices.delete(item.id);
+        if (!failed.length) {
+          selectedDevices.clear();
+          modal.close();
+          closeDrawer({ restoreFocus: false });
+          await refresh();
+          if (epoch !== authEpoch || !data) return;
+          toast(
+            data.demo
+              ? "Sample devices updated"
+              : `${succeeded.length} ${succeeded.length === 1 ? "device" : "devices"} updated`,
+          );
+          return;
+        }
+        const summaryText = succeeded.length
+          ? `${succeeded.length} of ${targets.length} devices updated. Could not update:`
+          : `Could not update ${failed.length === 1 ? "this device" : "these devices"}:`;
+        error.replaceChildren(
+          el("div", {}, summaryText),
+          el(
+            "ul",
+            { class: "bulk-failures" },
+            ...failed.map((f) =>
+              el("li", {}, `${f.name || f.id}: ${f.error || "Request failed"}`),
+            ),
+          ),
+        );
+        cancel.textContent = "Close";
+        if (succeeded.length) {
+          keepDisabled = true;
+          closeDrawer({ restoreFocus: false });
+          await refresh();
+        }
+      } catch (e) {
+        if (epoch !== authEpoch || e instanceof StaleRequest) return;
+        error.textContent = e.message;
+      } finally {
+        if (!keepDisabled) save.disabled = false;
+      }
+    },
+  );
+  showDialog(
+    title,
+    el("p", {}, explanation),
+    el(
+      "ul",
+      { class: "bulk-device-list" },
+      ...targets.map((n) => el("li", {}, deviceName(n))),
+    ),
+    el("label", { for: "bulk-device-change" }, `Type ${phrase} to confirm`),
+    input,
+    error,
+    el("div", { class: "dialog-actions" }, cancel, save),
+    { returnFocusTarget },
+  );
+  input.focus();
+}
 function addDevice() {
   if (!data.settings.controlURL) {
     toast("Controller configuration is unavailable");
@@ -511,6 +643,14 @@ function machines() {
       button("Add device", "primary", addDevice),
     ),
   );
+  if (!data.writes || !data.nodes.length) {
+    selectedDevices.clear();
+  } else {
+    const liveIDs = new Set(data.nodes.map((n) => n.id));
+    for (const id of [...selectedDevices]) {
+      if (!liveIDs.has(id)) selectedDevices.delete(id);
+    }
+  }
   if (!data.nodes.length) {
     section.append(el("div", {class: "empty empty-network"},
       el("div", {class: "empty-icon", "aria-hidden": "true"}, el("img", {src: "/favicon.svg", alt: "", width: "32", height: "32"})),
@@ -547,8 +687,53 @@ function machines() {
     );
   ownerSelect.value = owner;
   const counts = el("div", { class: "counts" }),
+    bulkCount = el("span", { class: "bulk-bar-count" }),
+    bulkBar = el(
+      "div",
+      { class: "bulk-bar", role: "region", "aria-label": "Bulk device actions" },
+      bulkCount,
+      el(
+        "div",
+        { class: "bulk-bar-actions" },
+        button("Expire selected", "secondary", (e) =>
+          bulkChangeDevices("expire", e?.currentTarget || e?.target),
+        ),
+        button("Remove selected", "danger", (e) =>
+          bulkChangeDevices("delete", e?.currentTarget || e?.target),
+        ),
+        button("Clear selection", "quiet", () => {
+          selectedDevices.clear();
+          syncSelection();
+        }),
+      ),
+    ),
     list = el("div", { class: "table-scroll" });
+  bulkBar.hidden = true;
+  let currentSelectAll = null,
+    currentRowChecks = [];
+  const syncSelection = () => {
+    if (!data.writes) {
+      bulkBar.hidden = true;
+      return;
+    }
+    let checkedVisible = 0;
+    for (const [id, cb] of currentRowChecks) {
+      const isSelected = selectedDevices.has(id);
+      cb.checked = isSelected;
+      if (isSelected) checkedVisible++;
+    }
+    if (currentSelectAll) {
+      currentSelectAll.checked =
+        currentRowChecks.length > 0 && checkedVisible === currentRowChecks.length;
+      currentSelectAll.indeterminate =
+        checkedVisible > 0 && checkedVisible < currentRowChecks.length;
+    }
+    bulkBar.hidden = selectedDevices.size === 0;
+    bulkCount.textContent = `${selectedDevices.size} selected`;
+  };
   const fill = () => {
+    currentSelectAll = null;
+    currentRowChecks = [];
     const matching = data.nodes.filter(
       (n) =>
         [
@@ -579,6 +764,7 @@ function machines() {
     );
     list.replaceChildren();
     if (!matching.length) {
+      syncSelection();
       list.append(
         el(
           "div",
@@ -601,29 +787,54 @@ function machines() {
       );
       return;
     }
+    if (data.writes) {
+      currentSelectAll = el("input", {
+        type: "checkbox",
+        "aria-label": "Select all visible devices",
+        onchange: () => {
+          for (const [id] of currentRowChecks) {
+            if (currentSelectAll.checked) selectedDevices.add(id);
+            else selectedDevices.delete(id);
+          }
+          syncSelection();
+        },
+      });
+    }
+    const headerCells = [
+      data.writes ? el("th", { class: "select-col" }, currentSelectAll) : null,
+      el("th", {}, "Machine"),
+      el("th", {}, "Address"),
+      el("th", { class: "owner-col" }, "Managed by"),
+      el("th", {}, "Last seen"),
+      el("th", {}, ""),
+    ];
     const table = el(
       "table",
       {},
-      el(
-        "thead",
-        {},
-        el(
-          "tr",
-          {},
-          el("th", {}, "Machine"),
-          el("th", {}, "Address"),
-          el("th", { class: "owner-col" }, "Managed by"),
-          el("th", {}, "Last seen"),
-          el("th", {}, ""),
-        ),
-      ),
+      el("thead", {}, el("tr", {}, ...headerCells)),
     );
     const body = el("tbody");
-    for (const n of matching)
+    for (const n of matching) {
+      let selectCell = null;
+      if (data.writes) {
+        const cb = el("input", {
+          type: "checkbox",
+          "aria-label": "Select " + deviceName(n),
+          onchange: () => {
+            if (cb.checked) selectedDevices.add(n.id);
+            else selectedDevices.delete(n.id);
+            syncSelection();
+          },
+        });
+        cb.checked = selectedDevices.has(n.id);
+        currentRowChecks.push([n.id, cb]);
+        selectCell = el("td", { class: "select-col" }, cb);
+      }
       body.append(
         el(
           "tr",
           {},
+          selectCell,
           el(
             "td",
             {},
@@ -685,19 +896,24 @@ function machines() {
           el("td", {}, actions(n)),
         ),
       );
+    }
     table.append(body);
     list.append(table);
+    syncSelection();
   };
   search.addEventListener("input", () => {
     query = search.value;
+    selectedDevices.clear();
     fill();
   });
   state.addEventListener("change", () => {
     filter = state.value;
+    selectedDevices.clear();
     fill();
   });
   ownerSelect.addEventListener("change", () => {
     owner = ownerSelect.value;
+    selectedDevices.clear();
     fill();
   });
   fill();
@@ -716,6 +932,7 @@ function machines() {
       button("↻ Refresh", "secondary refresh", refresh),
     ),
     counts,
+    data.writes ? bulkBar : null,
     list,
     el(
       "div",

@@ -1022,3 +1022,113 @@ test("skip link stays hidden on login and focuses main without changing the acti
   await h.run("showLogin()");
   assertSignedOut(h);
 });
+
+test("device drawer renders Copy DNS name and lifecycle actions according to settings and write mode", async () => {
+  const h = await signedIn();
+  h.run('location.hash = "#machines"; render(); showDevice(data.nodes[0]);');
+  const drawerButtons = () => h.element("drawer").querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(drawerButtons().includes("Copy address"));
+  assert.ok(drawerButtons().includes("Copy DNS name"));
+  assert.ok(drawerButtons().includes("Rename…"));
+  assert.ok(drawerButtons().includes("Expire access…"));
+  assert.ok(drawerButtons().includes("Remove…"));
+
+  // Clicking Rename… in the drawer opens the changeDevice modal.
+  const renameBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Rename…");
+  await renameBtn.dispatch("click");
+  assert.equal(h.element("modal").open, true);
+  assert.match(h.element("modal").textContent, /Rename device/);
+  h.element("modal").close();
+
+  // Without deviceDomain, Copy DNS name is omitted.
+  h.run('data.settings.deviceDomain = ""; showDevice(data.nodes[0]);');
+  assert.ok(drawerButtons().includes("Copy address"));
+  assert.ok(!drawerButtons().includes("Copy DNS name"));
+
+  // In read-only mode, lifecycle buttons are hidden while copy actions remain.
+  h.run('data.writes = false; data.settings.deviceDomain = "private.mesh.example.com"; showDevice(data.nodes[0]);');
+  assert.ok(drawerButtons().includes("Copy address"));
+  assert.ok(drawerButtons().includes("Copy DNS name"));
+  assert.ok(!drawerButtons().includes("Rename…"));
+  assert.ok(!drawerButtons().includes("Expire access…"));
+  assert.ok(!drawerButtons().includes("Remove…"));
+});
+
+test("machines table selection, bulk bar, filter clearing, and partial failure reporting", async () => {
+  const h = await signedIn();
+  const multiNodes = [
+    { id: "1", name: "alpha", givenName: "alpha", ipAddresses: ["100.64.0.2"], online: true, user: { id: "1", email: "alice@example.com" }, tags: [], approvedRoutes: [] },
+    { id: "2", name: "beta", givenName: "beta", ipAddresses: ["100.64.0.3"], online: false, user: { id: "1", email: "alice@example.com" }, tags: [], approvedRoutes: [] },
+  ];
+  h.run(`data.nodes = ${JSON.stringify(multiNodes)}; location.hash = "#machines"; render();`);
+
+  const bulkBar = () => h.element("main").querySelector(".bulk-bar");
+  const checkboxes = () => h.element("main").querySelectorAll(".select-col input");
+  assert.equal(bulkBar().hidden, true);
+  assert.equal(checkboxes().length, 3, "select-all plus 2 row checkboxes");
+
+  // Select first row -> indeterminate select-all and bulk bar visible with 1 selected.
+  const [selectAll, cb1, cb2] = checkboxes();
+  cb1.checked = true;
+  await cb1.dispatch("change");
+  assert.equal(bulkBar().hidden, false);
+  assert.match(bulkBar().textContent, /1 selected/);
+  assert.equal(selectAll.checked, false);
+  assert.equal(selectAll.indeterminate, true);
+
+  // Changing filter clears stale selection.
+  const search = h.element("main").querySelector('input[type="search"]');
+  search.value = "alpha";
+  await search.dispatch("input");
+  assert.equal(bulkBar().hidden, true);
+  search.value = "";
+  await search.dispatch("input");
+
+  // Select all visible devices.
+  const allCb = checkboxes()[0];
+  allCb.checked = true;
+  await allCb.dispatch("change");
+  assert.equal(bulkBar().hidden, false);
+  assert.match(bulkBar().textContent, /2 selected/);
+
+  // Open Remove selected modal and verify typed phrase guard.
+  const removeBtn = bulkBar().querySelectorAll("button").find((b) => b.textContent === "Remove selected");
+  await removeBtn.dispatch("click");
+  assert.equal(h.element("modal").open, true);
+  assert.match(h.element("modal").textContent, /alpha/);
+  assert.match(h.element("modal").textContent, /beta/);
+
+  const confirmBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Remove selected");
+  h.document.querySelector("#bulk-device-change").value = "wrong phrase";
+  await confirmBtn.dispatch("click");
+  assert.equal(h.requests.length, 0, "mismatched phrase does not send request");
+  assert.match(h.element("modal").textContent, /Type "remove 2" to confirm/);
+
+  // Submit with exact phrase and simulate partial failure.
+  h.document.querySelector("#bulk-device-change").value = "remove 2";
+  const pending = confirmBtn.dispatch("click");
+  const req = h.take("/api/machines/bulk");
+  assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
+  assert.deepEqual(JSON.parse(req.options.body), {
+    action: "delete",
+    devices: [{ id: "1", name: "alpha" }, { id: "2", name: "beta" }],
+  });
+  req.reply({
+    succeeded: [{ id: "1", name: "alpha" }],
+    failed: [{ id: "2", name: "beta", error: "Headscale rejected the request (500)" }],
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, nodes: [multiNodes[1]] });
+  await pending;
+
+  assert.equal(h.element("modal").open, true, "dialog stays open on partial failure");
+  assert.match(h.element("modal").textContent, /1 of 2 devices updated/);
+  assert.match(h.element("modal").textContent, /beta: Headscale rejected the request \(500\)/);
+  h.element("modal").close();
+
+  // Read-only mode hides checkboxes and bulk bar completely.
+  h.run('data.writes = false; render();');
+  assert.equal(h.element("main").querySelector(".bulk-bar"), null);
+  assert.equal(h.element("main").querySelectorAll(".select-col").length, 0);
+});
+
