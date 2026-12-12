@@ -210,7 +210,7 @@ function harness() {
     else root.append(element);
   }
   root.append(footer);
-  for (const page of ["machines", "users", "access", "dns", "settings"]) {
+  for (const page of ["machines", "users", "services", "access", "bridge", "dns", "settings", "audit"]) {
     const link = document.createElement("a");
     link.setAttribute("data-page", page);
     header.append(link);
@@ -1021,4 +1021,120 @@ test("skip link stays hidden on login and focuses main without changing the acti
   }
   await h.run("showLogin()");
   assertSignedOut(h);
+});
+
+test("Audit logs tab loads unified events, applies filters, and builds filtered CSV and JSON export URLs", async () => {
+  const h = await signedIn();
+  assert.ok(html.includes('<a href="#audit" data-page="audit">Audit logs</a>'));
+  h.run('location.hash = "#audit"; render();');
+  assert.equal(h.document.title, "Audit logs · Tailgate");
+  const navAudit = h.document.querySelector('[data-page="audit"]');
+  assert.equal(navAudit.attributes.get("aria-current"), "page");
+
+  const firstReq = h.requests.at(-1);
+  assert.ok(firstReq.path.startsWith("/api/audit?"), `expected /api/audit request, got ${firstReq.path}`);
+  firstReq.reply({
+    events: [
+      {
+        id: "device-2-0",
+        at: "2026-12-09T10:42:00Z",
+        category: "device",
+        action: "device-renamed",
+        actor: "alice@example.com",
+        details: "build-01 renamed to build-prod-01 (#2)",
+      },
+      {
+        id: "bridge-14-0",
+        at: "2026-12-09T10:18:00Z",
+        category: "bridge",
+        action: "bridge-updated",
+        actor: "alice@example.com",
+        details: "gateway-eu-01 rev 14 · +bob@example.com, -carol@example.com",
+      },
+    ],
+    total: 2,
+    limit: 25,
+    offset: 0,
+    actors: ["alice@example.com", "bob@example.com"],
+    actions: ["bridge-updated", "device-renamed"],
+  });
+  await settle();
+
+  const text = h.element("main").textContent;
+  assert.ok(text.includes("device-renamed"));
+  assert.ok(text.includes("build-01 renamed to build-prod-01 (#2)"));
+  assert.ok(text.includes("+bob@example.com, -carol@example.com"));
+  assert.ok(text.includes("Showing 1–2 of 2 events"));
+
+  // Apply category and search filters
+  const categorySelect = h.element("main").querySelectorAll(".audit-filters select")[0];
+  categorySelect.value = "bridge";
+  await categorySelect.dispatch("change");
+  assert.ok(h.requests.at(-1).path.includes("category=bridge"));
+
+  const searchInput = h.element("main").querySelector(".audit-search input");
+  searchInput.value = "gateway-eu-01";
+  await searchInput.dispatch("input");
+  assert.ok(h.requests.at(-1).path.includes("q=gateway-eu-01"));
+  assert.ok(h.requests.at(-1).path.includes("category=bridge"));
+
+  // Export CSV and JSON should include active filters and omit pagination
+  const buttons = h.element("main").querySelectorAll("button");
+  const csvBtn = buttons.find((b) => b.textContent === "Export CSV");
+  const jsonBtn = buttons.find((b) => b.textContent === "Export JSON");
+  await csvBtn.dispatch("click");
+  await jsonBtn.dispatch("click");
+  assert.equal(h.navigations.length, 2);
+  assert.ok(h.navigations[0].startsWith("/api/audit/export?format=csv"));
+  assert.ok(h.navigations[0].includes("category=bridge"));
+  assert.ok(h.navigations[0].includes("q=gateway-eu-01"));
+  assert.ok(!h.navigations[0].includes("limit="));
+  assert.ok(h.navigations[1].startsWith("/api/audit/export?format=json"));
+  assert.ok(h.navigations[1].includes("category=bridge"));
+});
+
+test("Access controls and Migration bridge View all links navigate to pre-filtered Audit logs", async () => {
+  const h = await signedIn();
+  h.run(`
+    data.workflow = {
+      revision: 4, inventory: "inv", writes: false, blocked: "", denial_verified: true,
+      plan: { device_ids: [], teams: [], grants: [] },
+      devices: [], proposals: [], users: [], services: [], service_access: [],
+      requests: [], audit: [{ at: "2026-12-09T09:55:00Z", actor: "alice@example.com", action: "proposal-approved", revision: 4 }]
+    };
+    data.bridge = {
+      revision: 14, writes: false,
+      gateways: { "gateway-eu-01": { enabled: true, allowed_users: ["alice@example.com", "bob@example.com"] } },
+      audit: [{
+        at: "2026-12-09T10:18:00Z", actor: "alice@example.com", gateway: "gateway-eu-01", revision: 14,
+        rule: { enabled: true, allowed_users: ["alice@example.com", "bob@example.com"] },
+        added_accounts: ["bob@example.com"], removed_accounts: ["carol@example.com"]
+      }]
+    };
+    location.hash = "#access";
+    render();
+  `);
+  const accessLink = h.element("main").querySelector(".audit-view-all");
+  assert.ok(accessLink);
+  assert.equal(accessLink.attributes.get("href"), "#audit?category=access");
+
+  h.run('location.hash = "#bridge"; render();');
+  const bridgeLink = h.element("main").querySelector(".audit-view-all");
+  assert.ok(bridgeLink);
+  assert.equal(bridgeLink.attributes.get("href"), "#audit?category=bridge");
+  assert.ok(h.element("main").textContent.includes("+bob@example.com, -carol@example.com"));
+
+  // Navigating to #audit?category=bridge pre-selects bridge category and queries /api/audit with category=bridge
+  h.run('location.hash = "#audit?category=bridge"; render();');
+  const categorySelect = h.element("main").querySelectorAll(".audit-filters select")[0];
+  assert.equal(categorySelect.value, "bridge");
+  assert.ok(h.requests.at(-1).path.includes("category=bridge"));
+
+  // Late audit reply after sign-out must not restore protected views
+  const pendingAudit = h.requests.at(-1);
+  await h.run("showLogin()");
+  pendingAudit.reply({ events: [{ id: "late", at: "2026-12-09T10:00:00Z", category: "bridge", action: "bridge-updated", actor: "alice@example.com", details: "secret" }], total: 1, limit: 25, offset: 0, actors: ["alice@example.com"], actions: ["bridge-updated"] });
+  await settle();
+  assertSignedOut(h);
+  assert.ok(!h.element("main").textContent.includes("secret"));
 });

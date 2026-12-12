@@ -33,7 +33,7 @@ const maxResponse = 2 << 20
 type options struct {
 	listen, origin, upstream, keyFile, loginFile, configFile, googleFile string
 	workflowFile, operationsFile, publicSite, configServiceFile          string
-	deviceMetadataFile                                                   string
+	deviceMetadataFile, deviceAuditFile                                  string
 	demo, writes, accessWrites, configWrites                             bool
 }
 type session struct {
@@ -108,16 +108,18 @@ type snapshot struct {
 	Operations      *operationsStatus `json:"operations,omitempty"`
 }
 type app struct {
-	o         options
-	loginHash [32]byte
-	google    *googleAuth
-	workflow  *workflow
-	bridge    *bridgeService
-	client    *http.Client
-	mu        sync.Mutex
-	sessions  map[string]session
-	attempts  map[string]attempt
-	demo      snapshot
+	o               options
+	loginHash       [32]byte
+	google          *googleAuth
+	workflow        *workflow
+	bridge          *bridgeService
+	deviceAudit     *deviceAuditService
+	demoAccessAudit []workflowAudit
+	client          *http.Client
+	mu              sync.Mutex
+	sessions        map[string]session
+	attempts        map[string]attempt
+	demo            snapshot
 }
 
 func secret(path string, minimum int) (string, error) {
@@ -228,7 +230,19 @@ func newApp(o options) (*app, error) {
 			return nil, err
 		}
 	} else if o.demo {
-		a.bridge = &bridgeService{state: emptyBridgeState([]string{"example-gateway"})}
+		seedDemoAudit(a)
+	}
+	if !o.demo {
+		a.deviceAudit, err = loadDeviceAuditService(o.deviceAuditFile)
+		if err != nil {
+			if a.workflow != nil && a.workflow.store != nil {
+				a.workflow.store.close()
+			}
+			if a.bridge != nil && a.bridge.store != nil {
+				a.bridge.store.close()
+			}
+			return nil, err
+		}
 	}
 	return a, nil
 }
@@ -393,6 +407,14 @@ func (a *app) handler() http.Handler {
 				fail(w, 403, "Administrator access required")
 				return
 			}
+			if r.URL.Path == "/api/audit" {
+				a.auditList(w, r)
+				return
+			}
+			if r.URL.Path == "/api/audit/export" {
+				a.auditExport(w, r)
+				return
+			}
 			if r.URL.Path == "/api/bridge-config" {
 				a.bridgeConfig(w, r, s)
 				return
@@ -410,7 +432,7 @@ func (a *app) handler() http.Handler {
 				return
 			}
 			if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/machines/") {
-				a.machine(w, r)
+				a.machine(w, r, s)
 				return
 			}
 			fail(w, 404, "Unknown action")
@@ -668,7 +690,7 @@ var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 var publicSiteDomain = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 var namePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
-func (a *app) machine(w http.ResponseWriter, r *http.Request) {
+func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	if !a.o.demo && !a.o.writes {
 		fail(w, 403, "Device changes are disabled")
 		return
@@ -695,9 +717,9 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var n node
+	var prevName string
 	if a.o.demo {
 		a.mu.Lock()
-		defer a.mu.Unlock()
 		index := -1
 		for i, v := range a.demo.Nodes {
 			if v.ID == id {
@@ -707,10 +729,16 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if index < 0 {
+			a.mu.Unlock()
 			fail(w, 404, "Device not found")
 			return
 		}
+		prevName = n.GivenName
+		if prevName == "" {
+			prevName = n.Name
+		}
 		if action != "rename" && in.Confirmation != n.GivenName {
+			a.mu.Unlock()
 			fail(w, 409, "Device name confirmation does not match")
 			return
 		}
@@ -723,6 +751,7 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 		case "delete":
 			a.demo.Nodes = append(a.demo.Nodes[:index], a.demo.Nodes[index+1:]...)
 		}
+		a.mu.Unlock()
 	} else {
 		var v struct {
 			Node node `json:"node"`
@@ -736,6 +765,7 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 		if name == "" {
 			name = n.Name
 		}
+		prevName = name
 		if action != "rename" && in.Confirmation != name {
 			fail(w, 409, "Device name confirmation does not match")
 			return
@@ -767,7 +797,28 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	log.Printf("device_action action=%s id=%s result=success demo=%t", action, id, a.o.demo)
+	actorLabel := a.auditActor(s)
+	auditAction := map[string]string{
+		"rename": "device-renamed",
+		"expire": "device-expired",
+		"delete": "device-deleted",
+	}[action]
+	entry := deviceAudit{
+		At:       time.Now().UTC().Format(time.RFC3339),
+		Actor:    actorLabel,
+		Action:   auditAction,
+		DeviceID: id,
+		Device:   prevName,
+	}
+	if action == "rename" {
+		entry.NewName = in.Name
+	}
+	if err := a.deviceAudit.record(entry); err != nil {
+		log.Printf("device_audit_error action=%s id=%s actor=%q err=%v", action, id, actorLabel, err)
+		fail(w, 503, "Device audit storage failed")
+		return
+	}
+	log.Printf("device_action action=%s id=%s actor=%q result=success demo=%t", action, id, actorLabel, a.o.demo)
 	respond(w, 200, map[string]bool{"ok": true})
 }
 func demoData() snapshot {
@@ -810,6 +861,7 @@ func main() {
 	flag.StringVar(&o.workflowFile, "workflow-config-file", "", "private durable device and access approval configuration")
 	flag.BoolVar(&o.accessWrites, "allow-access-changes", false, "enable explicit proposal approval, revocation and reconciliation")
 	flag.StringVar(&o.deviceMetadataFile, "device-metadata-file", "", "read-only device metadata projection")
+	flag.StringVar(&o.deviceAuditFile, "device-audit-file", "", "private durable device lifecycle audit log path")
 	flag.StringVar(&o.operationsFile, "operations-status-file", "", "read-only safe operational status JSON projection")
 	flag.StringVar(&o.publicSite, "public-site-url", "", "public HTTPS information-site origin for privacy, terms and support links")
 	flag.Parse()
