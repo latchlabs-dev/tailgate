@@ -1,0 +1,492 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestSnapshotHeadscaleCallCounts(t *testing.T) {
+	t.Run("workflow+database-policy issues 3 calls", func(t *testing.T) {
+		var mu sync.Mutex
+		counts := map[string]int{}
+		expiry := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+		n := approvalNode{
+			node:       node{ID: "1", Name: "device-1", GivenName: "device-1", IPs: []string{"100.64.0.1"}, Expiry: expiry},
+			MachineKey: "mkey:test-key-1",
+		}
+		n.UserIdentity.user = user{ID: "1", Name: "alice", Email: "alice@example.com", Provider: "oidc"}
+		n.UserIdentity.ProviderID = "https://accounts.google.com/subject-1"
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			counts[r.Method+" "+r.URL.Path]++
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/api/v1/node":
+				respond(w, 200, map[string]any{"nodes": []approvalNode{n}})
+			case "/api/v1/user":
+				respond(w, 200, map[string]any{"users": []user{n.UserIdentity.user}})
+			case "/api/v1/policy":
+				respond(w, 200, map[string]string{"policy": `{"grants":[]}`})
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer server.Close()
+
+		ledger := privateFilename(t, "approvals.json")
+		wfCfg, _ := json.Marshal(map[string]any{"state_path": ledger, "allowed_domains": []string{"example.com"}})
+		a, err := newApp(options{
+			listen:       "127.0.0.1:18100",
+			origin:       "http://127.0.0.1:18100",
+			upstream:     server.URL,
+			keyFile:      credential(t, "api", testKey),
+			loginFile:    credential(t, "login", testLogin),
+			configFile:   credential(t, "headscale.json", `{"policy":{"mode":"database"}}`),
+			workflowFile: credential(t, "workflow.json", string(wfCfg)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.workflow.store.close()
+
+		cookie, _ := authorized(t, a)
+		w := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("snapshot status %d: %s", w.Code, w.Body.String())
+		}
+		total := 0
+		for _, c := range counts {
+			total += c
+		}
+		if total != 3 || counts["GET /api/v1/node"] != 1 || counts["GET /api/v1/user"] != 1 || counts["GET /api/v1/policy"] != 1 {
+			t.Fatalf("unexpected Headscale calls: total=%d breakdown=%v", total, counts)
+		}
+	})
+
+	t.Run("no-workflow+file-policy issues 2 calls", func(t *testing.T) {
+		var mu sync.Mutex
+		counts := map[string]int{}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			counts[r.Method+" "+r.URL.Path]++
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/api/v1/node":
+				respond(w, 200, map[string]any{"nodes": []node{{ID: "1", Name: "device-1", GivenName: "device-1"}}})
+			case "/api/v1/user":
+				respond(w, 200, map[string]any{"users": []user{{ID: "1", Name: "alice"}}})
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer server.Close()
+
+		policyFile := credential(t, "policy.hujson", `{"grants":[]}`)
+		cfg, _ := json.Marshal(map[string]any{"policy": map[string]string{"mode": "file", "path": policyFile}})
+		a, err := newApp(options{
+			listen:     "127.0.0.1:18100",
+			origin:     "http://127.0.0.1:18100",
+			upstream:   server.URL,
+			keyFile:    credential(t, "api", testKey),
+			loginFile:  credential(t, "login", testLogin),
+			configFile: credential(t, "headscale.json", string(cfg)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cookie, _ := authorized(t, a)
+		w := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("snapshot status %d: %s", w.Code, w.Body.String())
+		}
+		total := 0
+		for _, c := range counts {
+			total += c
+		}
+		if total != 2 || counts["GET /api/v1/node"] != 1 || counts["GET /api/v1/user"] != 1 || counts["GET /api/v1/policy"] != 0 {
+			t.Fatalf("unexpected Headscale calls: total=%d breakdown=%v", total, counts)
+		}
+		var snap snapshot
+		if err := json.Unmarshal(w.Body.Bytes(), &snap); err != nil {
+			t.Fatal(err)
+		}
+		if snap.Policy != `{"grants":[]}` {
+			t.Fatalf("expected file policy to be preserved, got %q", snap.Policy)
+		}
+	})
+}
+
+func TestSnapshotHeadscaleRequestsOverlapInFlight(t *testing.T) {
+	// Require all 3 upstream requests (/api/v1/node, /api/v1/user, /api/v1/policy)
+	// to arrive concurrently before any of them responds. Sequential execution
+	// will deadlock until the barrier timeout fires and fail the test.
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		arrived     sync.WaitGroup
+	)
+	arrived.Add(3)
+	release := make(chan struct{})
+	go func() {
+		arrived.Wait()
+		close(release)
+	}()
+
+	expiry := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	n := approvalNode{
+		node:       node{ID: "1", Name: "device-1", GivenName: "device-1", Expiry: expiry},
+		MachineKey: "mkey:concurrent-key-1",
+	}
+	n.UserIdentity.user = user{ID: "1", Name: "alice", Email: "alice@example.com", Provider: "oidc"}
+	n.UserIdentity.ProviderID = "https://accounts.google.com/subject-1"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		arrived.Done()
+		select {
+		case <-release:
+		case <-time.After(1500 * time.Millisecond):
+			w.WriteHeader(504)
+			return
+		case <-r.Context().Done():
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+		switch r.URL.Path {
+		case "/api/v1/node":
+			respond(w, 200, map[string]any{"nodes": []approvalNode{n}})
+		case "/api/v1/user":
+			respond(w, 200, map[string]any{"users": []user{n.UserIdentity.user}})
+		case "/api/v1/policy":
+			respond(w, 200, map[string]string{"policy": `{"grants":[]}`})
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+
+	ledger := privateFilename(t, "approvals.json")
+	wfCfg, _ := json.Marshal(map[string]any{"state_path": ledger, "allowed_domains": []string{"example.com"}})
+	a, err := newApp(options{
+		listen:       "127.0.0.1:18100",
+		origin:       "http://127.0.0.1:18100",
+		upstream:     server.URL,
+		keyFile:      credential(t, "api", testKey),
+		loginFile:    credential(t, "login", testLogin),
+		configFile:   credential(t, "headscale.json", `{"policy":{"mode":"database"}}`),
+		workflowFile: credential(t, "workflow.json", string(wfCfg)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.workflow.store.close()
+
+	cookie, _ := authorized(t, a)
+	start := time.Now()
+	w := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+	elapsed := time.Since(start)
+	if w.Code != 200 {
+		t.Fatalf("expected concurrent overlap to succeed, got %d (%s)", w.Code, w.Body.String())
+	}
+	if maxInFlight.Load() < 3 {
+		t.Fatalf("expected 3 concurrent upstream requests in flight, got %d", maxInFlight.Load())
+	}
+	if elapsed >= 120*time.Millisecond {
+		t.Fatalf("expected ~1 RTT latency, took %v", elapsed)
+	}
+}
+
+func TestSnapshotWorkflowProjectionDigestAndMetadata(t *testing.T) {
+	f := newApprovalFixture(t)
+	// Add a 3rd unapproved node alongside approved nodes 1 and 2, with preAuthKey/nodeKey/discoKey
+	// in the raw upstream JSON to verify strict credential projection.
+	expiry := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	n3 := approvalNode{
+		node:       node{ID: "3", Name: "device-3", GivenName: "device-3", IPs: []string{"100.64.0.3"}, Expiry: expiry},
+		MachineKey: "mkey:test-key-3",
+	}
+	n3.UserIdentity.user = user{ID: "3", Name: "carol", DisplayName: "Carol Diaz", Email: "carol@example.com", Provider: "oidc"}
+	n3.UserIdentity.ProviderID = "https://accounts.google.com/subject-3"
+	f.mu.Lock()
+	f.nodes = append(f.nodes, n3)
+	f.mu.Unlock()
+
+	// Approve nodes 1 and 2 (which rewrites their upstream user to TaggedDevices),
+	// leaving node 3 unapproved with its direct Headscale user.
+	f.approve(t)
+
+	// Attach fresh device metadata to verify metadata is applied to snapshot.Nodes
+	// without altering workflow.Inventory digest compared to GET /api/workflow.
+	collectedAt := time.Now().UTC().Format(time.RFC3339)
+	metaJSON := fmt.Sprintf(`{"collectedAt":%q,"nodes":{"1":{"hostname":"device-1","os":"Linux","osVersion":"6.8","model":"ThinkPad","architecture":"amd64","version":"1.80.0"},"3":{"hostname":"device-3","os":"macOS","osVersion":"15.0","model":"MacBookPro","architecture":"arm64","version":"1.80.0"}}}`, collectedAt)
+	f.a.o.deviceMetadataFile = credential(t, "device-metadata.json", metaJSON)
+
+	snapRes := call(f.a, "GET", "/api/snapshot", "", f.cookie, "", f.a.o.origin, "127.0.0.1:18100")
+	if snapRes.Code != 200 {
+		t.Fatalf("snapshot failed: %d %s", snapRes.Code, snapRes.Body.String())
+	}
+	wfRes := call(f.a, "GET", "/api/workflow", "", f.cookie, "", f.a.o.origin, "127.0.0.1:18100")
+	if wfRes.Code != 200 {
+		t.Fatalf("workflow failed: %d %s", wfRes.Code, wfRes.Body.String())
+	}
+
+	rawBody := snapRes.Body.String()
+	for _, forbidden := range []string{"machineKey", "preAuthKey", "nodeKey", "discoKey", "providerId", "provider_id", "mkey:test-key", "subject-1", "subject-3"} {
+		if strings.Contains(rawBody, forbidden) {
+			t.Fatalf("sensitive field or value %q leaked in snapshot response", forbidden)
+		}
+	}
+
+	var snap snapshot
+	if err := json.Unmarshal(snapRes.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	var wf workflowView
+	if err := json.Unmarshal(wfRes.Body.Bytes(), &wf); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Workflow == nil {
+		t.Fatal("expected workflow view in snapshot")
+	}
+	if snap.Workflow.Inventory != wf.Inventory {
+		t.Fatalf("inventoryDigest mismatch: snapshot=%s workflow=%s", snap.Workflow.Inventory, wf.Inventory)
+	}
+
+	byID := map[string]node{}
+	for _, n := range snap.Nodes {
+		byID[n.ID] = n
+	}
+	// Approved node 1 should have original owner override + device metadata.
+	if byID["1"].User.Email != "alice@example.com" {
+		t.Fatalf("expected approved node 1 owner email alice@example.com, got %+v", byID["1"].User)
+	}
+	if byID["1"].OS != "Linux" || byID["1"].Model != "ThinkPad" || byID["1"].MetadataCollectedAt != collectedAt {
+		t.Fatalf("expected device metadata on node 1, got %+v", byID["1"])
+	}
+	// Unapproved node 3 must have its User populated from UserIdentity.user (not shadowed to empty) + device metadata.
+	if byID["3"].User.ID != "3" || byID["3"].User.Name != "carol" || byID["3"].User.Email != "carol@example.com" || byID["3"].User.DisplayName != "Carol Diaz" {
+		t.Fatalf("expected unapproved node 3 user populated, got %+v", byID["3"].User)
+	}
+	if byID["3"].OS != "macOS" || byID["3"].Model != "MacBookPro" || byID["3"].MetadataCollectedAt != collectedAt {
+		t.Fatalf("expected device metadata on node 3, got %+v", byID["3"])
+	}
+}
+
+func TestSnapshotErrorPathsAndCancellation(t *testing.T) {
+	t.Run("node error returns 502 with precedence over user error and cancels siblings", func(t *testing.T) {
+		userCancelled := make(chan bool, 1)
+		policyCancelled := make(chan bool, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/node":
+				w.WriteHeader(503)
+			case "/api/v1/user":
+				select {
+				case <-r.Context().Done():
+					userCancelled <- true
+				case <-time.After(2 * time.Second):
+					userCancelled <- false
+					w.WriteHeader(500)
+				}
+			case "/api/v1/policy":
+				select {
+				case <-r.Context().Done():
+					policyCancelled <- true
+				case <-time.After(2 * time.Second):
+					policyCancelled <- false
+					respond(w, 200, map[string]string{"policy": `{"grants":[]}`})
+				}
+			}
+		}))
+		defer server.Close()
+
+		a, err := newApp(options{
+			listen:     "127.0.0.1:18100",
+			origin:     "http://127.0.0.1:18100",
+			upstream:   server.URL,
+			keyFile:    credential(t, "api", testKey),
+			loginFile:  credential(t, "login", testLogin),
+			configFile: credential(t, "headscale.json", `{"policy":{"mode":"database"}}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookie, _ := authorized(t, a)
+		w := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w.Code != 502 || !strings.Contains(w.Body.String(), "503") {
+			t.Fatalf("expected 502 with node error (503), got %d: %s", w.Code, w.Body.String())
+		}
+		if !<-userCancelled || !<-policyCancelled {
+			t.Fatal("expected sibling user and policy requests to be cancelled on node error")
+		}
+	})
+
+	t.Run("both node and user fail simultaneously returns node error", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/node":
+				w.WriteHeader(503)
+			case "/api/v1/user":
+				w.WriteHeader(500)
+			}
+		}))
+		defer server.Close()
+
+		a := testApp(t, server.URL, false)
+		cookie, _ := authorized(t, a)
+		w := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w.Code != 502 || !strings.Contains(w.Body.String(), "503") {
+			t.Fatalf("expected 502 with node error precedence (503), got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("user error returns 502 and cancels sibling node request", func(t *testing.T) {
+		nodeCancelled := make(chan bool, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/user":
+				w.WriteHeader(500)
+			case "/api/v1/node":
+				select {
+				case <-r.Context().Done():
+					nodeCancelled <- true
+				case <-time.After(2 * time.Second):
+					nodeCancelled <- false
+					respond(w, 200, map[string]any{"nodes": []node{}})
+				}
+			}
+		}))
+		defer server.Close()
+
+		a := testApp(t, server.URL, false)
+		cookie, _ := authorized(t, a)
+		w := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w.Code != 502 {
+			t.Fatalf("expected 502 on user failure, got %d: %s", w.Code, w.Body.String())
+		}
+		if !<-nodeCancelled {
+			t.Fatal("expected sibling node request to be cancelled on user error")
+		}
+	})
+
+	t.Run("validateApprovalInventory failure returns 502 in workflow mode", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/node":
+				// Missing machineKey triggers validateApprovalInventory failure.
+				respond(w, 200, map[string]any{"nodes": []map[string]any{{"id": "1", "name": "device-1"}}})
+			case "/api/v1/user":
+				respond(w, 200, map[string]any{"users": []user{}})
+			case "/api/v1/policy":
+				respond(w, 200, map[string]string{"policy": `{"grants":[]}`})
+			}
+		}))
+		defer server.Close()
+
+		ledger := privateFilename(t, "approvals.json")
+		wfCfg, _ := json.Marshal(map[string]any{"state_path": ledger, "allowed_domains": []string{"example.com"}})
+		a, err := newApp(options{
+			listen:       "127.0.0.1:18100",
+			origin:       "http://127.0.0.1:18100",
+			upstream:     server.URL,
+			keyFile:      credential(t, "api", testKey),
+			loginFile:    credential(t, "login", testLogin),
+			configFile:   credential(t, "headscale.json", `{"policy":{"mode":"database"}}`),
+			workflowFile: credential(t, "workflow.json", string(wfCfg)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.workflow.store.close()
+
+		cookie, _ := authorized(t, a)
+		w := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w.Code != 502 || !strings.Contains(w.Body.String(), "incomplete") {
+			t.Fatalf("expected 502 from validateApprovalInventory, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("non-workflow mode does not apply validateApprovalInventory limits", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/node":
+				// Missing machineKey is fine when workflow is nil.
+				respond(w, 200, map[string]any{"nodes": []map[string]any{{"id": "1", "name": "device-1"}}})
+			case "/api/v1/user":
+				respond(w, 200, map[string]any{"users": []user{}})
+			}
+		}))
+		defer server.Close()
+
+		a := testApp(t, server.URL, false)
+		cookie, _ := authorized(t, a)
+		w := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("expected 200 in non-workflow mode without machineKey, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("policy error is non-fatal and returns 200 with empty policy without cancelling siblings", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/policy":
+				w.WriteHeader(500)
+			case "/api/v1/node":
+				time.Sleep(30 * time.Millisecond)
+				if r.Context().Err() != nil {
+					t.Error("node request was cancelled by non-fatal policy error")
+					return
+				}
+				respond(w, 200, map[string]any{"nodes": []node{{ID: "1", Name: "device-1"}}})
+			case "/api/v1/user":
+				time.Sleep(30 * time.Millisecond)
+				if r.Context().Err() != nil {
+					t.Error("user request was cancelled by non-fatal policy error")
+					return
+				}
+				respond(w, 200, map[string]any{"users": []user{{ID: "1", Name: "alice"}}})
+			}
+		}))
+		defer server.Close()
+
+		a, err := newApp(options{
+			listen:     "127.0.0.1:18100",
+			origin:     "http://127.0.0.1:18100",
+			upstream:   server.URL,
+			keyFile:    credential(t, "api", testKey),
+			loginFile:  credential(t, "login", testLogin),
+			configFile: credential(t, "headscale.json", `{"policy":{"mode":"database"}}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookie, _ := authorized(t, a)
+		w := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("expected 200 on non-fatal policy error, got %d: %s", w.Code, w.Body.String())
+		}
+		var snap snapshot
+		if err := json.Unmarshal(w.Body.Bytes(), &snap); err != nil {
+			t.Fatal(err)
+		}
+		if snap.Policy != "" || len(snap.Nodes) != 1 || len(snap.Users) != 1 {
+			t.Fatalf("unexpected snapshot after policy error: %+v", snap)
+		}
+	})
+}
