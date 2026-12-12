@@ -11,6 +11,15 @@ let data = null,
   userStatus = "all",
   requestQuery = "",
   showAllRequests = false,
+  auditQuery = "",
+  auditCategory = "all",
+  auditActor = "all",
+  auditRange = "30d",
+  auditOffset = 0,
+  auditLimit = 25,
+  auditResult = null,
+  auditReqSeq = 0,
+  lastAppliedHash = "",
   timer,
   authEpoch = 0,
   signingOut = false,
@@ -117,6 +126,14 @@ function clearProtectedState() {
   userStatus = "all";
   requestQuery = "";
   showAllRequests = false;
+  auditQuery = "";
+  auditCategory = "all";
+  auditActor = "all";
+  auditRange = "30d";
+  auditOffset = 0;
+  auditResult = null;
+  auditReqSeq++;
+  lastAppliedHash = "";
   closeDrawer({ restoreFocus: false });
   drawer.replaceChildren();
   closeModal({ restoreFocus: false });
@@ -1069,7 +1086,11 @@ function approvals() {
     w.writes ? button("Reject", "secondary", () => workflowAction("reject", {id:p.id})) : null))));
   section.append(card("Applied plan", el("pre", {class:"code"}, JSON.stringify(w.plan, null, 2)), el("p", {}, "Only enrolled destination devices and concrete ports are supported. Subnet, exit-node and server-key provisioning remain separate administrator operations.")));
   section.append(sshAccessCard("SSH logins (applied plan)", w.ssh_access, deviceNames));
-  section.append(card("Recent approval journal", ...(w.audit || []).slice(-12).reverse().map(a => el("p", {}, humanDate(a.at) + " · " + a.actor + " · " + a.action + " · revision " + a.revision))));
+  section.append(card("Recent approval journal",
+    el("div", { class: "card-header" },
+      el("p", { class: "subtitle" }, "Latest 12 policy and membership decisions."),
+      el("a", { href: "#audit?category=access", class: "audit-view-all" }, "View all in Audit logs")),
+    ...(w.audit || []).slice(-12).reverse().map(a => el("p", {}, humanDate(a.at) + " · " + a.actor + " · " + a.action + " · revision " + a.revision))));
   return section;
 }
 function serviceRecipients(service) {
@@ -1440,12 +1461,19 @@ function bridge() {
   }
   const audit = el("section", {class:"bridge-audit", "aria-labelledby":"bridge-audit-title"},
     el("div", {class:"bridge-audit-head"}, el("h2", {id:"bridge-audit-title"}, "Recent changes"),
-      el("span", {class:"bridge-meta"}, "Last 10 updates")));
+      el("div", {class:"bridge-audit-head-meta"},
+        el("span", {class:"bridge-meta"}, "Last 10 updates"),
+        el("a", {href:"#audit?category=bridge", class:"audit-view-all"}, "View all in Audit logs"))));
   const entries = el("div", {class:"bridge-audit-list"});
   for (const entry of (config.audit || []).slice(-10).reverse()) {
+    const diffs = [
+      ...(entry.added_accounts || []).map(u => "+" + u),
+      ...(entry.removed_accounts || []).map(u => "-" + u),
+    ];
+    const accountSummary = diffs.length ? diffs.join(", ") : `${entry.rule.allowed_users.length} accounts`;
     entries.append(el("div", {class:"bridge-audit-entry"},
       el("div", {}, el("strong", {}, entry.gateway),
-        el("span", {class:"bridge-audit-detail"}, `Revision ${entry.revision} · ${entry.rule.enabled ? "Enabled" : "Disabled"} · ${entry.rule.allowed_users.length} accounts`),
+        el("span", {class:"bridge-audit-detail"}, `Revision ${entry.revision} · ${entry.rule.enabled ? "Enabled" : "Disabled"} · ${accountSummary}`),
         el("span", {class:"bridge-audit-actor"}, entry.actor)),
       el("time", {datetime:entry.at}, humanDate(entry.at))));
   }
@@ -1455,14 +1483,252 @@ function bridge() {
   content.append(rules, audit);
   return content;
 }
+function buildAuditParams({ includePagination = true, format = "" } = {}) {
+  const parts = [];
+  const push = (k, v) => {
+    if (v !== "" && v !== null && v !== undefined)
+      parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(String(v)));
+  };
+  if (format) push("format", format);
+  if (auditQuery.trim()) push("q", auditQuery.trim());
+  if (auditCategory && auditCategory !== "all") push("category", auditCategory);
+  if (auditActor && auditActor !== "all") push("actor", auditActor);
+  if (auditRange && auditRange !== "all") push("range", auditRange);
+  if (includePagination) {
+    push("limit", auditLimit);
+    push("offset", auditOffset);
+  }
+  return parts.join("&");
+}
+function auditCategoryLabel(category) {
+  return { access: "Access", bridge: "Bridge", device: "Device" }[category] || category || "Event";
+}
+function auditPage() {
+  const exportCSV = button("Export CSV", "secondary", () => {
+    location.assign("/api/audit/export?" + buildAuditParams({ includePagination: false, format: "csv" }));
+  });
+  const exportJSON = button("Export JSON", "secondary", () => {
+    location.assign("/api/audit/export?" + buildAuditParams({ includePagination: false, format: "json" }));
+  });
+  const exportActions = el("div", { class: "audit-export-actions" }, exportCSV, exportJSON);
+
+  const searchInput = el("input", {
+    type: "search",
+    placeholder: "Search actor, target, or action…",
+    "aria-label": "Search actor, target, or action",
+    value: auditQuery,
+  });
+  const categorySelect = el(
+    "select",
+    { "aria-label": "Filter by category" },
+    el("option", { value: "all" }, "All categories"),
+    el("option", { value: "device" }, "Device"),
+    el("option", { value: "bridge" }, "Bridge"),
+    el("option", { value: "access" }, "Access"),
+  );
+  categorySelect.value = auditCategory;
+
+  const actorSelect = el(
+    "select",
+    { "aria-label": "Filter by actor" },
+    el("option", { value: "all" }, "All actors"),
+  );
+  const rangeSelect = el(
+    "select",
+    { "aria-label": "Filter by time range" },
+    el("option", { value: "30d" }, "Last 30 days"),
+    el("option", { value: "7d" }, "Last 7 days"),
+    el("option", { value: "24h" }, "Last 24 hours"),
+    el("option", { value: "all" }, "All time"),
+  );
+  rangeSelect.value = auditRange;
+
+  const body = el("tbody");
+  const statusContainer = el("div", { class: "audit-status" });
+  const summary = el("span", { class: "audit-pagination-summary" }, "Loading audit events…");
+  const prevBtn = button("Previous", "secondary", () => {
+    auditOffset = Math.max(0, auditOffset - auditLimit);
+    loadAudit();
+  });
+  const nextBtn = button("Next", "secondary", () => {
+    if (auditResult && auditOffset + auditResult.events.length < auditResult.total) {
+      auditOffset += auditLimit;
+      loadAudit();
+    }
+  });
+  prevBtn.disabled = true;
+  nextBtn.disabled = true;
+
+  const populateActors = (actors) => {
+    const list = [...new Set([...(actors || []), ...(auditActor !== "all" ? [auditActor] : [])])];
+    actorSelect.replaceChildren(
+      el("option", { value: "all" }, "All actors"),
+      ...list.map((a) => el("option", { value: a }, a)),
+    );
+    actorSelect.value = auditActor;
+  };
+
+  const renderRows = (res) => {
+    statusContainer.replaceChildren();
+    body.replaceChildren();
+    populateActors(res.actors);
+    const events = res.events || [];
+    const total = res.total || 0;
+    if (!events.length) {
+      body.append(
+        el(
+          "tr",
+          {},
+          el("td", { colspan: "5", class: "audit-empty-cell" }, "No audit events match the active filters."),
+        ),
+      );
+      summary.textContent = "Showing 0 of 0 events";
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      return;
+    }
+    for (const ev of events) {
+      body.append(
+        el(
+          "tr",
+          {},
+          el("td", { class: "audit-time" }, humanDate(ev.at)),
+          el("td", { class: "audit-category" }, auditCategoryLabel(ev.category)),
+          el("td", { class: "mono audit-action" }, ev.action || ""),
+          el("td", { class: "audit-actor" }, ev.actor || ""),
+          el("td", { class: "audit-details" }, ev.details || ""),
+        ),
+      );
+    }
+    const start = (res.offset || 0) + 1;
+    const end = (res.offset || 0) + events.length;
+    summary.textContent = `Showing ${start}–${end} of ${total} ${total === 1 ? "event" : "events"}`;
+    prevBtn.disabled = (res.offset || 0) <= 0;
+    nextBtn.disabled = end >= total;
+  };
+
+  const loadAudit = async () => {
+    const epoch = authEpoch;
+    const seq = ++auditReqSeq;
+    try {
+      const res = await request("/api/audit?" + buildAuditParams({ includePagination: true }));
+      if (epoch !== authEpoch || seq !== auditReqSeq) return;
+      auditResult = res;
+      renderRows(res);
+    } catch (e) {
+      if (epoch !== authEpoch || seq !== auditReqSeq || e instanceof StaleRequest) return;
+      body.replaceChildren();
+      statusContainer.replaceChildren(el("div", { class: "error", role: "alert" }, e.message));
+      summary.textContent = "Unable to load audit events";
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+    }
+  };
+
+  searchInput.addEventListener("input", () => {
+    auditQuery = searchInput.value;
+    auditOffset = 0;
+    loadAudit();
+  });
+  categorySelect.addEventListener("change", () => {
+    auditCategory = categorySelect.value;
+    auditOffset = 0;
+    loadAudit();
+  });
+  actorSelect.addEventListener("change", () => {
+    auditActor = actorSelect.value;
+    auditOffset = 0;
+    loadAudit();
+  });
+  rangeSelect.addEventListener("change", () => {
+    auditRange = rangeSelect.value;
+    auditOffset = 0;
+    loadAudit();
+  });
+
+  const table = el(
+    "table",
+    { class: "audit-table" },
+    el(
+      "thead",
+      {},
+      el(
+        "tr",
+        {},
+        el("th", { scope: "col" }, "Time"),
+        el("th", { scope: "col" }, "Category"),
+        el("th", { scope: "col" }, "Action"),
+        el("th", { scope: "col" }, "Actor"),
+        el("th", { scope: "col" }, "Details"),
+      ),
+    ),
+    body,
+  );
+
+  const cardEl = el(
+    "section",
+    { class: "audit-card", "aria-label": "Audit events" },
+    el(
+      "div",
+      { class: "audit-toolbar" },
+      el("div", { class: "search audit-search" }, el("span", { "aria-hidden": "true" }, "⌕"), searchInput),
+      el("div", { class: "audit-filters" }, categorySelect, actorSelect, rangeSelect),
+    ),
+    statusContainer,
+    el("div", { class: "table-scroll audit-table-scroll" }, table),
+    el(
+      "div",
+      { class: "audit-pagination" },
+      summary,
+      el("div", { class: "audit-pagination-controls" }, prevBtn, nextBtn),
+    ),
+  );
+
+  if (auditResult) populateActors(auditResult.actors);
+  loadAudit();
+
+  return el(
+    "section",
+    { class: "audit-page" },
+    preview(),
+    heading(
+      "Audit logs",
+      "Search, filter, and export access approvals, migration bridge updates, and device lifecycle events.",
+      exportActions,
+    ),
+    cardEl,
+  );
+}
+function parseRoute() {
+  const raw = location.hash.slice(1);
+  const [name, queryStr = ""] = raw.split("?");
+  const params = {};
+  if (queryStr) {
+    for (const pair of queryStr.split("&")) {
+      const [k, v = ""] = pair.split("=");
+      if (k) {
+        try {
+          params[decodeURIComponent(k)] = decodeURIComponent(v.replace(/\+/g, " "));
+        } catch {}
+      }
+    }
+  }
+  const page = ["machines", "users", "services", "access", "bridge", "dns", "settings", "audit"].includes(name)
+    ? name
+    : "machines";
+  return { page, params };
+}
 function render() {
   if (!data) return;
   closeDrawer({ restoreFocus: false });
-  const page = ["machines", "users", "services", "access", "bridge", "dns", "settings"].includes(
-    location.hash.slice(1),
-  )
-    ? location.hash.slice(1)
-    : "machines";
+  const { page, params } = parseRoute();
+  if (location.hash !== lastAppliedHash) {
+    lastAppliedHash = location.hash;
+    if (page === "audit" && params.category && ["all", "access", "bridge", "device"].includes(params.category)) {
+      auditCategory = params.category;
+      auditOffset = 0;
+    }
+  }
   document.querySelectorAll("[data-page]").forEach((a) => {
     if (a.dataset.page === page) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
@@ -1470,9 +1736,11 @@ function render() {
   document.title =
     page === "access"
       ? "Access controls · Tailgate"
-      : page === "dns"
-        ? "DNS · Tailgate"
-        : page[0].toUpperCase() + page.slice(1) + " · Tailgate";
+      : page === "audit"
+        ? "Audit logs · Tailgate"
+        : page === "dns"
+          ? "DNS · Tailgate"
+          : page[0].toUpperCase() + page.slice(1) + " · Tailgate";
   document.querySelector("#network-name").textContent = data.demo
     ? "Example network"
     : data.settings.deviceDomain || "Your network";
@@ -1491,7 +1759,7 @@ function render() {
       minute: "2-digit",
     });
   const alerts = operationalAlerts();
-  main.replaceChildren(...(alerts ? [alerts] : []), { machines, users, services, access, bridge, dns, settings }[page]());
+  main.replaceChildren(...(alerts ? [alerts] : []), { machines, users, services, access, bridge, dns, settings, audit: auditPage }[page]());
   setConsoleVisible(true);
 }
 async function refresh() {
