@@ -6,6 +6,18 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createContext, runInContext } from "node:vm";
 
+const onboardingSource = readFileSync(
+  new URL("../components/admin/web/onboarding.js", import.meta.url),
+  "utf8",
+);
+const memberSource = readFileSync(
+  new URL("../components/admin/web/member.js", import.meta.url),
+  "utf8",
+);
+const memberHtml = readFileSync(
+  new URL("../components/admin/web/member.html", import.meta.url),
+  "utf8",
+);
 const source = readFileSync(
   new URL("../components/admin/web/app.js", import.meta.url),
   "utf8",
@@ -217,12 +229,26 @@ function harness() {
   }
   const requests = [];
   const navigations = [];
+  const copied = [];
+  let clipboardFail = false;
+  let selectionCalls = 0;
+  const rangeObj = { selectNodeContents() {} };
+  const selectionObj = { removeAllRanges() {}, addRange() { selectionCalls++; } };
+  document.createRange = () => rangeObj;
   const context = createContext({
     document,
     Node: DOMNode,
-    window: { addEventListener() {} },
+    window: { addEventListener() {}, getSelection: () => selectionObj },
     location: { hash: "#settings", assign(path) { navigations.push(path); }, reload() {} },
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      clipboard: {
+        writeText: async (value) => {
+          if (clipboardFail) throw new Error("Denied");
+          copied.push(value);
+        },
+      },
+    },
     AbortController,
     setTimeout,
     clearTimeout,
@@ -242,11 +268,15 @@ function harness() {
       });
     }),
   });
+  runInContext(onboardingSource, context, { filename: "onboarding.js" });
   runInContext(source, context, { filename: "app.js" });
   return {
     document,
     requests,
     navigations,
+    copied,
+    setClipboardFail(v) { clipboardFail = v; },
+    getSelectionCalls: () => selectionCalls,
     element: (id) => document.querySelector(`#${id}`),
     run: (code) => runInContext(code, context),
     take(path) {
@@ -1021,4 +1051,171 @@ test("skip link stays hidden on login and focuses main without changing the acti
   }
   await h.run("showLogin()");
   assertSignedOut(h);
+});
+
+test("shared onboarding module detects OS with macOS fallback and wires admin addDevice modal", async () => {
+  assert.ok(html.indexOf('/onboarding.js') < html.indexOf('/app.js'), "index.html loads onboarding.js before app.js");
+  assert.ok(memberHtml.indexOf('/onboarding.js') < memberHtml.indexOf('/member.js'), "member.html loads onboarding.js before member.js");
+
+  const h = await signedIn();
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")`), "Windows");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (X11; Linux x86_64)")`), "Linux");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)")`), "iOS");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (Linux; Android 14; Pixel 8)")`), "Android");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)")`), "macOS");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("CustomUnknownAgent/1.0")`), "macOS");
+
+  h.run(`data.settings.controlURL = "https://control.example.com"; addDevice();`);
+  const modal = h.element("modal");
+  assert.equal(modal.open, true);
+  const tablist = modal.querySelector('[role="tablist"]');
+  assert.ok(tablist, "addDevice modal renders role=tablist");
+  const tabs = tablist.querySelectorAll('[role="tab"]');
+  assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
+  assert.equal(tabs[0].attributes.get("aria-selected"), "true");
+
+  // Copy server URL
+  await modal.querySelector(".onboarding-copy-btn").dispatch("click");
+  await settle();
+  assert.equal(h.copied.at(-1), "https://control.example.com");
+  assert.ok(h.element("toast").textContent.includes("copied to clipboard"));
+
+  // Switch to Linux via click and copy command
+  await tabs[2].dispatch("click");
+  assert.equal(tabs[2].attributes.get("aria-selected"), "true");
+  assert.equal(tabs[0].attributes.get("aria-selected"), "false");
+  assert.equal(modal.querySelector(".onboarding-command").textContent, "sudo tailscale up --login-server=https://control.example.com");
+  await modal.querySelector(".onboarding-copy-command").dispatch("click");
+  await settle();
+  assert.equal(h.copied.at(-1), "sudo tailscale up --login-server=https://control.example.com");
+
+  // Switch to iOS and verify inline steps without external docs link
+  await tabs[3].dispatch("click");
+  assert.equal(tabs[3].attributes.get("aria-selected"), "true");
+  assert.equal(modal.querySelector(".onboarding-mobile-steps").hidden, false);
+  assert.ok(!modal.textContent.includes("set-up-custom-control-server"));
+
+  // Clipboard error falls back to selecting text and announces status without throwing
+  h.setClipboardFail(true);
+  const beforeSelect = h.getSelectionCalls();
+  await modal.querySelector(".onboarding-copy-command").dispatch("click");
+  await settle();
+  assert.equal(h.getSelectionCalls(), beforeSelect + 1);
+  assert.ok(h.element("toast").textContent.includes("Clipboard unavailable"));
+});
+
+test("approved member /start view renders shared 5-OS onboarding and enriched device status rows", async () => {
+  const root = new Element("body");
+  const document = {
+    title: "Get started · Tailgate",
+    body: root,
+    activeElement: root,
+    querySelector: (selector) => root.querySelector(selector),
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
+    createElement: (tag) => {
+      const node = new Element(tag);
+      node._doc = document;
+      return node;
+    },
+    createTextNode: (text) => {
+      const node = new DOMNode();
+      node.textContent = text;
+      return node;
+    },
+    createRange: () => ({ selectNodeContents() {} }),
+  };
+  root._doc = document;
+  const memberMain = document.createElement("main");
+  memberMain.setAttribute("id", "member-main");
+  const toastEl = document.createElement("div");
+  toastEl.setAttribute("id", "toast");
+  toastEl.setAttribute("role", "status");
+  toastEl.hidden = true;
+  root.append(memberMain, toastEl);
+
+  const copied = [];
+  const requests = [];
+  const timers = new Set();
+  const context = createContext({
+    document,
+    Node: DOMNode,
+    window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+    location: { reload() {} },
+    navigator: {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+      clipboard: { writeText: async (value) => { copied.push(value); } },
+    },
+    AbortController,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    fetch: (path, options) => new Promise((resolve, reject) => {
+      requests.push({
+        path,
+        options,
+        fail: reject,
+        reply: (value, status = 200) => resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          json: async () => value,
+        }),
+      });
+    }),
+  });
+  runInContext(onboardingSource, context, { filename: "onboarding.js" });
+  runInContext(memberSource, context, { filename: "member.js" });
+
+  const take = (path) => {
+    const idx = requests.findIndex((r) => r.path === path);
+    assert.notEqual(idx, -1, `Expected ${path}`);
+    return requests.splice(idx, 1)[0];
+  };
+  take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+  await settle();
+  take("/api/member").reply({
+    email: "alex@example.com",
+    approved: true,
+    controlURL: "https://control.example.com",
+    requests: [{ id: "req-1", status: "approved", auto_access: { service: "Grafana" } }],
+    devicesAvailable: true,
+    devices: [
+      { name: "alex-macbook-pro", status: "approved", online: true, os: "macOS", lastSeen: "2026-12-11T19:00:00Z" },
+      { name: "alex-iphone", status: "waiting", online: false, os: "iOS", lastSeen: new Date(Date.now() - 5 * 60000).toISOString() },
+    ],
+  });
+  await settle();
+
+  // Auto-detected Windows from navigator.userAgent
+  const tabs = memberMain.querySelectorAll('[role="tab"]');
+  assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
+  assert.equal(tabs[1].attributes.get("aria-selected"), "true");
+  assert.equal(memberMain.querySelector(".onboarding-command").textContent, "tailscale login --login-server=https://control.example.com");
+
+  // No external custom control server docs link
+  const links = memberMain.querySelectorAll("a");
+  assert.ok(links.every((a) => !String(a.attributes.get("href") || "").includes("set-up-custom-control-server")));
+
+  // Copy command updates accessible toast
+  await memberMain.querySelector(".onboarding-copy-command").dispatch("click");
+  await settle();
+  assert.equal(copied.at(-1), "tailscale login --login-server=https://control.example.com");
+  assert.equal(toastEl.hidden, false);
+  assert.ok(toastEl.textContent.includes("copied to clipboard"));
+
+  // Device rows render OS, online/lastSeen, and approval status
+  const rows = memberMain.querySelectorAll(".member-device-row");
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0].textContent.includes("alex-macbook-pro"));
+  assert.ok(rows[0].textContent.includes("macOS · Online"));
+  assert.ok(rows[0].textContent.includes("Approved"));
+  assert.ok(rows[1].textContent.includes("alex-iphone"));
+  assert.ok(rows[1].textContent.includes("iOS · Last seen 5m ago"));
+  assert.ok(rows[1].textContent.includes("Finishing setup"));
+  for (const id of timers) clearTimeout(id);
 });

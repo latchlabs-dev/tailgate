@@ -424,14 +424,14 @@ func (a *app) handler() http.Handler {
 			http.Redirect(w, r, "/start", http.StatusSeeOther)
 			return
 		}
-		files := map[string]string{"/": "index.html", "/start": "member.html", "/member.js": "member.js", "/app.js": "app.js", "/style.css": "style.css", "/favicon.svg": "favicon.svg", "/google-sign-in.png": "google-sign-in.png"}
+		files := map[string]string{"/": "index.html", "/start": "member.html", "/onboarding.js": "onboarding.js", "/member.js": "member.js", "/app.js": "app.js", "/style.css": "style.css", "/favicon.svg": "favicon.svg", "/google-sign-in.png": "google-sign-in.png"}
 		name, found := files[r.URL.Path]
 		if !found {
 			http.NotFound(w, r)
 			return
 		}
 		data, _ := assets.ReadFile("web/" + name)
-		types := map[string]string{"index.html": "text/html; charset=utf-8", "member.html": "text/html; charset=utf-8", "member.js": "text/javascript; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "favicon.svg": "image/svg+xml", "google-sign-in.png": "image/png"}
+		types := map[string]string{"index.html": "text/html; charset=utf-8", "member.html": "text/html; charset=utf-8", "onboarding.js": "text/javascript; charset=utf-8", "member.js": "text/javascript; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "favicon.svg": "image/svg+xml", "google-sign-in.png": "image/png"}
 		w.Header().Set("Content-Type", types[name])
 		_, _ = w.Write(data)
 	})

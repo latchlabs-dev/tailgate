@@ -454,29 +454,10 @@ function addDevice() {
     toast("Controller configuration is unavailable");
     return;
   }
-  const command = el("code", { class: "code" }),
-    hint = el("p", {}),
-    tabs = el("div", { class: "platforms" });
-  const select = (platform) => {
-    tabs
-      .querySelectorAll("button")
-      .forEach((b) =>
-        b.setAttribute("aria-pressed", String(b.textContent === platform)),
-      );
-    command.textContent =
-      (platform === "macOS"
-        ? "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-        : "tailscale") +
-      " login --login-server=" +
-      data.settings.controlURL;
-    hint.textContent =
-      platform === "macOS"
-        ? "Run this command with the standard Tailscale app open."
-        : "Install the standard Tailscale client, then run this command.";
-  };
-  for (const p of ["macOS", "Windows", "Linux"])
-    tabs.append(button(p, "secondary", () => select(p)));
-  select("macOS");
+  const onboarding = TailgateOnboarding.renderOnboardingPanel({
+    controlURL: data.settings.controlURL,
+    onStatus: toast,
+  });
   showDialog(
     "Connect a device",
     el(
@@ -484,19 +465,16 @@ function addDevice() {
       {},
       "Keep the standard Tailscale client. Sign in to this network through its configured identity provider.",
     ),
-    tabs,
-    hint,
-    command,
+    onboarding,
     el(
       "p",
-      {},
+      { class: "onboarding-policy-note" },
       "Joining the network does not grant access to other devices. Access is governed by your network policy.",
     ),
     el(
       "div",
       { class: "dialog-actions" },
       button("Close", "secondary", () => modal.close()),
-      button("Copy command", "primary", () => copy(command.textContent)),
     ),
   );
 }

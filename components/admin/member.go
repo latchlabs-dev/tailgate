@@ -131,10 +131,14 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			cancel()
 			if err == nil {
 				type memberDevice struct {
-					Name   string `json:"name"`
-					Status string `json:"status"`
+					Name     string `json:"name"`
+					Status   string `json:"status"`
+					Online   bool   `json:"online"`
+					OS       string `json:"os"`
+					LastSeen string `json:"lastSeen"`
 				}
-				devices := []memberDevice{}
+				var owned []approvalNode
+				var ownNodes []node
 				for _, node := range nodes {
 					mine := node.UserIdentity.Email == s.email && googleSubject(node.UserIdentity.ProviderID) == s.subject
 					if receipt, ok := w.state.Receipts[node.ID]; ok {
@@ -143,6 +147,12 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 					if !mine {
 						continue
 					}
+					owned = append(owned, node)
+					ownNodes = append(ownNodes, node.node)
+				}
+				applyDeviceMetadata(a.o.deviceMetadataFile, ownNodes)
+				devices := []memberDevice{}
+				for i, node := range owned {
 					name := node.GivenName
 					if name == "" {
 						name = node.Name
@@ -153,7 +163,13 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 							status = "approved"
 						}
 					}
-					devices = append(devices, memberDevice{Name: name, Status: status})
+					devices = append(devices, memberDevice{
+						Name:     name,
+						Status:   status,
+						Online:   node.Online,
+						OS:       ownNodes[i].OS,
+						LastSeen: node.LastSeen,
+					})
 				}
 				result["devices"] = devices
 				result["devicesAvailable"] = true
