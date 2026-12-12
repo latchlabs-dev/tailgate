@@ -3,30 +3,42 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
+type recordedCall struct {
+	method string
+	path   string
+	start  time.Time
+	end    time.Time
+}
+
 type approvalFixture struct {
 	mu           sync.Mutex
 	nodes        []approvalNode
 	policy       string
 	mutations    []string
+	calls        []recordedCall
+	rtt          time.Duration
 	failFinal    bool
 	failDeny     bool
+	failTagID    string
 	ledgerPath   string
 	ledgerSeen   bool
 	a            *app
 	cookie, csrf string
 }
 
-func newApprovalFixture(t *testing.T) *approvalFixture {
+func newApprovalFixture(t testing.TB) *approvalFixture {
 	t.Helper()
 	f := &approvalFixture{policy: `{"grants":[]}`, ledgerPath: privateFilename(t, "approvals.json")}
 	for i, id := range []string{"1", "2"} {
@@ -50,8 +62,22 @@ func newApprovalFixture(t *testing.T) *approvalFixture {
 	return f
 }
 func (f *approvalFixture) serve(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	f.mu.Lock()
+	rtt := f.rtt
+	f.mu.Unlock()
+	if rtt > 0 {
+		timer := time.NewTimer(rtt)
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		}
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.calls = append(f.calls, recordedCall{method: r.Method, path: r.URL.Path, start: start, end: time.Now()})
 	if r.Header.Get("Authorization") != "Bearer "+testKey {
 		w.WriteHeader(401)
 		return
@@ -86,6 +112,10 @@ func (f *approvalFixture) serve(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, map[string]string{"policy": p.Policy})
 	case strings.HasSuffix(r.URL.Path, "/tags") && r.Method == "POST":
 		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node/"), "/tags")
+		if f.failTagID != "" && f.failTagID == id {
+			w.WriteHeader(503)
+			return
+		}
 		var input struct {
 			Tags []string `json:"tags"`
 		}
@@ -155,7 +185,7 @@ func (f *approvalFixture) request(action string, input any) *httptest.ResponseRe
 func fixturePlan() accessPlan {
 	return accessPlan{Devices: []string{"1", "2"}, Teams: []accessTeam{{Name: "developers", Devices: []string{"1"}}}, Grants: []accessGrant{{Team: "developers", Destinations: []string{"2"}, Ports: []string{"tcp:443"}}}}
 }
-func (f *approvalFixture) propose(t *testing.T, p accessPlan) string {
+func (f *approvalFixture) propose(t testing.TB, p accessPlan) string {
 	t.Helper()
 	v, err := f.a.workflowSnapshot(context.Background())
 	if err != nil {
@@ -167,7 +197,7 @@ func (f *approvalFixture) propose(t *testing.T, p accessPlan) string {
 	}
 	return f.a.workflow.state.Proposals[len(f.a.workflow.state.Proposals)-1].ID
 }
-func (f *approvalFixture) approve(t *testing.T) {
+func (f *approvalFixture) approve(t testing.TB) {
 	t.Helper()
 	id := f.propose(t, fixturePlan())
 	r := f.request("approve", map[string]string{"id": id})
@@ -186,8 +216,13 @@ func TestApprovalIsExplicitDurableAndUsesOnlyUnclaimableNodeTags(t *testing.T) {
 	if r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	if !f.ledgerSeen || strings.Join(f.mutations, ",") != "policy,tag:1,tag:2,policy" {
+	if !f.ledgerSeen || len(f.mutations) != 4 || f.mutations[0] != "policy" || f.mutations[3] != "policy" {
 		t.Fatalf("unsafe transition order: %v", f.mutations)
+	}
+	tags := append([]string{}, f.mutations[1:3]...)
+	slices.Sort(tags)
+	if strings.Join(tags, ",") != "tag:1,tag:2" {
+		t.Fatalf("unsafe tag phase: %v", f.mutations)
 	}
 	var p compiledPolicy
 	_ = json.Unmarshal([]byte(f.policy), &p)
@@ -563,4 +598,360 @@ func TestWorkflowSnapshotEmptyCollectionsAreArraysWithoutChangingLedger(t *testi
 			t.Fatal("normalizing the view changed durable approval state")
 		}
 	}
+}
+
+func sequentialRoundTrips(calls []recordedCall) int {
+	if len(calls) == 0 {
+		return 0
+	}
+	sorted := append([]recordedCall{}, calls...)
+	slices.SortFunc(sorted, func(a, b recordedCall) int {
+		if a.start.Before(b.start) {
+			return -1
+		}
+		if a.start.After(b.start) {
+			return 1
+		}
+		return 0
+	})
+	dp := make([]int, len(sorted))
+	best := 0
+	for i := range sorted {
+		dp[i] = 1
+		for j := 0; j < i; j++ {
+			if !sorted[j].end.After(sorted[i].start) && dp[j]+1 > dp[i] {
+				dp[i] = dp[j] + 1
+			}
+		}
+		if dp[i] > best {
+			best = dp[i]
+		}
+	}
+	return best
+}
+
+func peakConcurrency(calls []recordedCall) int {
+	type event struct {
+		at    time.Time
+		delta int
+	}
+	events := make([]event, 0, len(calls)*2)
+	for _, c := range calls {
+		events = append(events, event{at: c.start, delta: 1}, event{at: c.end, delta: -1})
+	}
+	slices.SortFunc(events, func(a, b event) int {
+		if a.at.Before(b.at) {
+			return -1
+		}
+		if a.at.After(b.at) {
+			return 1
+		}
+		return a.delta - b.delta
+	})
+	cur, peak := 0, 0
+	for _, e := range events {
+		cur += e.delta
+		if cur > peak {
+			peak = cur
+		}
+	}
+	return peak
+}
+
+func addTestNodes(f *approvalFixture, startID, count int) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var ids []string
+	for i := 0; i < count; i++ {
+		id := fmt.Sprintf("%d", startID+i)
+		n := approvalNode{
+			node: node{
+				ID:        id,
+				Name:      "device-" + id,
+				GivenName: "device-" + id,
+				IPs:       []string{fmt.Sprintf("100.64.1.%d", startID+i)},
+				Expiry:    time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+			},
+			MachineKey: "mkey:test-key-" + id,
+		}
+		n.UserIdentity.user = user{ID: id, Email: fmt.Sprintf("user%s@example.com", id), Provider: "oidc"}
+		n.UserIdentity.ProviderID = "https://accounts.google.com/subject-" + id
+		f.nodes = append(f.nodes, n)
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func TestApprovalZeroNewDevicesUsesFiveCallsInFourRoundTrips(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+
+	plan := copyPlan(f.a.workflow.state.Plan)
+	plan.Grants[0].Ports = []string{"tcp:443", "tcp:8443"}
+	id := f.propose(t, plan)
+
+	f.mu.Lock()
+	f.calls = nil
+	f.mutations = nil
+	f.rtt = 20 * time.Millisecond
+	f.mu.Unlock()
+
+	r := f.request("approve", map[string]string{"id": id})
+	if r.Code != 200 {
+		t.Fatalf("approve failed: %d %s", r.Code, r.Body.String())
+	}
+
+	f.mu.Lock()
+	calls := append([]recordedCall{}, f.calls...)
+	mutations := append([]string{}, f.mutations...)
+	f.mu.Unlock()
+
+	if len(calls) != 5 {
+		t.Fatalf("expected 5 HTTP calls for zero-new-device approval, got %d: %+v", len(calls), calls)
+	}
+	if rt := sequentialRoundTrips(calls); rt != 4 {
+		t.Fatalf("expected 4 sequential round trips for zero-new-device approval, got %d", rt)
+	}
+	if strings.Join(mutations, ",") != "policy" {
+		t.Fatalf("expected only final policy mutation without staging or tagging, got %v", mutations)
+	}
+	nodeGets := 0
+	for _, c := range calls {
+		if c.method == "GET" && c.path == "/api/v1/node" {
+			nodeGets++
+		}
+		if strings.HasSuffix(c.path, "/tags") {
+			t.Fatalf("unexpected tag call on zero-new-device approval: %+v", c)
+		}
+	}
+	if nodeGets != 1 {
+		t.Fatalf("expected 1 GET /api/v1/node call, got %d", nodeGets)
+	}
+}
+
+func TestServiceProposeFetchesInventoryOnce(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	v, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := permissionIdentity("accounts.google.com/subject-1")
+
+	f.mu.Lock()
+	f.calls = nil
+	f.mu.Unlock()
+
+	r := f.request("service-propose", map[string]any{
+		"destination_id": "2",
+		"port":           "tcp:443",
+		"user_ids":       []string{alice},
+		"revision":       v.Revision,
+		"inventory":      v.Inventory,
+	})
+	if r.Code != 200 {
+		t.Fatalf("service-propose failed: %d %s", r.Code, r.Body.String())
+	}
+
+	f.mu.Lock()
+	calls := append([]recordedCall{}, f.calls...)
+	f.mu.Unlock()
+
+	nodeGets := 0
+	for _, c := range calls {
+		if c.method == "GET" && c.path == "/api/v1/node" {
+			nodeGets++
+		}
+	}
+	if nodeGets != 1 {
+		t.Fatalf("expected 1 GET /api/v1/node call for service-propose, got %d (%+v)", nodeGets, calls)
+	}
+}
+
+func TestApprovalSixteenNewDevicesCompletesAt350msRTT(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.mu.Lock()
+	f.nodes = nil
+	f.mu.Unlock()
+	ids := addTestNodes(f, 1, 16)
+	plan := accessPlan{
+		Devices: ids,
+		Teams:   []accessTeam{{Name: "developers", Devices: ids[:15]}},
+		Grants:  []accessGrant{{Team: "developers", Destinations: []string{ids[15]}, Ports: []string{"tcp:443"}}},
+	}
+	id := f.propose(t, plan)
+
+	f.mu.Lock()
+	f.calls = nil
+	f.mutations = nil
+	f.rtt = 350 * time.Millisecond
+	f.mu.Unlock()
+
+	r := f.request("approve", map[string]string{"id": id})
+	if r.Code != 200 {
+		t.Fatalf("16-device approval at 350ms RTT failed: %d %s", r.Code, r.Body.String())
+	}
+	if f.a.workflow.state.Blocked != "" {
+		t.Fatalf("workflow unexpectedly blocked: %s", f.a.workflow.state.Blocked)
+	}
+
+	f.mu.Lock()
+	calls := append([]recordedCall{}, f.calls...)
+	mutations := append([]string{}, f.mutations...)
+	f.mu.Unlock()
+
+	if len(calls) != 25 {
+		t.Fatalf("expected 25 HTTP calls for 16-device approval, got %d", len(calls))
+	}
+	if rt := sequentialRoundTrips(calls); rt != 12 {
+		t.Fatalf("expected 12 sequential round trips for 16-device approval, got %d", rt)
+	}
+	var tagCalls []recordedCall
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/tags") {
+			tagCalls = append(tagCalls, c)
+		}
+	}
+	if peak := peakConcurrency(tagCalls); peak < 2 || peak > maxTagConcurrency {
+		t.Fatalf("expected bounded tag concurrency in [2,%d], got %d", maxTagConcurrency, peak)
+	}
+	if len(mutations) != 18 || mutations[0] != "policy" || mutations[len(mutations)-1] != "policy" {
+		t.Fatalf("unsafe mutation phase order for 16 devices: %v", mutations)
+	}
+}
+
+func TestApprovalConcurrentTagFailureEnforcesDenyAll(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.mu.Lock()
+	f.nodes = nil
+	f.mu.Unlock()
+	ids := addTestNodes(f, 1, 8)
+	plan := accessPlan{
+		Devices: ids,
+		Teams:   []accessTeam{{Name: "developers", Devices: ids[:7]}},
+		Grants:  []accessGrant{{Team: "developers", Destinations: []string{ids[7]}, Ports: []string{"tcp:443"}}},
+	}
+	id := f.propose(t, plan)
+
+	f.mu.Lock()
+	f.calls = nil
+	f.mutations = nil
+	f.rtt = 25 * time.Millisecond
+	f.failTagID = "3"
+	f.mu.Unlock()
+
+	r := f.request("approve", map[string]string{"id": id})
+	if r.Code != 409 {
+		t.Fatalf("expected 409 on concurrent tag failure, got %d %s", r.Code, r.Body.String())
+	}
+	if f.a.workflow.state.Blocked == "" || !f.a.workflow.state.DenialVerified {
+		t.Fatalf("expected blocked workflow with verified deny-all, got blocked=%q verified=%v", f.a.workflow.state.Blocked, f.a.workflow.state.DenialVerified)
+	}
+
+	var p compiledPolicy
+	_ = json.Unmarshal([]byte(f.policy), &p)
+	if len(p.Grants) != 0 {
+		t.Fatalf("concurrent tag failure left grants active: %+v", p.Grants)
+	}
+
+	f.mu.Lock()
+	calls := append([]recordedCall{}, f.calls...)
+	f.mu.Unlock()
+
+	// Verify no tag request ran after deny-all policy enforcement started.
+	var lastTagEnd time.Time
+	var denyCheckStart time.Time
+	policyChecks := 0
+	for _, c := range calls {
+		if strings.HasSuffix(c.path, "/tags") && c.end.After(lastTagEnd) {
+			lastTagEnd = c.end
+		}
+		if c.path == "/api/v1/policy/check" {
+			policyChecks++
+			if policyChecks == 2 {
+				denyCheckStart = c.start
+			}
+		}
+	}
+	if denyCheckStart.IsZero() {
+		t.Fatal("deny-all policy check was not executed")
+	}
+	if lastTagEnd.After(denyCheckStart) {
+		t.Fatalf("tag request finished (%v) after deny-all enforcement started (%v)", lastTagEnd, denyCheckStart)
+	}
+}
+
+func BenchmarkApprovalZeroNewDevices(b *testing.B) {
+	f := newApprovalFixture(b)
+	f.approve(b)
+	ports := [][]string{{"tcp:443", "tcp:8443"}, {"tcp:443"}}
+
+	var totalCalls, totalRoundTrips int
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		f.mu.Lock()
+		f.rtt = 0
+		f.mu.Unlock()
+		plan := copyPlan(f.a.workflow.state.Plan)
+		plan.Grants[0].Ports = ports[i%2]
+		id := f.propose(b, plan)
+		f.mu.Lock()
+		f.calls = nil
+		f.rtt = 20 * time.Millisecond
+		f.mu.Unlock()
+		b.StartTimer()
+
+		r := f.request("approve", map[string]string{"id": id})
+		if r.Code != 200 {
+			b.Fatalf("approve failed: %d %s", r.Code, r.Body.String())
+		}
+
+		b.StopTimer()
+		f.mu.Lock()
+		totalCalls += len(f.calls)
+		totalRoundTrips += sequentialRoundTrips(f.calls)
+		f.mu.Unlock()
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(totalCalls)/float64(b.N), "calls/op")
+	b.ReportMetric(float64(totalRoundTrips)/float64(b.N), "roundtrips/op")
+}
+
+func BenchmarkApprovalSixteenNewDevices(b *testing.B) {
+	var totalCalls, totalRoundTrips int
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		f := newApprovalFixture(b)
+		f.mu.Lock()
+		f.nodes = nil
+		f.mu.Unlock()
+		ids := addTestNodes(f, 1, 16)
+		plan := accessPlan{
+			Devices: ids,
+			Teams:   []accessTeam{{Name: "developers", Devices: ids[:15]}},
+			Grants:  []accessGrant{{Team: "developers", Destinations: []string{ids[15]}, Ports: []string{"tcp:443"}}},
+		}
+		id := f.propose(b, plan)
+		f.mu.Lock()
+		f.calls = nil
+		f.rtt = 20 * time.Millisecond
+		f.mu.Unlock()
+		b.StartTimer()
+
+		r := f.request("approve", map[string]string{"id": id})
+		if r.Code != 200 {
+			b.Fatalf("approve failed: %d %s", r.Code, r.Body.String())
+		}
+
+		b.StopTimer()
+		f.mu.Lock()
+		totalCalls += len(f.calls)
+		totalRoundTrips += sequentialRoundTrips(f.calls)
+		f.mu.Unlock()
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(totalCalls)/float64(b.N), "calls/op")
+	b.ReportMetric(float64(totalRoundTrips)/float64(b.N), "roundtrips/op")
 }
