@@ -2,6 +2,8 @@
 const main = document.querySelector("#main"),
   modal = document.querySelector("#modal"),
   drawer = document.querySelector("#drawer");
+const POLL_INTERVAL_MS = 30000,
+  FRESHNESS_INTERVAL_MS = 15000;
 let data = null,
   csrf = "",
   query = "",
@@ -12,7 +14,14 @@ let data = null,
   requestQuery = "",
   showAllRequests = false,
   timer,
+  pollTimer,
+  freshnessTimer,
   authEpoch = 0,
+  refreshID = 0,
+  inFlightRefreshes = 0,
+  lastUpdatedAt = 0,
+  pollDeferred = false,
+  lastRefreshFailed = false,
   signingOut = false,
   authMode = "unknown",
   publicSiteURL = "",
@@ -103,9 +112,97 @@ function setConsoleVisible(visible) {
   document.querySelector("#console-footer").hidden = !visible;
   main.className = visible ? "wrap" : "wrap login-shell";
 }
+function clearPollingTimers() {
+  clearTimeout(pollTimer);
+  pollTimer = undefined;
+  clearTimeout(freshnessTimer);
+  freshnessTimer = undefined;
+}
+function isEditableFocus(node) {
+  const tag = node?.tagName?.toLowerCase?.();
+  return tag === "input" || tag === "textarea" || tag === "select";
+}
+function isUserBusy(nextFocus) {
+  if (modal.open || drawer.open) return true;
+  if (document.querySelector(".row-action[open]")) return true;
+  const active = nextFocus !== undefined ? nextFocus : document.activeElement;
+  return isEditableFocus(active);
+}
+function formatFreshness(timestamp) {
+  if (!timestamp || Number.isNaN(timestamp)) return "";
+  const mins = Math.max(0, Math.floor((Date.now() - timestamp) / 60000));
+  if (mins < 1) return "Updated just now";
+  if (mins < 60) return `Updated ${mins}m ago`;
+  if (mins < 1440) return `Updated ${Math.floor(mins / 60)}h ago`;
+  return `Updated ${Math.floor(mins / 1440)}d ago`;
+}
+function updateFreshnessLabel() {
+  const label = document.querySelector("#freshness-label");
+  if (!label) return;
+  if (!data) {
+    label.textContent = "";
+    label.className = "freshness";
+    return;
+  }
+  if (lastRefreshFailed) {
+    label.textContent = "Refresh failed";
+    label.className = "freshness error";
+    return;
+  }
+  const ts =
+    lastUpdatedAt || (data.updatedAt ? new Date(data.updatedAt).valueOf() : 0);
+  label.textContent = formatFreshness(ts);
+  label.className = "freshness";
+}
+function setRefreshButtonState() {
+  const btn = document.querySelector("#global-refresh");
+  if (!btn) return;
+  const busy = inFlightRefreshes > 0;
+  btn.disabled = busy;
+  if (busy) btn.setAttribute("aria-busy", "true");
+  else btn.removeAttribute("aria-busy");
+}
+function scheduleFreshnessTimer() {
+  clearTimeout(freshnessTimer);
+  freshnessTimer = undefined;
+  if (!data || document.hidden) return;
+  const epoch = authEpoch;
+  freshnessTimer = setTimeout(() => {
+    if (epoch !== authEpoch || !data || document.hidden) return;
+    updateFreshnessLabel();
+    scheduleFreshnessTimer();
+  }, FRESHNESS_INTERVAL_MS);
+}
+function schedulePoll(delay = POLL_INTERVAL_MS) {
+  clearTimeout(pollTimer);
+  pollTimer = undefined;
+  if (!data || document.hidden) return;
+  const epoch = authEpoch;
+  pollTimer = setTimeout(() => {
+    pollTimer = undefined;
+    if (epoch !== authEpoch || !data || document.hidden) return;
+    if (isUserBusy()) {
+      pollDeferred = true;
+      return;
+    }
+    refresh({ background: true });
+  }, Math.max(0, delay));
+}
+function resumeDeferredPoll(event) {
+  if (!pollDeferred || !data || document.hidden) return;
+  if (isUserBusy(event?.relatedTarget)) return;
+  pollDeferred = false;
+  refresh({ background: true });
+}
 function clearProtectedState() {
   setConsoleVisible(false);
   authEpoch++;
+  refreshID++;
+  clearPollingTimers();
+  inFlightRefreshes = 0;
+  lastUpdatedAt = 0;
+  pollDeferred = false;
+  lastRefreshFailed = false;
   for (const controller of pendingRequests) controller.abort();
   pendingRequests.clear();
   data = null;
@@ -125,6 +222,8 @@ function clearProtectedState() {
   const notice = document.querySelector("#toast");
   hideToast();
   notice.textContent = "";
+  updateFreshnessLabel();
+  setRefreshButtonState();
   document.querySelector("#signout").hidden = true;
   document.querySelector("#network-name").textContent = "Your network";
   document.querySelector("#mode-badge").textContent = "Private console";
@@ -313,6 +412,8 @@ function actions(n) {
       const rect = summary.getBoundingClientRect();
       menu.style.top = `${Math.max(8, Math.min(innerHeight - 160, rect.bottom + 6))}px`;
       menu.style.right = `${Math.max(16, innerWidth - rect.right)}px`;
+    } else {
+      resumeDeferredPoll();
     }
   });
   const menu = el(
@@ -713,7 +814,6 @@ function machines() {
       ),
       state,
       ownerSelect,
-      button("↻ Refresh", "secondary refresh", refresh),
     ),
     counts,
     list,
@@ -886,8 +986,7 @@ function users() {
   section.append(
     el("div", { class: "toolbar" },
       el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), search),
-      statusSelect,
-      button("↻ Refresh", "secondary refresh", refresh)),
+      statusSelect),
     counts,
     list);
   return section;
@@ -1490,27 +1589,63 @@ function render() {
       hour: "2-digit",
       minute: "2-digit",
     });
+  updateFreshnessLabel();
   const alerts = operationalAlerts();
   main.replaceChildren(...(alerts ? [alerts] : []), { machines, users, services, access, bridge, dns, settings }[page]());
   setConsoleVisible(true);
 }
-async function refresh() {
-  const epoch = authEpoch;
+async function refresh({ background = false } = {}) {
+  const epoch = authEpoch,
+    currentRefresh = ++refreshID;
+  clearTimeout(pollTimer);
+  pollTimer = undefined;
+  inFlightRefreshes++;
+  setRefreshButtonState();
   try {
     const snapshot = await request("/api/snapshot");
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || currentRefresh !== refreshID) return;
+    if (background && isUserBusy()) {
+      pollDeferred = true;
+      return;
+    }
     data = snapshot;
+    lastUpdatedAt = Date.now();
+    lastRefreshFailed = false;
+    pollDeferred = false;
     render();
+    if (!document.hidden) {
+      schedulePoll();
+      scheduleFreshnessTimer();
+    }
   } catch (e) {
-    if (epoch !== authEpoch || e instanceof StaleRequest) return;
+    if (
+      epoch !== authEpoch ||
+      currentRefresh !== refreshID ||
+      e instanceof StaleRequest ||
+      e.name === "AbortError"
+    )
+      return;
+    if (background && data) {
+      if (!lastRefreshFailed)
+        toast("Could not refresh data. Showing last update.");
+      lastRefreshFailed = true;
+      updateFreshnessLabel();
+      if (!document.hidden) schedulePoll();
+      return;
+    }
     if (!data) {
       await showLogin();
       document.querySelector(".login-error").textContent = e.message;
     } else if (!document.querySelector(".login"))
       main.replaceChildren(
         el("div", { class: "error", role: "alert" }, e.message),
-        button("Try again", "secondary", refresh),
+        button("Try again", "secondary", () => refresh()),
       );
+  } finally {
+    if (epoch === authEpoch) {
+      inFlightRefreshes = Math.max(0, inFlightRefreshes - 1);
+      setRefreshButtonState();
+    }
   }
 }
 async function showLogin() {
@@ -1620,6 +1755,32 @@ document.querySelector("#signout").addEventListener("click", async () => {
     if (submit) submit.disabled = false;
   }
 });
+document.querySelector("#global-refresh")?.addEventListener("click", () => {
+  if (!data) return;
+  refresh();
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    clearPollingTimers();
+    return;
+  }
+  if (!data) return;
+  updateFreshnessLabel();
+  scheduleFreshnessTimer();
+  const elapsed = lastUpdatedAt ? Date.now() - lastUpdatedAt : POLL_INTERVAL_MS;
+  if (pollDeferred || elapsed >= POLL_INTERVAL_MS) {
+    if (isUserBusy()) {
+      pollDeferred = true;
+    } else {
+      pollDeferred = false;
+      refresh({ background: true });
+    }
+  } else {
+    schedulePoll(POLL_INTERVAL_MS - elapsed);
+  }
+});
+document.addEventListener("focusout", resumeDeferredPoll);
+document.addEventListener("blur", resumeDeferredPoll, true);
 document.querySelector("#skip-link")?.addEventListener("click", (e) => {
   e.preventDefault();
   main.focus();
@@ -1671,23 +1832,28 @@ drawer.addEventListener("close", () => {
   drawerReturnFocus = null;
   drawerRestoreFocus = true;
   restoreFocusIfConnected(target);
+  resumeDeferredPoll();
 });
 modal.addEventListener("close", () => {
   const target = modalRestoreFocus ? modalReturnFocus : null;
   modalReturnFocus = null;
   modalRestoreFocus = true;
   restoreFocusIfConnected(target);
+  resumeDeferredPoll();
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     const active = document.activeElement;
     let restoreSummary = null;
+    let closedRowAction = false;
     document.querySelectorAll(".row-action[open]").forEach((d) => {
       if (active && d.contains?.(active))
         restoreSummary = d.querySelector("summary");
       d.open = false;
+      closedRowAction = true;
     });
     restoreFocusIfConnected(restoreSummary);
+    if (closedRowAction) resumeDeferredPoll();
   }
 });
 document.addEventListener("pointerdown", (e) => {
@@ -1702,14 +1868,17 @@ document.addEventListener("click", (e) => {
   const active = document.activeElement;
   const focusedMenu = pointerDownRowAction;
   pointerDownRowAction = null;
+  let closedRowAction = false;
   document.querySelectorAll(".row-action[open]").forEach((d) => {
     if (d.contains?.(e.target)) return;
     const hadFocus =
       (active && d.contains?.(active)) ||
       (focusedMenu === d && (!active || active === document.body));
     d.open = false;
+    closedRowAction = true;
     if (hadFocus) restoreFocusIfConnected(d.querySelector("summary"));
   });
+  if (closedRowAction) resumeDeferredPoll();
 });
 dismissOnBackdropClick(modal, () => modal.close());
 dismissOnBackdropClick(drawer, () => closeDrawer());

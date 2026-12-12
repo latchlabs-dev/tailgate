@@ -141,8 +141,25 @@ summary:focus-visible {
 .top-actions {
   margin-left: auto;
   display: flex;
-  gap: 16px;
+  gap: 12px;
   align-items: center;
+}
+.freshness {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.freshness.error {
+  color: #8f2d25;
+}
+.secondary.header-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  min-height: 26px;
+  font-size: 12px;
+  border-radius: 5px;
 }
 .local-badge {
   font-size: 12px;
@@ -321,9 +338,6 @@ select {
   width: auto;
   padding-right: 27px;
   color: #5d6456;
-}
-.toolbar .refresh {
-  margin-left: auto;
 }
 .counts {
   font-size: 12px;
@@ -927,7 +941,15 @@ dialog.drawer {
     display: none;
   }
   .top-actions {
-    gap: 10px;
+    gap: 8px;
+  }
+  .freshness {
+    display: none;
+  }
+  .secondary.header-refresh {
+    font-size: 11px;
+    padding: 3px 7px;
+    min-height: 24px;
   }
   .local-badge {
     font-size: 10px;
@@ -978,10 +1000,6 @@ dialog.drawer {
   }
   .toolbar select {
     font-size: 12px;
-  }
-  .toolbar .refresh {
-    font-size: 12px;
-    padding: 7px 9px;
   }
   th {
     font-size: 9px;
