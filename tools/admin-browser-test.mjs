@@ -1022,3 +1022,257 @@ test("skip link stays hidden on login and focuses main without changing the acti
   await h.run("showLogin()");
   assertSignedOut(h);
 });
+
+const machinesFilterFixture = {
+  nodes: [
+    {
+      id: "10",
+      name: "macbook-pro-alice",
+      givenName: "macbook-pro-alice",
+      ipAddresses: ["100.64.0.12"],
+      online: true,
+      lastSeen: "2026-04-02T10:00:00Z",
+      expiry: "0001-01-01T00:00:00Z",
+      user: { id: "u-alice", name: "alice", displayName: "Alice Chen", email: "alice@example.com" },
+      tags: ["tag:eng"],
+      approvedRoutes: [],
+      os: "macOS",
+      osVersion: "15.2",
+      model: "MacBook Pro",
+      version: "1.78.1",
+    },
+    {
+      id: "2",
+      name: "linux-gw-2",
+      givenName: "linux-gw-2",
+      ipAddresses: ["100.64.0.2", "fd7a:115c:a1e0::2"],
+      online: false,
+      lastSeen: "2026-04-02T09:00:00Z",
+      expiry: "2027-01-01T00:00:00Z",
+      user: { id: "u-devon", name: "devon", displayName: "Devon Patel", email: "devon@example.com" },
+      tags: ["tag:lab"],
+      approvedRoutes: ["10.20.0.0/16"],
+      os: "Linux",
+      osVersion: "6.8",
+      model: "Dell OptiPlex",
+      version: "1.76.6",
+    },
+    {
+      id: "3",
+      name: "win-exit-devon",
+      givenName: "win-exit-devon",
+      ipAddresses: ["100.64.0.100"],
+      online: false,
+      lastSeen: "2026-04-01T12:00:00Z",
+      expiry: "2027-01-01T00:00:00Z",
+      user: { id: "u-devon", name: "devon", displayName: "Devon Patel", email: "devon@example.com" },
+      tags: [],
+      approvedRoutes: ["0.0.0.0/0"],
+      os: "Windows",
+      osVersion: "11",
+      model: "ThinkPad",
+      version: "1.78.0",
+    },
+    {
+      id: "4",
+      name: "no-meta-device",
+      givenName: "no-meta-device",
+      ipAddresses: [],
+      online: false,
+      lastSeen: "0001-01-01T00:00:00Z",
+      expiry: "0001-01-01T00:00:00Z",
+      user: { id: "u-zoe", name: "zoe", displayName: "Zoe Kim", email: "zoe@example.com" },
+      tags: [],
+      approvedRoutes: [],
+      os: "",
+      version: "",
+    },
+  ],
+  users: [
+    { id: "u-alice", name: "alice", displayName: "Alice Chen", email: "alice@example.com" },
+    { id: "u-devon", name: "devon", displayName: "Devon Patel", email: "devon@example.com" },
+    { id: "u-zoe", name: "zoe", displayName: "Zoe Kim", email: "zoe@example.com" },
+  ],
+  workflow: {
+    ...workflowFixture,
+    devices: [
+      { id: "10", name: "macbook-pro-alice", email: "alice@example.com", eligible: true, approved: false, reason: "Awaiting review" },
+      { id: "2", name: "linux-gw-2", email: "devon@example.com", eligible: true, approved: true, reason: "" },
+      { id: "3", name: "win-exit-devon", email: "devon@example.com", eligible: false, approved: false, reason: "Untrusted domain" },
+      { id: "4", name: "no-meta-device", email: "zoe@example.com", eligible: false, approved: false, reason: "Missing identity" },
+    ],
+  },
+};
+
+test("Machines parses structured qualifiers, quoted values, multi-token AND search, and unknown prefixes", async () => {
+  const h = await signedIn();
+  h.run(`Object.assign(data, ${JSON.stringify(machinesFilterFixture)}); location.hash = "#machines"; render();`);
+  const rowNames = () =>
+    h.element("main").querySelectorAll("tbody tr .device-link").map((b) => b.textContent);
+  const search = h.element("main").querySelector('input[type="search"]');
+
+  // Structured qualifiers combined with AND
+  search.value = 'os:macos approval:pending tag:eng owner:"Alice Chen" version:1.78';
+  await search.dispatch("input");
+  assert.deepEqual(rowNames(), ["macbook-pro-alice"]);
+
+  // property: qualifiers
+  search.value = "property:exit-node";
+  await search.dispatch("input");
+  assert.deepEqual(rowNames(), ["win-exit-devon"]);
+
+  search.value = "property:subnet-router approval:approved";
+  await search.dispatch("input");
+  assert.deepEqual(rowNames(), ["linux-gw-2"]);
+
+  search.value = "property:no-expiry status:connected";
+  await search.dispatch("input");
+  assert.deepEqual(rowNames(), ["macbook-pro-alice"]);
+
+  // Multi-token free-text AND search
+  search.value = "devon 1.78";
+  await search.dispatch("input");
+  assert.deepEqual(rowNames(), ["win-exit-devon"]);
+
+  // Unknown key:value prefix (including IPv6) is treated as plain text search
+  search.value = "fd7a:115c:a1e0::2";
+  await search.dispatch("input");
+  assert.deepEqual(rowNames(), ["linux-gw-2"]);
+
+  search.value = "unknown:prefix";
+  await search.dispatch("input");
+  assert.deepEqual(rowNames(), []);
+});
+
+test("Machines renders OS and approval dropdowns, approval badges, and hides approval UI without workflow", async () => {
+  const h = await signedIn();
+  h.run(`Object.assign(data, ${JSON.stringify(machinesFilterFixture)}); location.hash = "#machines"; render();`);
+  const rowNames = () =>
+    h.element("main").querySelectorAll("tbody tr .device-link").map((b) => b.textContent);
+
+  // Badges show Approved, Pending approval, and Ineligible
+  const tableText = h.element("main").querySelector("tbody").textContent;
+  assert.match(tableText, /Approved/);
+  assert.match(tableText, /Pending approval/);
+  assert.match(tableText, /Ineligible/);
+
+  // Device detail drawer includes approval badge and approval reason
+  h.run("showDevice(data.nodes[0]);");
+  assert.match(h.element("drawer").textContent, /Pending approval/);
+  assert.match(h.element("drawer").textContent, /Awaiting review/);
+  h.element("drawer").close();
+
+  // OS dropdown filters devices
+  const selectByLabel = (label) =>
+    h.element("main").querySelectorAll("select").find((s) => s.attributes.get("aria-label") === label);
+  const osSelect = selectByLabel("Operating system");
+  assert.ok(osSelect, "OS dropdown is rendered");
+  osSelect.value = "Linux";
+  await osSelect.dispatch("change");
+  assert.deepEqual(rowNames(), ["linux-gw-2"]);
+
+  // Approval dropdown combines with OS filter via AND
+  const approvalSelect = selectByLabel("Approval status");
+  assert.ok(approvalSelect, "Approval dropdown is rendered when workflow is present");
+  approvalSelect.value = "pending";
+  await approvalSelect.dispatch("change");
+  assert.deepEqual(rowNames(), []);
+
+  osSelect.value = "all";
+  await osSelect.dispatch("change");
+  assert.deepEqual(rowNames(), ["macbook-pro-alice"]);
+
+  // Without data.workflow, approval dropdown and badges are hidden and approval: does not match
+  h.run('data.workflow = null; osFilter = "all"; approvalFilter = "all"; query = ""; render();');
+  assert.equal(selectByLabel("Approval status"), undefined);
+  assert.doesNotMatch(h.element("main").querySelector("tbody").textContent, /Pending approval|Ineligible|Approved/);
+  const search = h.element("main").querySelector('input[type="search"]');
+  search.value = "approval:approved";
+  await search.dispatch("input");
+  assert.deepEqual(rowNames(), []);
+});
+
+test("Machines sorts by Machine, numeric Address, Managed by, and Last seen with missing values at bottom", async () => {
+  const h = await signedIn();
+  h.run(`Object.assign(data, ${JSON.stringify(machinesFilterFixture)}); location.hash = "#machines"; render();`);
+  const rowNames = () =>
+    h.element("main").querySelectorAll("tbody tr .device-link").map((b) => b.textContent);
+  const sortBtn = (key) => h.element("main").querySelector(`button[data-sort="${key}"]`);
+  const thSort = (key) => sortBtn(key).parent.attributes.get("aria-sort");
+
+  // Default sort: Machine ascending
+  assert.equal(thSort("name"), "ascending");
+  assert.deepEqual(rowNames(), ["linux-gw-2", "macbook-pro-alice", "no-meta-device", "win-exit-devon"]);
+
+  // Toggle Machine descending
+  await sortBtn("name").dispatch("click");
+  assert.equal(thSort("name"), "descending");
+  assert.deepEqual(rowNames(), ["win-exit-devon", "no-meta-device", "macbook-pro-alice", "linux-gw-2"]);
+
+  // Sort Address ascending: numeric IPv4 (100.64.0.2 < 100.64.0.12 < 100.64.0.100), missing IP at bottom
+  await sortBtn("address").dispatch("click");
+  assert.equal(thSort("address"), "ascending");
+  assert.equal(thSort("name"), "none");
+  assert.deepEqual(rowNames(), ["linux-gw-2", "macbook-pro-alice", "win-exit-devon", "no-meta-device"]);
+
+  // Sort Address descending: missing IP STILL at bottom
+  await sortBtn("address").dispatch("click");
+  assert.equal(thSort("address"), "descending");
+  assert.deepEqual(rowNames(), ["win-exit-devon", "macbook-pro-alice", "linux-gw-2", "no-meta-device"]);
+
+  // Sort Last seen ascending: oldest timestamp -> newer -> connected, missing timestamp at bottom
+  await sortBtn("lastSeen").dispatch("click");
+  assert.equal(thSort("lastSeen"), "ascending");
+  assert.deepEqual(rowNames(), ["win-exit-devon", "linux-gw-2", "macbook-pro-alice", "no-meta-device"]);
+
+  // Sort Last seen descending: connected first -> newer -> oldest, missing timestamp STILL at bottom
+  await sortBtn("lastSeen").dispatch("click");
+  assert.equal(thSort("lastSeen"), "descending");
+  assert.deepEqual(rowNames(), ["macbook-pro-alice", "linux-gw-2", "win-exit-devon", "no-meta-device"]);
+
+  // Sort Managed by ascending
+  await sortBtn("owner").dispatch("click");
+  assert.equal(thSort("owner"), "ascending");
+  assert.deepEqual(rowNames(), ["win-exit-devon", "linux-gw-2", "macbook-pro-alice", "no-meta-device"]);
+});
+
+test("Machines reset buttons clear active filters and sign-out resets filter and sort state", async () => {
+  const h = await signedIn();
+  h.run(`Object.assign(data, ${JSON.stringify(machinesFilterFixture)}); location.hash = "#machines"; render();`);
+  const toolbarClear = h.element("main").querySelector(".clear-filters");
+  assert.equal(toolbarClear.hidden, true, "Clear filters button is hidden when no filters are active");
+
+  const search = h.element("main").querySelector('input[type="search"]');
+  const osSelect = h.element("main").querySelectorAll("select").find((s) => s.attributes.get("aria-label") === "Operating system");
+  search.value = "nonexistent-device";
+  await search.dispatch("input");
+  assert.equal(toolbarClear.hidden, false);
+
+  // Empty state exposes a Clear filters button that restores all devices
+  const emptyClear = h.element("main").querySelector(".empty-reset");
+  assert.ok(emptyClear, "Empty state renders Clear filters button");
+  await emptyClear.dispatch("click");
+  assert.equal(search.value, "");
+  assert.equal(toolbarClear.hidden, true);
+  assert.equal(h.element("main").querySelectorAll("tbody tr").length, 4);
+
+  // Toolbar Clear filters resets dropdowns too
+  osSelect.value = "macOS";
+  await osSelect.dispatch("change");
+  assert.equal(toolbarClear.hidden, false);
+  assert.equal(h.element("main").querySelectorAll("tbody tr").length, 1);
+  await toolbarClear.dispatch("click");
+  assert.equal(osSelect.value, "all");
+  assert.equal(toolbarClear.hidden, true);
+  assert.equal(h.element("main").querySelectorAll("tbody tr").length, 4);
+
+  // Sign-out clears osFilter, approvalFilter, sortBy, and sortDir
+  h.run('osFilter = "macOS"; approvalFilter = "pending"; sortBy = "lastSeen"; sortDir = "desc";');
+  await h.run("showLogin()");
+  assertSignedOut(h);
+  assert.equal(h.run("osFilter"), "all");
+  assert.equal(h.run("approvalFilter"), "all");
+  assert.equal(h.run("sortBy"), "name");
+  assert.equal(h.run("sortDir"), "asc");
+});
+
