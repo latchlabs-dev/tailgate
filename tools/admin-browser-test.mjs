@@ -155,13 +155,15 @@ function matches(element, selector) {
   return true;
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-function harness() {
+function harness({ fakeTimers = false } = {}) {
   const root = new Element("body");
   const docEvents = new Map();
   const document = {
     title: "Tailgate",
     body: root,
     activeElement: root,
+    hidden: false,
+    visibilityState: "visible",
     querySelector: (selector) => root.querySelector(selector),
     querySelectorAll: (selector) => root.querySelectorAll(selector),
     createElement: (tag) => {
@@ -201,31 +203,67 @@ function harness() {
   root.append(skip, header);
   for (const id of [
     "main", "modal", "drawer", "toast", "signout", "network-name",
-    "mode-badge", "updated", "public-links",
+    "freshness-label", "global-refresh", "mode-badge", "updated", "public-links",
   ]) {
-    const element = document.createElement(id === "modal" || id === "drawer" ? "dialog" : "div");
+    const tag = id === "modal" || id === "drawer"
+      ? "dialog"
+      : id === "global-refresh" || id === "signout"
+        ? "button"
+        : id === "freshness-label"
+          ? "span"
+          : "div";
+    const element = document.createElement(tag);
     element.setAttribute("id", id);
-    if (["signout", "network-name", "mode-badge"].includes(id)) header.append(element);
+    if (["signout", "network-name", "freshness-label", "global-refresh", "mode-badge"].includes(id)) header.append(element);
     else if (["updated", "public-links"].includes(id)) footer.append(element);
     else root.append(element);
   }
   root.append(footer);
-  for (const page of ["machines", "users", "access", "dns", "settings"]) {
+  for (const page of ["machines", "users", "services", "access", "bridge", "dns", "settings"]) {
     const link = document.createElement("a");
     link.setAttribute("data-page", page);
     header.append(link);
   }
+  let virtualNow = Date.parse("2026-01-01T12:00:00Z");
+  let nextTimerID = 1;
+  const scheduledTimers = new Map();
+  const RealDate = Date;
+  class FakeDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(virtualNow);
+      else super(...args);
+    }
+    static now() {
+      return virtualNow;
+    }
+  }
+  const timerSetTimeout = fakeTimers
+    ? (fn, delay = 0) => {
+        const id = nextTimerID++;
+        scheduledTimers.set(id, { fn, due: virtualNow + Math.max(0, Number(delay) || 0) });
+        return id;
+      }
+    : (fn, delay) => {
+        const handle = setTimeout(fn, delay);
+        handle.unref?.();
+        return handle;
+      };
+  const timerClearTimeout = fakeTimers
+    ? (id) => {
+        scheduledTimers.delete(id);
+      }
+    : (id) => clearTimeout(id);
   const requests = [];
   const navigations = [];
-  const context = createContext({
+  const contextGlobals = {
     document,
     Node: DOMNode,
     window: { addEventListener() {} },
     location: { hash: "#settings", assign(path) { navigations.push(path); }, reload() {} },
     navigator: { clipboard: { writeText: async () => {} } },
     AbortController,
-    setTimeout,
-    clearTimeout,
+    setTimeout: timerSetTimeout,
+    clearTimeout: timerClearTimeout,
     innerWidth: 1200,
     innerHeight: 800,
     fetch: (path, options) => new Promise((resolve, reject) => {
@@ -241,7 +279,9 @@ function harness() {
         }),
       });
     }),
-  });
+  };
+  if (fakeTimers) contextGlobals.Date = FakeDate;
+  const context = createContext(contextGlobals);
   runInContext(source, context, { filename: "app.js" });
   return {
     document,
@@ -249,6 +289,28 @@ function harness() {
     navigations,
     element: (id) => document.querySelector(`#${id}`),
     run: (code) => runInContext(code, context),
+    now: () => virtualNow,
+    pendingTimers: () => scheduledTimers.size,
+    async advanceTimers(ms) {
+      assert.equal(fakeTimers, true, "advanceTimers requires harness({ fakeTimers: true })");
+      const target = virtualNow + ms;
+      while (true) {
+        let nextEntry = null;
+        let nextID = null;
+        for (const [id, entry] of scheduledTimers.entries()) {
+          if (entry.due <= target && (!nextEntry || entry.due < nextEntry.due)) {
+            nextEntry = entry;
+            nextID = id;
+          }
+        }
+        if (!nextEntry) break;
+        scheduledTimers.delete(nextID);
+        virtualNow = nextEntry.due;
+        nextEntry.fn();
+        await settle();
+      }
+      virtualNow = target;
+    },
     take(path) {
       const index = requests.findIndex((request) => request.path === path);
       assert.notEqual(index, -1, `Expected ${path} request`);
@@ -280,7 +342,7 @@ function assertConsoleHidden(h) {
   assert.equal(visible(h.element("console-footer")), false);
   for (const link of h.document.querySelectorAll("[data-page]"))
     assert.equal(visible(link), false, "Console navigation is hidden");
-  for (const id of ["mode-badge", "network-name", "signout", "updated", "public-links"])
+  for (const id of ["freshness-label", "global-refresh", "mode-badge", "network-name", "signout", "updated", "public-links"])
     assert.equal(visible(h.element(id)), false, `${id} is hidden`);
 }
 function assertConsoleVisible(h) {
@@ -290,8 +352,8 @@ function assertConsoleVisible(h) {
   for (const link of h.document.querySelectorAll("[data-page]"))
     assert.equal(visible(link), true, "Authenticated navigation is visible");
 }
-async function signedIn() {
-  const h = harness();
+async function signedIn(options = {}) {
+  const h = harness(options);
   h.take("/api/session").reply({ authenticated: true, demo: false, csrf: "original-csrf", authMode: "token" });
   await settle();
   h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
@@ -311,6 +373,8 @@ function assertSignedOut(h) {
   assert.equal(h.element("modal").textContent, "");
   assert.equal(h.element("toast").hidden, true);
   assert.equal(h.element("toast").textContent, "");
+  assert.equal(h.element("freshness-label").textContent, "");
+  assert.equal(h.element("global-refresh").disabled, false);
   assert.equal(h.element("network-name").textContent, "Your network");
   assert.equal(h.element("updated").textContent, "");
   assert.equal(h.element("signout").hidden, true);
@@ -1022,3 +1086,226 @@ test("skip link stays hidden on login and focuses main without changing the acti
   await h.run("showLogin()");
   assertSignedOut(h);
 });
+
+test("30s background polling refreshes data and 15s timer updates freshness label without re-rendering main", async () => {
+  const h = await signedIn({ fakeTimers: true });
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+
+  // Track main child node identity across 15s freshness label ticks.
+  const initialMainChild = h.element("main").children[0];
+  await h.advanceTimers(15000);
+  assert.equal(h.requests.length, 0, "no snapshot fetch before 30s");
+  assert.equal(h.element("main").children[0], initialMainChild, "freshness tick does not re-render main");
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+
+  // At 30s, a background poll fires.
+  await h.advanceTimers(15000);
+  const poll = h.take("/api/snapshot");
+  assert.equal(h.element("global-refresh").disabled, true, "global-refresh disabled while poll is in flight");
+  const updated = JSON.parse(JSON.stringify(privateSnapshot));
+  updated.nodes.push({
+    id: "2", name: "new-device", givenName: "new-device",
+    ipAddresses: ["100.64.0.3"], online: true,
+    user: { id: "1", email: "alice@example.com" }, tags: [], approvedRoutes: [],
+  });
+  h.run("location.hash = '#machines'; render();");
+  poll.reply(updated);
+  await settle();
+  assert.equal(h.element("global-refresh").disabled, false);
+  assert.match(h.element("main").textContent, /new-device/);
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+
+  // When a poll is deferred (e.g. modal open), the 15s freshness timer still advances to 1m ago without re-rendering main.
+  const machinesChild = h.element("main").children[0];
+  h.run("showDialog('Hold poll', el('p', {}, 'editing'))");
+  await h.advanceTimers(60000);
+  assert.equal(h.requests.length, 0, "poll is deferred while modal is open");
+  assert.equal(h.element("main").children[0], machinesChild, "main is not re-rendered while modal is open");
+  assert.equal(h.element("freshness-label").textContent, "Updated 1m ago");
+});
+
+test("visibilitychange pauses polling when hidden and refreshes on return after 30s", async () => {
+  const h = await signedIn({ fakeTimers: true });
+
+  // Hide the tab: timers are cleared and no polls run even after 2 minutes.
+  h.document.hidden = true;
+  h.document.visibilityState = "hidden";
+  await h.document.dispatch("visibilitychange");
+  assert.equal(h.pendingTimers(), 0, "all polling and freshness timers cleared when hidden");
+  await h.advanceTimers(120000);
+  assert.equal(h.requests.length, 0, "no background polls while tab is hidden");
+
+  // Return to tab after >= 30s: triggers an immediate background refresh.
+  h.document.hidden = false;
+  h.document.visibilityState = "visible";
+  await h.document.dispatch("visibilitychange");
+  const poll = h.take("/api/snapshot");
+  poll.reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+
+  // Hide briefly (10s) and return: should not immediately fetch, but should fetch after remaining 20s.
+  h.document.hidden = true;
+  h.document.visibilityState = "hidden";
+  await h.document.dispatch("visibilitychange");
+  await h.advanceTimers(10000);
+  h.document.hidden = false;
+  h.document.visibilityState = "visible";
+  await h.document.dispatch("visibilitychange");
+  assert.equal(h.requests.length, 0, "returning before 30s does not immediately refetch");
+  await h.advanceTimers(19999);
+  assert.equal(h.requests.length, 0);
+  await h.advanceTimers(1);
+  const delayedPoll = h.take("/api/snapshot");
+  delayedPoll.reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+});
+
+test("background polling defers during open dialogs, row menus, and form input focus, then resumes on close or blur", async () => {
+  const h = await signedIn({ fakeTimers: true });
+  h.run("location.hash = '#machines'; render();");
+
+  // 1. Open drawer defers poll; closing drawer resumes immediately.
+  h.run("showDevice(data.nodes[0]);");
+  await h.advanceTimers(30000);
+  assert.equal(h.requests.length, 0, "poll deferred while drawer is open");
+  h.element("drawer").close();
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+
+  // 2. Open modal defers poll; closing modal resumes immediately.
+  h.run("showDialog('Edit device', el('p', {}, 'form'));");
+  await h.advanceTimers(30000);
+  assert.equal(h.requests.length, 0, "poll deferred while modal is open");
+  h.element("modal").close();
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+
+  // 3. Open .row-action menu defers poll; closing via Escape resumes immediately.
+  const rowAction = h.element("main").querySelector(".row-action");
+  rowAction.open = true;
+  await h.advanceTimers(30000);
+  assert.equal(h.requests.length, 0, "poll deferred while row-action menu is open");
+  await h.document.dispatch("keydown", { key: "Escape" });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+
+  // 4. Focused input/select defers poll; blur resumes immediately.
+  const search = h.element("main").querySelector('input[type="search"]');
+  search.focus();
+  await h.advanceTimers(30000);
+  assert.equal(h.requests.length, 0, "poll deferred while input has focus");
+  h.document.activeElement = h.document.body;
+  await h.document.dispatch("blur");
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+
+  // 5. In-flight background poll arriving while user opens modal does not clobber view.
+  await h.advanceTimers(30000);
+  const inFlight = h.take("/api/snapshot");
+  h.run("showDialog('Opened mid-fetch', el('p', {}, 'keep me open'));");
+  const mutated = JSON.parse(JSON.stringify(privateSnapshot));
+  mutated.nodes[0].givenName = "mid-fetch-device";
+  inFlight.reply(mutated);
+  await settle();
+  assert.equal(h.element("modal").open, true);
+  assert.doesNotMatch(h.element("main").textContent, /mid-fetch-device/);
+  h.element("modal").close();
+  await settle();
+  h.take("/api/snapshot").reply(mutated);
+  await settle();
+  assert.match(h.element("main").textContent, /mid-fetch-device/);
+});
+
+test("background poll errors keep current view intact and recover on the next poll", async () => {
+  const h = await signedIn({ fakeTimers: true });
+  h.run("location.hash = '#machines'; render();");
+  assert.match(h.element("main").textContent, /private-device/);
+
+  await h.advanceTimers(30000);
+  h.take("/api/snapshot").reply({ error: "Upstream timeout" }, 502);
+  await settle();
+
+  // View is preserved instead of replaced by an error screen.
+  assert.match(h.element("main").textContent, /private-device/);
+  assert.equal(h.element("main").querySelector(".error"), null);
+  assert.equal(h.element("freshness-label").textContent, "Refresh failed");
+  assert.match(h.element("toast").textContent, /Could not refresh data/);
+
+  // Next scheduled poll recovers cleanly.
+  await h.advanceTimers(30000);
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+});
+
+test("global refresh button works across tabs, drops stale overlapping responses, and removes duplicate toolbar refresh buttons", async () => {
+  const h = await signedIn({ fakeTimers: true });
+
+  // Duplicate toolbar refresh buttons are removed from Machines and Users.
+  for (const page of ["machines", "users"]) {
+    h.run(`location.hash = '#${page}'; render();`);
+    const toolbarRefresh = h.element("main").querySelectorAll("button").filter((b) => b.textContent.includes("Refresh"));
+    assert.equal(toolbarRefresh.length, 0, `no duplicate toolbar Refresh button on #${page}`);
+  }
+
+  // Trigger a background poll, then overlap with a manual #global-refresh click.
+  h.run("location.hash = '#machines'; render();");
+  await h.advanceTimers(30000);
+  const olderPoll = h.take("/api/snapshot");
+  assert.equal(h.element("global-refresh").disabled, true);
+
+  // Even if a manual refresh overlaps with an older background poll, refreshID drops the older response.
+  const manualPromise = h.run("refresh()");
+  const newerManual = h.take("/api/snapshot");
+  const newerSnap = JSON.parse(JSON.stringify(privateSnapshot));
+  newerSnap.nodes[0].givenName = "newer-manual-device";
+  const olderSnap = JSON.parse(JSON.stringify(privateSnapshot));
+  olderSnap.nodes[0].givenName = "older-poll-device";
+
+  newerManual.reply(newerSnap);
+  await manualPromise;
+  assert.match(h.element("main").textContent, /newer-manual-device/);
+
+  olderPoll.reply(olderSnap);
+  await settle();
+  assert.match(h.element("main").textContent, /newer-manual-device/);
+  assert.doesNotMatch(h.element("main").textContent, /older-poll-device/);
+  assert.equal(h.element("global-refresh").disabled, false);
+
+  // Clicking #global-refresh triggers a foreground refresh and disables the button while in flight.
+  h.element("global-refresh").dispatch("click");
+  assert.equal(h.element("global-refresh").disabled, true);
+  const manualReq = h.take("/api/snapshot");
+  manualReq.reply(newerSnap);
+  await settle();
+  assert.equal(h.element("global-refresh").disabled, false);
+});
+
+test("sign-out and HTTP 401 stop polling and freshness timers immediately", async () => {
+  // 1. Sign-out stops both timers.
+  const h1 = await signedIn({ fakeTimers: true });
+  assert.ok(h1.pendingTimers() >= 2, "poll and freshness timers are scheduled after sign-in");
+  const logout = h1.element("signout").dispatch("click");
+  assertSignedOut(h1);
+  assert.equal(h1.pendingTimers(), 0, "sign-out clears poll and freshness timers");
+  h1.take("/api/logout").reply({ ok: true });
+  await logout;
+  await h1.advanceTimers(120000);
+  assert.equal(h1.requests.length, 0, "no polls fire after sign-out");
+
+  // 2. HTTP 401 during background poll aborts pending requests and stops both timers.
+  const h2 = await signedIn({ fakeTimers: true });
+  await h2.advanceTimers(30000);
+  h2.take("/api/snapshot").reply({ error: "Session expired" }, 401);
+  await settle();
+  assertSignedOut(h2);
+  assert.equal(h2.pendingTimers(), 0, "401 clears poll and freshness timers");
+  await h2.advanceTimers(120000);
+  assert.equal(h2.requests.length, 0, "no polls fire after 401");
+});
+

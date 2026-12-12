@@ -17,7 +17,10 @@
         >
         <span class="network-name" id="network-name">Your network</span>
         <div class="top-actions">
-          <a class="local-badge health-summary" id="mode-badge" href="#settings" aria-label="System health">Health unknown</a
+          <span class="freshness" id="freshness-label" aria-live="polite"></span
+          ><button class="secondary header-refresh" id="global-refresh" type="button"
+            ><span aria-hidden="true">↻</span> Refresh</button
+          ><a class="local-badge health-summary" id="mode-badge" href="#settings" aria-label="System health">Health unknown</a
           ><button class="quiet" id="signout" hidden>Sign out</button
           >
         </div>
