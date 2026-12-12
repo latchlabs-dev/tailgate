@@ -43,12 +43,16 @@ const closeButton = (label, onClose) =>
     { class: "close", type: "button", "aria-label": label, onclick: onClose },
     el("span", { "aria-hidden": "true" }, "×"),
   );
+const humanDateFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
 const humanDate = (value) => {
   if (!value || value.startsWith("0001-")) return "Not reported";
   const d = new Date(value);
   return Number.isNaN(d.valueOf())
     ? "Not reported"
-    : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    : humanDateFormat.format(d);
 };
 const age = (value) => {
   if (!value) return "Not reported";
@@ -1026,27 +1030,59 @@ function approvals() {
       value: requestQuery,
     });
     const reviewedList = el("div", { class: "reviewed-requests" });
+    const reviewedEntries = reviewed.map((r) => ({
+      r,
+      searchText: [r.email, r.status, r.reason, r.note, r.reviewer]
+        .join(" ")
+        .toLowerCase(),
+      row: null,
+    }));
+    const emptyState = el(
+      "p",
+      { class: "secondary-text" },
+      "No matching reviewed requests.",
+    );
+    let toggleRow = null,
+      toggleButton = null;
+    const ensureRow = (entry) => {
+      if (!entry.row) {
+        const { r } = entry;
+        entry.row = el(
+          "div",
+          { class: "rule-line" },
+          el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
+          r.status === "approved" && w.writes
+            ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked"))
+            : null,
+        );
+      }
+      return entry.row;
+    };
     const fillReviewed = () => {
       const q = requestQuery.trim().toLowerCase();
-      const filtered = reviewed.filter(r => !q || [r.email, r.status, r.reason, r.note, r.reviewer].join(" ").toLowerCase().includes(q));
+      const filtered = q
+        ? reviewedEntries.filter((entry) => entry.searchText.includes(q))
+        : reviewedEntries;
       const visible = q || showAllRequests ? filtered : filtered.slice(0, 5);
-      reviewedList.replaceChildren();
       if (!visible.length) {
-        reviewedList.append(el("p", { class: "secondary-text" }, "No matching reviewed requests."));
+        reviewedList.replaceChildren(emptyState);
         return;
       }
-      for (const r of visible) {
-        reviewedList.append(el("div", { class: "rule-line" },
-          el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
-          r.status === "approved" && w.writes ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked")) : null));
-      }
+      const nodes = visible.map(ensureRow);
       if (!q && filtered.length > 5) {
-        reviewedList.append(el("div", { class: "reviewed-toggle-row" },
-          button(showAllRequests ? "Show fewer" : `Show all (${filtered.length})`, "secondary", () => {
+        if (!toggleRow) {
+          toggleButton = button("", "secondary", () => {
             showAllRequests = !showAllRequests;
             fillReviewed();
-          })));
+          });
+          toggleRow = el("div", { class: "reviewed-toggle-row" }, toggleButton);
+        }
+        toggleButton.textContent = showAllRequests
+          ? "Show fewer"
+          : `Show all (${filtered.length})`;
+        nodes.push(toggleRow);
       }
+      reviewedList.replaceChildren(...nodes);
     };
     reqSearch.addEventListener("input", () => {
       requestQuery = reqSearch.value;
