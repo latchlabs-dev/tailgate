@@ -1,0 +1,329 @@
+"use strict";
+(() => {
+  const PLATFORMS = ["macOS", "Windows", "Linux", "iOS", "Android"];
+  let panelCounter = 0;
+
+  const el = (tag, attrs = {}, ...children) => {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (key === "class") node.className = value;
+      else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else node.setAttribute(key, value);
+    }
+    for (const child of children.flat()) {
+      if (child !== null && child !== undefined) {
+        node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+      }
+    }
+    return node;
+  };
+
+  function detectPlatform(userAgent) {
+    const ua =
+      typeof userAgent === "string"
+        ? userAgent
+        : (typeof navigator !== "undefined" && navigator.userAgent) || "";
+    if (/iPhone|iPad|iPod/i.test(ua)) return "iOS";
+    if (/Android/i.test(ua)) return "Android";
+    if (/Windows/i.test(ua)) return "Windows";
+    if (/Macintosh|Mac OS X|MacPPC|Mac68K/i.test(ua)) return "macOS";
+    if (/Linux|X11|CrOS/i.test(ua)) return "Linux";
+    return "macOS";
+  }
+
+  function selectElementText(targetElement) {
+    if (
+      !targetElement ||
+      typeof document === "undefined" ||
+      typeof document.createRange !== "function" ||
+      typeof window === "undefined" ||
+      typeof window.getSelection !== "function"
+    ) {
+      return false;
+    }
+    try {
+      const range = document.createRange();
+      range.selectNodeContents(targetElement);
+      const selection = window.getSelection();
+      if (!selection) return false;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function copyText(text, options = {}) {
+    const { targetElement = null, onStatus = null, label = "" } = options;
+    const announce = (message) => {
+      if (typeof onStatus === "function") onStatus(message);
+    };
+    try {
+      if (
+        typeof navigator === "undefined" ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.writeText !== "function"
+      ) {
+        throw new Error("Clipboard API unavailable");
+      }
+      await navigator.clipboard.writeText(text);
+      announce(label ? `${label} copied to clipboard` : "Copied to clipboard");
+      return true;
+    } catch {
+      const selected = selectElementText(targetElement);
+      announce(
+        selected
+          ? "Clipboard unavailable. Text selected — press Ctrl+C or Cmd+C to copy."
+          : "Clipboard unavailable. Select and copy the text.",
+      );
+      return false;
+    }
+  }
+
+  function platformSpec(platform, controlURL) {
+    switch (platform) {
+      case "Windows":
+        return {
+          guidance:
+            "Open PowerShell or Command Prompt and run the command below to connect your Windows device.",
+          command: `tailscale login --login-server=${controlURL}`,
+          copyLabel: "Copy command",
+          copiedName: "Windows command",
+          mobile: false,
+        };
+      case "Linux":
+        return {
+          guidance:
+            "Run the following command in your terminal to authenticate your Linux workstation.",
+          command: `sudo tailscale up --login-server=${controlURL}`,
+          copyLabel: "Copy command",
+          copiedName: "Linux command",
+          mobile: false,
+        };
+      case "iOS":
+        return {
+          guidance: "Set the company server URL in the Tailscale app on your iPhone or iPad:",
+          steps: [
+            "Open Tailscale on your iPhone or iPad.",
+            "Open Settings → Accounts and choose Use custom coordination server (or Add account → Use alternate server).",
+            "Paste the company server URL below and sign in with your company Google account.",
+          ],
+          command: controlURL,
+          copyLabel: "Copy server URL",
+          copiedName: "Server URL",
+          mobile: true,
+        };
+      case "Android":
+        return {
+          guidance: "Set the company server URL in the Tailscale app on your Android device:",
+          steps: [
+            "Open Tailscale on your Android device.",
+            "Open the menu (or Accounts) and choose Change server (or Add account → Use alternate server).",
+            "Enter the company server URL below and sign in with your company Google account.",
+          ],
+          command: controlURL,
+          copyLabel: "Copy server URL",
+          copiedName: "Server URL",
+          mobile: true,
+        };
+      case "macOS":
+      default:
+        return {
+          guidance:
+            "Open Terminal and run the command below to point the macOS client at your company server.",
+          command: `/Applications/Tailscale.app/Contents/MacOS/Tailscale login --login-server=${controlURL}`,
+          copyLabel: "Copy command",
+          copiedName: "macOS command",
+          mobile: false,
+        };
+    }
+  }
+
+  function renderOnboardingPanel(options = {}) {
+    const {
+      controlURL = "",
+      onStatus = null,
+      userAgent,
+      initialPlatform,
+    } = options;
+    const prefix = `onboarding-${++panelCounter}`;
+    const panelId = `${prefix}-panel`;
+
+    let liveRegion = null;
+    const announce = (message) => {
+      if (typeof onStatus === "function") {
+        onStatus(message);
+      } else if (liveRegion) {
+        liveRegion.textContent = message;
+      }
+    };
+    if (typeof onStatus !== "function") {
+      liveRegion = el("p", {
+        class: "sr-only",
+        role: "status",
+        "aria-live": "polite",
+      });
+    }
+
+    const serverCode = el("code", { class: "onboarding-server-url" }, controlURL);
+    const serverCopyButton = el(
+      "button",
+      {
+        type: "button",
+        class: "secondary onboarding-copy-btn",
+        "aria-label": "Copy company server URL",
+        onclick: () => {
+          void copyText(controlURL, {
+            targetElement: serverCode,
+            onStatus: announce,
+            label: "Server URL",
+          });
+        },
+      },
+      "Copy",
+    );
+    const serverRow = el(
+      "div",
+      { class: "onboarding-server-row" },
+      el(
+        "div",
+        { class: "onboarding-server-meta" },
+        el("span", { class: "onboarding-server-label" }, "Company server URL"),
+        serverCode,
+      ),
+      serverCopyButton,
+    );
+
+    const tablist = el("div", {
+      class: "onboarding-tabs",
+      role: "tablist",
+      "aria-label": "Platform selector",
+    });
+
+    const guidanceEl = el("p", { class: "onboarding-guidance" });
+    const mobileStepsEl = el("ol", { class: "onboarding-mobile-steps" });
+    const commandCode = el("code", { class: "onboarding-command" });
+    let activeSpec = platformSpec("macOS", controlURL);
+
+    const copyCommandButton = el(
+      "button",
+      {
+        type: "button",
+        class: "primary onboarding-copy-command",
+        onclick: () => {
+          void copyText(activeSpec.command, {
+            targetElement: commandCode,
+            onStatus: announce,
+            label: activeSpec.copiedName,
+          });
+        },
+      },
+      activeSpec.copyLabel,
+    );
+
+    const commandBox = el(
+      "div",
+      { class: "onboarding-command-box" },
+      commandCode,
+      el("div", { class: "onboarding-command-actions" }, copyCommandButton),
+    );
+
+    const tabpanel = el(
+      "div",
+      {
+        class: "onboarding-tabpanel",
+        role: "tabpanel",
+        id: panelId,
+      },
+      guidanceEl,
+      mobileStepsEl,
+      commandBox,
+    );
+
+    const tabButtons = [];
+    let activePlatform =
+      initialPlatform && PLATFORMS.includes(initialPlatform)
+        ? initialPlatform
+        : detectPlatform(userAgent);
+
+    const selectPlatform = (platform, { focus = false } = {}) => {
+      activePlatform = PLATFORMS.includes(platform) ? platform : "macOS";
+      activeSpec = platformSpec(activePlatform, controlURL);
+      let activeTabId = "";
+      for (const item of tabButtons) {
+        const selected = item.platform === activePlatform;
+        item.button.setAttribute("aria-selected", String(selected));
+        item.button.setAttribute("tabindex", selected ? "0" : "-1");
+        if (selected) {
+          activeTabId = item.id;
+          if (focus) item.button.focus();
+        }
+      }
+      tabpanel.setAttribute("aria-labelledby", activeTabId);
+      guidanceEl.textContent = activeSpec.guidance;
+      if (activeSpec.mobile && activeSpec.steps?.length) {
+        mobileStepsEl.hidden = false;
+        mobileStepsEl.replaceChildren(
+          ...activeSpec.steps.map((step) => el("li", {}, step)),
+        );
+      } else {
+        mobileStepsEl.hidden = true;
+        mobileStepsEl.replaceChildren();
+      }
+      commandCode.textContent = activeSpec.command;
+      copyCommandButton.textContent = activeSpec.copyLabel;
+    };
+
+    PLATFORMS.forEach((platform, index) => {
+      const tabId = `${prefix}-tab-${platform.toLowerCase()}`;
+      const tabButton = el(
+        "button",
+        {
+          type: "button",
+          role: "tab",
+          class: "onboarding-tab",
+          id: tabId,
+          "aria-controls": panelId,
+          "aria-selected": "false",
+          tabindex: "-1",
+          "data-platform": platform,
+          onclick: () => selectPlatform(platform),
+          onkeydown: (event) => {
+            let nextIndex = null;
+            if (event.key === "ArrowRight") nextIndex = (index + 1) % PLATFORMS.length;
+            else if (event.key === "ArrowLeft")
+              nextIndex = (index - 1 + PLATFORMS.length) % PLATFORMS.length;
+            else if (event.key === "Home") nextIndex = 0;
+            else if (event.key === "End") nextIndex = PLATFORMS.length - 1;
+            if (nextIndex !== null) {
+              event.preventDefault();
+              selectPlatform(PLATFORMS[nextIndex], { focus: true });
+            }
+          },
+        },
+        platform,
+      );
+      tabButtons.push({ platform, id: tabId, button: tabButton });
+      tablist.append(tabButton);
+    });
+
+    selectPlatform(activePlatform);
+
+    return el(
+      "div",
+      { class: "onboarding-panel" },
+      serverRow,
+      tablist,
+      tabpanel,
+      liveRegion,
+    );
+  }
+
+  globalThis.TailgateOnboarding = {
+    PLATFORMS,
+    detectPlatform,
+    copyText,
+    renderOnboardingPanel,
+  };
+})();

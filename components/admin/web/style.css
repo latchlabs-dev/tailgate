@@ -862,12 +862,61 @@ dialog.drawer {
   color: var(--badge-neutral-text);
   font-size: 12px;
 }
-.member-panel { max-width: 560px; }
+.member-panel { max-width: 680px; }
 .member-panel textarea { display:block; width:100%; margin:10px 0 20px; border:1px solid var(--control-border); border-radius:6px; resize:vertical; }
-.member-panel .member-account { overflow-wrap:anywhere; font-size:13px; }
-.member-panel .member-steps { padding-left:24px; text-align:left; }
-.member-panel .member-steps li { margin-bottom:12px; }
+.member-panel .member-header { padding-bottom: 24px; border-bottom: 1px solid var(--line); margin-bottom: 24px; }
+.member-panel .member-account { overflow-wrap:anywhere; font-size:13px; margin: 6px 0 0; }
+.member-panel .member-account strong { color: #242622; font-weight: 550; }
+.member-panel .member-section { text-align: left; padding-bottom: 24px; border-bottom: 1px solid var(--line); }
+.member-panel .member-section h2 { font-size: 19px; color: #242622; margin: 0 0 8px; }
+.member-panel .member-service strong { color: #242622; font-weight: 600; }
+.member-panel .member-steps { list-style: none; padding: 0; margin: 20px 0 16px; display: grid; gap: 20px; text-align: left; }
+.member-panel .member-step { display: flex; gap: 14px; align-items: flex-start; margin: 0; }
+.member-panel .member-step-num { flex: 0 0 24px; width: 24px; height: 24px; border-radius: 50%; background: var(--pale); border: 1px solid #d5e2d7; color: #242622; font-size: 12px; font-weight: 600; display: grid; place-items: center; margin-top: 1px; }
+.member-panel .member-step-body { flex: 1; min-width: 0; }
+.member-panel .member-step-body > strong { display: block; color: #242622; font-weight: 600; margin-bottom: 4px; }
+.member-panel .member-step-body > p { margin: 4px 0 0; }
+.member-panel .member-step-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.member-panel .member-step-head strong { color: #242622; font-weight: 600; }
+.member-panel .member-download-link { color: var(--accent); font-weight: 550; font-size: 13px; text-decoration: none; text-underline-offset: 3px; }
+.member-panel .member-download-link:hover { text-decoration: underline; }
+.member-panel .member-help { font-size: 12px; color: var(--text-muted); margin: 16px 0 0; }
+.member-panel .member-devices-section { text-align: left; padding-top: 24px; }
+.member-panel .member-devices-section h3 { font-size: 16px; font-weight: 600; color: #242622; margin: 0 0 14px; }
+.member-panel .member-devices { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.member-panel .member-device-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 0; }
+.member-panel .member-device-row + .member-device-row { border-top: 1px solid var(--line); }
+.member-panel .member-device-info { min-width: 0; }
+.member-panel .member-device-name { display: block; font-weight: 550; color: #242622; overflow-wrap: anywhere; }
+.member-panel .member-device-meta { display: block; font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+.member-panel .member-actions { display: flex; flex-direction: column; align-items: center; gap: 12px; margin-top: 22px; }
 .member-panel code { overflow-wrap:anywhere; }
+
+/* Shared OS-tabbed onboarding panel */
+.onboarding-panel { margin-top: 12px; border: 1px solid var(--line); border-radius: 9px; padding: 16px; background: #fff; text-align: left; }
+.onboarding-server-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+.onboarding-server-meta { min-width: 0; flex: 1; }
+.onboarding-server-label { display: block; font-size: 12px; font-weight: 550; color: var(--text-muted); margin-bottom: 2px; }
+.onboarding-server-url { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #242622; overflow-wrap: anywhere; }
+.onboarding-copy-btn { flex-shrink: 0; padding: 6px 12px; min-height: 32px; }
+.onboarding-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.onboarding-tab { border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text-muted); padding: 6px 11px; font-size: 13px; font-weight: 550; min-height: 32px; }
+.onboarding-tab:hover { color: #242622; background: #f5f7f4; }
+.onboarding-tab[aria-selected="true"] { background: var(--pale); color: var(--accent); border-color: #d3e4d6; }
+.onboarding-guidance { font-size: 13px; color: var(--text-muted); margin: 0 0 10px; }
+.onboarding-mobile-steps { margin: 0 0 12px; padding-left: 20px; color: #363c33; font-size: 13px; display: grid; gap: 6px; }
+.onboarding-command-box { background: var(--pale); border: 1px solid #dce8de; border-radius: 8px; padding: 14px; }
+.onboarding-command { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.6; color: #1c2b22; overflow-wrap: anywhere; word-break: break-word; }
+.onboarding-command-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
+.member-panel .onboarding-command-actions .primary { width: auto; margin-top: 0; }
+.onboarding-policy-note { margin-top: 16px; margin-bottom: 0; }
+@media (max-width: 600px) {
+  .member-panel { padding: 22px 18px; }
+  .onboarding-server-row { flex-direction: column; align-items: flex-start; }
+  .onboarding-command-actions .primary,
+  .member-panel .onboarding-command-actions .primary { width: 100%; }
+  .member-panel .member-actions .secondary { width: 100%; }
+}
 .login-error {
   color: #9b463c;
   margin-top: 12px;

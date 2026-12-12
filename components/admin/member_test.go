@@ -189,3 +189,67 @@ func TestMemberGoogleRequiresVerifiedCompanyDomainAndUnchangedTokenValidation(t 
 		t.Fatal("removed company domain kept its session")
 	}
 }
+func TestOnboardingAssetRouteServedWithJavaScriptMIME(t *testing.T) {
+	f, _, _, _, _ := memberFixture(t)
+	w := call(f.a, http.MethodGet, "/onboarding.js", "", "", "", f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /onboarding.js status %d, want 200", w.Code)
+	}
+	if got := w.Header().Get("Content-Type"); got != "text/javascript; charset=utf-8" {
+		t.Fatalf("GET /onboarding.js content-type %q, want text/javascript; charset=utf-8", got)
+	}
+	if !strings.Contains(w.Body.String(), "TailgateOnboarding") {
+		t.Fatal("GET /onboarding.js missing TailgateOnboarding module")
+	}
+}
+func TestApprovedMemberDevicesIncludeOnlineOSAndLastSeenOnlyForOwner(t *testing.T) {
+	f, member, csrf, admin, adminCSRF := memberFixture(t)
+	lastSeen := "2026-12-10T18:30:00Z"
+	f.nodes[0].UserIdentity.ProviderID = "https://accounts.google.com/alice-subject"
+	f.nodes[0].Online = true
+	f.nodes[0].OS = "macOS"
+	f.nodes[0].LastSeen = lastSeen
+	f.nodes[1].UserIdentity.ProviderID = "https://accounts.google.com/bob-subject"
+	f.nodes[1].Online = false
+	f.nodes[1].OS = "Windows"
+	f.nodes[1].LastSeen = "2026-12-09T12:00:00Z"
+
+	w := call(f.a, http.MethodPost, "/api/member/request", `{"reason":"Work laptop"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("submit request: %d %s", w.Code, w.Body.String())
+	}
+	id := f.a.workflow.state.Requests[0].ID
+	w = call(f.a, http.MethodPost, "/api/requests/review", `{"id":"`+id+`","decision":"approved"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("approve request: %d %s", w.Code, w.Body.String())
+	}
+
+	w = call(f.a, http.MethodGet, "/api/member", "", member, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "bob@example.com") || strings.Contains(w.Body.String(), "device-2") || strings.Contains(w.Body.String(), "admin@example.com") {
+		t.Fatalf("member payload leaked other user or reviewer data: %s", w.Body.String())
+	}
+	var resp struct {
+		Approved         bool `json:"approved"`
+		DevicesAvailable bool `json:"devicesAvailable"`
+		Devices          []struct {
+			Name     string `json:"name"`
+			Status   string `json:"status"`
+			Online   bool   `json:"online"`
+			OS       string `json:"os"`
+			LastSeen string `json:"lastSeen"`
+		} `json:"devices"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode /api/member: %v", err)
+	}
+	if !resp.Approved || !resp.DevicesAvailable || len(resp.Devices) != 1 {
+		t.Fatalf("unexpected member devices response: %+v", resp)
+	}
+	d := resp.Devices[0]
+	if d.Name != "device-1" || d.Status != "waiting" || !d.Online || d.OS != "macOS" || d.LastSeen != lastSeen {
+		t.Fatalf("unexpected device fields: %+v", d)
+	}
+}
