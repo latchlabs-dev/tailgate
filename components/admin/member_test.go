@@ -189,3 +189,381 @@ func TestMemberGoogleRequiresVerifiedCompanyDomainAndUnchangedTokenValidation(t 
 		t.Fatal("removed company domain kept its session")
 	}
 }
+
+func TestMemberReadProjectionLiveServicesAndTelemetry(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	f.cookie, f.csrf = memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+	now := time.Now().UTC()
+	f.nodes[0].GivenName = "alice-macbook"
+	f.nodes[0].Online = true
+	f.nodes[0].LastSeen = now.Format(time.RFC3339)
+	f.nodes[0].Expiry = now.Add(148 * 24 * time.Hour).Format(time.RFC3339)
+	f.nodes[0].OS = "macOS"
+	f.nodes[0].Version = "1.102.5"
+
+	// Add a second waiting device for Alice and a workload device that must be excluded.
+	waiting := approvalNode{
+		node: node{
+			ID:        "3",
+			Name:      "alice-iphone",
+			GivenName: "alice-iphone",
+			IPs:       []string{"100.64.0.51"},
+			Online:    false,
+			LastSeen:  now.Add(-2 * time.Hour).Format(time.RFC3339),
+			Expiry:    now.Add(12 * 24 * time.Hour).Format(time.RFC3339),
+		},
+		MachineKey: "mkey:test-key-3",
+	}
+	waiting.UserIdentity.user = user{ID: "1", Email: "alice@example.com", Provider: "oidc"}
+	waiting.UserIdentity.ProviderID = "https://accounts.google.com/subject-1"
+	workload := approvalNode{
+		node: node{
+			ID:        "4",
+			Name:      "service-host",
+			GivenName: "service-host",
+			IPs:       []string{"100.64.0.99"},
+			Online:    true,
+			Tags:      []string{"tag:tailgate-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		},
+		MachineKey: "mkey:test-key-4",
+	}
+	f.nodes = append(f.nodes, waiting, workload)
+
+	// Configure device metadata file to populate OS/OSVersion/Version for alice-iphone.
+	metaBytes, _ := json.Marshal(map[string]any{
+		"collectedAt": now.Format(time.RFC3339),
+		"nodes": map[string]any{
+			"3": map[string]string{
+				"hostname":  "alice-iphone",
+				"os":        "iOS",
+				"osVersion": "18.0",
+				"version":   "1.102.5",
+			},
+		},
+	})
+	f.a.o.deviceMetadataFile = credential(t, "device-metadata.json", string(metaBytes))
+
+	// Approve device 1 and 2 via workflow plan so device 1 is approved with receipt.
+	id := f.propose(t, fixturePlan())
+	if w := f.request("approve", map[string]string{"id": id}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+	// Mark node 4 as a workload receipt.
+	f.a.workflow.state.Receipts["4"] = deviceReceipt{
+		ID:            "4",
+		Fingerprint:   nodeFingerprint(workload),
+		Tag:           "tag:tailgate-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Workload:      true,
+		EnrollmentTag: "tag:service",
+	}
+	// Add named services and UserAccess for Alice's subject.
+	uid := permissionIdentity("accounts.google.com/subject-1")
+	f.a.workflow.state.Services = []serviceDefinition{
+		{Name: "Internal dashboard", Destination: "2", Port: "tcp:8443"},
+		{Name: "Review SSH", Destination: "2", Port: "tcp:22"},
+		{Name: "Admin only", Destination: "2", Port: "tcp:9000"},
+	}
+	f.a.workflow.state.UserAccess = []userServiceAccess{
+		{Destination: "2", Port: "tcp:8443", Users: []string{uid}},
+		{Destination: "2", Port: "tcp:22", Users: []string{uid}},
+		{Destination: "2", Port: "tcp:9000", Users: []string{}},
+	}
+	f.a.workflow.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Initial onboarding",
+			Status:     "approved",
+			CreatedAt:  now.Format(time.RFC3339),
+			ReviewedAt: now.Format(time.RFC3339),
+			Reviewer:   "admin@example.com [admin-subject]",
+			AutoAccess: &companyAccess{Service: "Internal dashboard", DestinationID: "2", Port: "tcp:8443"},
+		},
+	}
+
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+	w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member: %d %s", w.Code, w.Body.String())
+	}
+	raw := w.Body.String()
+	if strings.Contains(raw, "destination_id") || strings.Contains(raw, "admin@example.com") || strings.Contains(raw, "service-host") || strings.Contains(raw, "device-2") {
+		t.Fatalf("member projection leaked internal or non-owned data: %s", raw)
+	}
+	var resp struct {
+		Approved         bool            `json:"approved"`
+		DevicesAvailable bool            `json:"devicesAvailable"`
+		Services         []memberService `json:"services"`
+		Devices          []memberDevice  `json:"devices"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.Approved || !resp.DevicesAvailable {
+		t.Fatalf("unexpected flags: %+v", resp)
+	}
+	if len(resp.Services) != 3 || resp.Services[0].Name != "Internal dashboard" || resp.Services[0].Port != "tcp:8443" || resp.Services[1].Name != "Review SSH" || resp.Services[1].Port != "tcp:22" || resp.Services[2].Name != "TCP 443" || resp.Services[2].Port != "tcp:443" {
+		t.Fatalf("unexpected live services: %+v", resp.Services)
+	}
+	if len(resp.Devices) != 2 {
+		t.Fatalf("expected 2 owned devices, got %+v", resp.Devices)
+	}
+	d0, d1 := resp.Devices[0], resp.Devices[1]
+	if d0.ID != "1" || d0.Name != "alice-macbook" || d0.Status != "approved" || !d0.Online || len(d0.IPs) != 1 || d0.IPs[0] != "100.64.0.1" || d0.OS != "macOS" || d0.Version != "1.102.5" || d0.Expiry == "" {
+		t.Fatalf("unexpected telemetry for device 1: %+v", d0)
+	}
+	if d1.ID != "3" || d1.Name != "alice-iphone" || d1.Status != "waiting" || d1.Online || len(d1.IPs) != 1 || d1.IPs[0] != "100.64.0.51" || d1.OS != "iOS" || d1.OSVersion != "18.0" || d1.Version != "1.102.5" || d1.LastSeen == "" {
+		t.Fatalf("unexpected telemetry for device 3: %+v", d1)
+	}
+}
+
+func TestApprovedMemberFollowUpRequestAndBlockedGuard(t *testing.T) {
+	f, member, csrf, admin, adminCSRF := memberFixture(t)
+	// Initial request and approval.
+	w := call(f.a, "POST", "/api/member/request", `{"reason":"Initial dashboard access"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("initial request: %d %s", w.Code, w.Body.String())
+	}
+	firstID := f.a.workflow.state.Requests[0].ID
+	w = call(f.a, "POST", "/api/requests/review", `{"id":"`+firstID+`","decision":"approved","note":"Welcome"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("approve initial: %d %s", w.Code, w.Body.String())
+	}
+
+	// Blocked workflow rejects follow-up request with 409.
+	f.a.workflow.state.Blocked = "reconciliation required"
+	if w = call(f.a, "POST", "/api/member/request", `{"reason":"Need Staging Postgres"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 when blocked, got %d", w.Code)
+	}
+	f.a.workflow.state.Blocked = ""
+
+	// Approved member can submit one new pending follow-up request.
+	w = call(f.a, "POST", "/api/member/request", `{"reason":"Need Staging Postgres"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 || len(f.a.workflow.state.Requests) != 2 {
+		t.Fatalf("follow-up request failed: %d %s (count=%d)", w.Code, w.Body.String(), len(f.a.workflow.state.Requests))
+	}
+	secondID := f.a.workflow.state.Requests[1].ID
+	if f.a.workflow.state.Requests[0].Status != "approved" || f.a.workflow.state.Requests[1].Status != "pending" {
+		t.Fatalf("unexpected request statuses: %+v", f.a.workflow.state.Requests)
+	}
+
+	// Duplicate follow-up while pending is idempotent (200) and does not create a third request.
+	w = call(f.a, "POST", "/api/member/request", `{"reason":"Another service"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 || len(f.a.workflow.state.Requests) != 2 || !strings.Contains(w.Body.String(), secondID) {
+		t.Fatalf("duplicate pending request mishandled: %d %s", w.Code, w.Body.String())
+	}
+
+	// Admin can review the follow-up request normally.
+	w = call(f.a, "POST", "/api/requests/review", `{"id":"`+secondID+`","decision":"approved","note":"Granted"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 || f.a.workflow.state.Requests[1].Status != "approved" {
+		t.Fatalf("admin review of follow-up failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// accessWrites=false returns 403.
+	f.a.o.accessWrites = false
+	if w = call(f.a, "POST", "/api/member/request", `{"reason":"Third service"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("expected 403 when accessWrites disabled, got %d", w.Code)
+	}
+}
+
+func TestMemberEditAndCancelPendingRequest(t *testing.T) {
+	f, member, csrf, admin, adminCSRF := memberFixture(t)
+	other, otherCSRF := memberSession(t, f.a, "bob@example.com", "bob-subject", true)
+
+	w := call(f.a, "POST", "/api/member/request", `{"reason":"Initial typo reson"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("create request: %d", w.Code)
+	}
+	reqID := f.a.workflow.state.Requests[0].ID
+
+	// CSRF enforced on edit and cancel.
+	if w = call(f.a, "POST", "/api/member/request/edit", `{"id":"`+reqID+`","reason":"Updated"}`, member, "bad-csrf", f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("edit accepted bad CSRF: %d", w.Code)
+	}
+	if w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+reqID+`"}`, member, "bad-csrf", f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("cancel accepted bad CSRF: %d", w.Code)
+	}
+
+	// Another user cannot edit or cancel Alice's request.
+	if w = call(f.a, "POST", "/api/member/request/edit", `{"id":"`+reqID+`","reason":"Hijack"}`, other, otherCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("other user edited request: %d", w.Code)
+	}
+	if w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+reqID+`"}`, other, otherCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("other user cancelled request: %d", w.Code)
+	}
+
+	// Blocked workflow returns 409 on edit and cancel.
+	f.a.workflow.state.Blocked = "drift"
+	if w = call(f.a, "POST", "/api/member/request/edit", `{"id":"`+reqID+`","reason":"Updated"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 on blocked edit, got %d", w.Code)
+	}
+	if w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+reqID+`"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 on blocked cancel, got %d", w.Code)
+	}
+	f.a.workflow.state.Blocked = ""
+
+	// Member edits own pending request.
+	w = call(f.a, "POST", "/api/member/request/edit", `{"id":"`+reqID+`","reason":"Need Staging Postgres for Q4 debugging"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 || f.a.workflow.state.Requests[0].Reason != "Need Staging Postgres for Q4 debugging" {
+		t.Fatalf("edit failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Member cancels own pending request.
+	w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+reqID+`"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 || f.a.workflow.state.Requests[0].Status != "cancelled" {
+		t.Fatalf("cancel failed: %d %s", w.Code, w.Body.String())
+	}
+	if err := validateCompanyRequests(f.a.workflow.state.Requests); err != nil {
+		t.Fatalf("cancelled request failed validation: %v", err)
+	}
+
+	// Verify audit entries were recorded for both edit and cancel.
+	var sawEdit, sawCancel bool
+	for _, entry := range f.a.workflow.state.Audit {
+		if entry.Action == "company-request-edited" && entry.Proposal == reqID && entry.Actor == "alice@example.com" {
+			sawEdit = true
+		}
+		if entry.Action == "company-request-cancelled" && entry.Proposal == reqID && entry.Actor == "alice@example.com" {
+			sawCancel = true
+		}
+	}
+	if !sawEdit || !sawCancel {
+		t.Fatalf("missing audit entries (edit=%t cancel=%t): %+v", sawEdit, sawCancel, f.a.workflow.state.Audit)
+	}
+
+	// Cannot edit or cancel a cancelled or reviewed request.
+	if w = call(f.a, "POST", "/api/member/request/edit", `{"id":"`+reqID+`","reason":"Too late"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("edited cancelled request: %d", w.Code)
+	}
+	if w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+reqID+`"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("cancelled already cancelled request: %d", w.Code)
+	}
+
+	// Create and approve a second request, then verify member cannot cancel a reviewed request.
+	w = call(f.a, "POST", "/api/member/request", `{"reason":"New request"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("second request: %d", w.Code)
+	}
+	req2ID := f.a.workflow.state.Requests[1].ID
+	if w = call(f.a, "POST", "/api/requests/review", `{"id":"`+req2ID+`","decision":"approved"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("approve second request: %d", w.Code)
+	}
+	if w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+req2ID+`"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("cancelled approved request: %d", w.Code)
+	}
+}
+
+func TestMemberDeviceRemovalOwnershipWorkloadAndPolicyFirst(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	f.cookie, f.csrf = memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+	f.nodes[0].GivenName = "alice-laptop"
+
+	// Add a workload device to inventory.
+	workload := approvalNode{
+		node: node{
+			ID:        "3",
+			Name:      "prod-service",
+			GivenName: "prod-service",
+			IPs:       []string{"100.64.0.3"},
+			Tags:      []string{"tag:tailgate-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		},
+		MachineKey: "mkey:test-key-3",
+	}
+	f.nodes = append(f.nodes, workload)
+
+	// Approve devices 1 (Alice) and 2 (Bob) via workflow plan.
+	propID := f.propose(t, fixturePlan())
+	if w := f.request("approve", map[string]string{"id": propID}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+	f.a.workflow.state.Receipts["3"] = deviceReceipt{
+		ID:            "3",
+		Fingerprint:   nodeFingerprint(workload),
+		Tag:           "tag:tailgate-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		Workload:      true,
+		EnrollmentTag: "tag:service",
+	}
+
+	alice, aliceCSRF := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+	f.mutations = nil
+
+	// CSRF enforced.
+	if w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"alice-laptop"}`, alice, "bad-csrf", f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("remove accepted bad CSRF: %d", w.Code)
+	}
+	// Wrong confirmation -> 409.
+	if w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"wrong-name"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 for wrong confirmation, got %d", w.Code)
+	}
+	// Another user's device -> 403.
+	if w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"2","confirmation":"device-2"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("expected 403 for other user's device, got %d", w.Code)
+	}
+	// Workload device -> 403.
+	if w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"3","confirmation":"prod-service"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("expected 403 for workload device, got %d", w.Code)
+	}
+	// Fingerprint mismatch -> 409.
+	origReceipt := f.a.workflow.state.Receipts["1"]
+	badReceipt := origReceipt
+	badReceipt.Fingerprint = strings.Repeat("0", 64)
+	f.a.workflow.state.Receipts["1"] = badReceipt
+	if w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"alice-laptop"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 for fingerprint mismatch, got %d", w.Code)
+	}
+	f.a.workflow.state.Receipts["1"] = origReceipt
+
+	// Policy-first guard: if withdrawDeviceLocked fails (e.g., policy drift), never delete Headscale node.
+	origPolicy := f.policy
+	f.policy = `{"grants":[{"src":["tag:rogue"],"dst":["tag:rogue"]}]}`
+	if w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"alice-laptop"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 on policy drift, got %d", w.Code)
+	}
+	if len(f.mutations) != 0 {
+		t.Fatalf("node deleted or mutated despite policy drift: %+v", f.mutations)
+	}
+	f.policy = origPolicy
+
+	// Blocked workflow -> 409, no delete.
+	f.a.workflow.state.Blocked = "blocked"
+	if w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"alice-laptop"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 on blocked workflow, got %d", w.Code)
+	}
+	f.a.workflow.state.Blocked = ""
+
+	// accessWrites=false -> 403.
+	f.a.o.accessWrites = false
+	if w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"alice-laptop"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("expected 403 when accessWrites disabled, got %d", w.Code)
+	}
+	f.a.o.accessWrites = true
+
+	// Valid self-service removal: policy updated BEFORE Headscale node deletion, AutoExcluded persisted.
+	w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"alice-laptop"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("valid device remove failed: %d %s", w.Code, w.Body.String())
+	}
+	if len(f.mutations) != 2 || f.mutations[0] != "policy" || f.mutations[1] != "delete:1" {
+		t.Fatalf("expected policy withdrawal before node delete, got mutations: %+v", f.mutations)
+	}
+	if f.a.workflow.state.AutoExcluded["1"] != origReceipt.Fingerprint {
+		t.Fatalf("AutoExcluded fingerprint not recorded: %+v", f.a.workflow.state.AutoExcluded)
+	}
+	for _, devID := range f.a.workflow.state.Plan.Devices {
+		if devID == "1" {
+			t.Fatal("removed device still in workflow plan")
+		}
+	}
+	var sawRevoke bool
+	for _, entry := range f.a.workflow.state.Audit {
+		if entry.Action == "revoked" && entry.Proposal == "1" && entry.Actor == "alice@example.com" {
+			sawRevoke = true
+		}
+	}
+	if !sawRevoke {
+		t.Fatalf("missing member revocation audit entry: %+v", f.a.workflow.state.Audit)
+	}
+}

@@ -865,9 +865,90 @@ dialog.drawer {
 .member-panel { max-width: 560px; }
 .member-panel textarea { display:block; width:100%; margin:10px 0 20px; border:1px solid var(--control-border); border-radius:6px; resize:vertical; }
 .member-panel .member-account { overflow-wrap:anywhere; font-size:13px; }
-.member-panel .member-steps { padding-left:24px; text-align:left; }
-.member-panel .member-steps li { margin-bottom:12px; }
-.member-panel code { overflow-wrap:anywhere; }
+.member-panel .member-steps, .member-drawer .member-steps { padding-left:22px; text-align:left; margin:16px 0; }
+.member-panel .member-steps li, .member-drawer .member-steps li { margin-bottom:14px; }
+.member-panel code, .member-drawer code, .member-confirm-copy code { overflow-wrap:anywhere; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+.member-code-block { display:block; background:#f3f4f5; border:1px solid #d5dbd3; border-radius:6px; padding:8px 10px; margin:8px 0 10px; color:#191c1d; }
+.member-topbar { background:#f3f4f5; border-bottom:1px solid #d5dbd3; }
+.member-topbar-inner { max-width:1200px; margin:0 auto; padding:12px 24px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
+.member-brand { display:inline-flex; align-items:center; gap:9px; text-decoration:none; font-size:16px; font-weight:700; letter-spacing:-0.02em; color:#15803d; }
+.member-topbar-right { display:flex; align-items:center; gap:14px; min-width:0; }
+.member-topbar-email { font-size:13px; color:#3f493f; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.member-topbar-sep { width:1px; height:14px; background:#becabc; flex-shrink:0; }
+.member-topbar-signout { background:transparent; border:0; padding:4px 2px; font-size:12px; font-weight:500; color:#3f493f; }
+.member-topbar-signout:hover { color:#191c1d; }
+.member-portal-main { max-width:1080px; margin:0 auto; padding:32px 24px 48px !important; min-height:calc(100vh - 52px); }
+.member-page-head { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; margin-bottom:28px; }
+.member-page-head h1 { margin:0; font-size:28px; font-weight:650; letter-spacing:-0.02em; color:#191c1d; }
+.member-head-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.member-grid { display:grid; grid-template-columns:minmax(0, 38fr) minmax(0, 62fr); gap:24px; align-items:start; }
+.member-col-left { display:flex; flex-direction:column; gap:24px; min-width:0; }
+.member-col-right { min-width:0; }
+.member-narrow { max-width:600px; }
+.member-card { background:#fff; border:1px solid #becabc; border-radius:10px; overflow:hidden; }
+.member-card-pad { padding:20px; }
+.member-card-head { padding:16px 20px; border-bottom:1px solid #d5dbd3; display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.member-card-head h2, .member-card-pad h2 { margin:0; font-size:16px; font-weight:600; letter-spacing:-0.01em; color:#191c1d; }
+.member-count { font-size:11px; font-weight:600; letter-spacing:0.03em; color:#3f493f; }
+.member-list > * + * { border-top:1px solid #e1e3e4; }
+.member-service-row { padding:14px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px; transition:background 0.15s ease; }
+.member-service-row:hover { background:#f8f9fa; }
+.member-service-name { font-size:14px; font-weight:500; color:#191c1d; overflow-wrap:anywhere; }
+.member-port-pill { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; color:#3f493f; background:#f3f4f5; border:1px solid #becabc; border-radius:6px; padding:2px 8px; flex-shrink:0; }
+.member-empty { padding:20px; font-size:13px; color:var(--text-muted); }
+.member-pending-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+.member-pending-sub { font-size:13px; color:var(--text-muted); margin-bottom:12px; }
+.member-request-reason { font-size:14px; color:#3f493f; line-height:1.55; margin:0 0 16px; overflow-wrap:anywhere; }
+.member-card-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding-top:14px; border-top:1px solid #e1e3e4; }
+.member-btn-sm { padding:6px 12px; font-size:12px; min-height:32px; border-radius:6px; }
+.member-btn-danger-text { background:transparent; border:1px solid transparent; border-radius:6px; padding:6px 12px; min-height:32px; font-size:12px; font-weight:500; color:#ba1a1a; }
+.member-btn-danger-text:hover { background:#ffdad6; }
+.member-badge { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:6px; font-size:11px; font-weight:600; letter-spacing:0.02em; line-height:1.4; }
+.member-badge-neutral { background:#edeeef; color:#3f493f; }
+.member-badge-online { background:#d8fae0; color:#005323; }
+.member-badge-pending { background:#ffecd9; color:#903f00; }
+.member-status-dot { width:6px; height:6px; border-radius:50%; background:#15803d; flex-shrink:0; }
+.member-device-row { padding:16px 20px; transition:background 0.15s ease; }
+.member-device-row:hover { background:#f8f9fa; }
+.member-device-row.is-confirming { background:#f3f4f5; }
+.member-device-top { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; }
+.member-device-info { min-width:0; flex:1; }
+.member-device-title-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:6px; }
+.member-device-name { font-size:14px; font-weight:600; color:#191c1d; overflow-wrap:anywhere; }
+.member-device-meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; font-size:13px; color:#3f493f; }
+.member-device-ip { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; color:#191c1d; }
+.member-meta-sep { color:var(--text-muted); }
+.member-expiry-soon { color:#b45309; font-weight:500; }
+.member-remove-btn { flex-shrink:0; background:transparent; border:1px solid transparent; border-radius:6px; padding:5px 10px; font-size:12px; font-weight:500; color:#3f493f; }
+.member-remove-btn:hover { background:#edeeef; color:#191c1d; }
+.member-remove-btn.is-active { background:#ffdad6; color:#ba1a1a; }
+.member-confirm-panel { margin-top:14px; padding:16px; background:#fff; border:1px solid #becabc; border-radius:8px; }
+.member-confirm-copy { font-size:13px; color:#191c1d; margin:0 0 12px; }
+.member-confirm-controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.member-confirm-input { flex:1; min-width:200px; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; padding:7px 10px; min-height:34px; border:1px solid #becabc; border-radius:6px; }
+.member-confirm-buttons { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+.member-field-label { display:block; font-size:13px; font-weight:600; color:#191c1d; margin-bottom:6px; }
+.member-edit-textarea, .member-drawer-form textarea, .member-initial-form textarea { display:block; width:100%; padding:9px 11px; border:1px solid #becabc; border-radius:6px; font:inherit; font-size:14px; color:#191c1d; background:#fff; resize:vertical; margin-bottom:14px; }
+.member-form-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.member-flash { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 14px; margin-bottom:20px; border-radius:8px; background:#edf5ef; border:1px solid #c6decb; color:#1c4b2d; font-size:13px; }
+.member-flash-close { font-size:12px; color:#1c4b2d; padding:2px 6px; }
+.member-notice-warn { padding:10px 14px; margin-bottom:20px; border-radius:8px; background:#fffaf0; border:1px solid #ece0c1; color:#746440; font-size:13px; }
+.member-admin-note { font-size:13px; color:var(--text-muted); margin:0; }
+.member-status-note { font-size:13px; color:#3f493f; background:#f3f4f5; border:1px solid #d5dbd3; border-radius:6px; padding:10px 12px; margin-bottom:14px; }
+.member-drawer-quote { padding:12px 14px; background:#f3f4f5; border:1px solid #d5dbd3; border-radius:8px; margin:14px 0 18px; }
+.member-drawer-quote p { margin:6px 0 0; }
+.member-help-note { font-size:12px; color:var(--text-muted); }
+.member-footer { margin-top:36px; padding-top:16px; border-top:1px solid #e1e3e4; }
+@media (max-width: 900px) {
+  .member-grid { grid-template-columns:1fr; }
+}
+@media (max-width: 600px) {
+  .member-topbar-inner { padding:10px 16px; }
+  .member-portal-main { padding:24px 16px 40px !important; }
+  .member-page-head h1 { font-size:24px; }
+  .member-confirm-controls { flex-direction:column; align-items:stretch; }
+  .member-confirm-buttons { justify-content:flex-start; }
+}
 .login-error {
   color: #9b463c;
   margin-top: 12px;
