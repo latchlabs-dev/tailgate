@@ -386,19 +386,20 @@ func (g *googleAuth) cancel(r *http.Request) string {
 	return ""
 }
 func (a *app) googleStart(w http.ResponseWriter, r *http.Request) {
+	member := r.URL.Path == "/auth/google/member/start"
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-		a.googleRejected(w, r, googleStartOrigin)
+		a.googleRejected(w, r, googleStartOrigin, member)
 		return
 	}
 	g := a.google
 	if !g.permitStart(r) {
-		a.googleRejected(w, r, googleStartBudget)
+		a.googleRejected(w, r, googleStartBudget, member)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	if err := g.metadata(ctx); err != nil {
-		a.googleRejected(w, r, googleDiscovery)
+		a.googleRejected(w, r, googleDiscovery, member)
 		return
 	}
 	g.cancel(r)
@@ -412,10 +413,10 @@ func (a *app) googleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(g.flows) >= 1024 {
 		g.mu.Unlock()
-		a.googleRejected(w, r, googleStartCapacity)
+		a.googleRejected(w, r, googleStartCapacity, member)
 		return
 	}
-	g.flows[state] = &googleFlow{bindingHash: sha256.Sum256([]byte(binding)), nonce: nonce, verifier: verifier, expires: now.Add(googleFlowTTL), member: r.URL.Path == "/auth/google/member/start"}
+	g.flows[state] = &googleFlow{bindingHash: sha256.Sum256([]byte(binding)), nonce: nonce, verifier: verifier, expires: now.Add(googleFlowTTL), member: member}
 	g.mu.Unlock()
 	g.flowCookie(w, state+"."+binding, int(googleFlowTTL.Seconds()))
 	challenge := sha256.Sum256([]byte(verifier))
@@ -445,22 +446,22 @@ func (g *googleAuth) consume(r *http.Request) (*googleFlow, googleDiagnostic) {
 	if flow == nil {
 		return nil, googleTransactionMissing
 	}
-	if flow.used {
-		return nil, googleTransactionReplay
-	}
-	if flow.cancelled {
-		return nil, googleTransactionCancelled
-	}
-	if !time.Now().Before(flow.expires) {
-		return nil, googleTransactionExpired
-	}
 	if subtle.ConstantTimeCompare(h[:], flow.bindingHash[:]) != 1 {
 		return nil, googleTransactionBinding
+	}
+	if flow.used {
+		return flow, googleTransactionReplay
+	}
+	if flow.cancelled {
+		return flow, googleTransactionCancelled
+	}
+	if !time.Now().Before(flow.expires) {
+		return flow, googleTransactionExpired
 	}
 	flow.used = true // Single-use even if provider exchange or claims fail.
 	return flow, googleOK
 }
-func (a *app) googleRejected(w http.ResponseWriter, r *http.Request, stage googleDiagnostic) {
+func (a *app) googleRejected(w http.ResponseWriter, r *http.Request, stage googleDiagnostic, member bool) {
 	reference := a.google.diagnose(stage)
 	// Only fixed, non-sensitive outcomes reach the browser. Never copy callback
 	// parameters, provider errors or identity claims into the destination.
@@ -477,7 +478,11 @@ func (a *app) googleRejected(w http.ResponseWriter, r *http.Request, stage googl
 	case googleDiscovery, googleSessionIssue:
 		reason = "unavailable"
 	}
-	http.Redirect(w, r, "/auth/google/error?reason="+reason+"&ref="+reference, http.StatusSeeOther)
+	target := "/auth/google/error?reason=" + reason + "&ref=" + reference
+	if member {
+		target += "&flow=member"
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 var googleErrorTemplate = template.Must(template.ParseFS(assets, "web/signin-error.html"))
@@ -488,13 +493,32 @@ func (a *app) googleErrorPage(w http.ResponseWriter, r *http.Request) {
 	reference := ""
 	status := http.StatusForbidden
 	query, err := url.ParseQuery(r.URL.RawQuery)
+	member := err == nil && len(query["flow"]) == 1 && query.Get("flow") == "member"
+	retryURL := "/auth/google/start"
+	alternatePrompt := "Requesting company access?"
+	alternateLabel := "Get started"
+	alternateURL := "/start"
+	if member {
+		retryURL = "/auth/google/member/start"
+		alternatePrompt = "Administrator?"
+		alternateLabel = "Admin login"
+		alternateURL = "/"
+	}
 	if err == nil && len(query["reason"]) == 1 && len(query["ref"]) == 1 && googleReferencePattern.MatchString(query.Get("ref")) {
 		reference = query.Get("ref")
 		switch query.Get("reason") {
 		case "account-not-approved":
-			message = "This Google account is not approved for this sign-in. Use your company account for Get started, or an approved administrator account for Admin login."
+			if member {
+				message = "This Google account is not approved for company access. Sign in with your company Google account, or contact your administrator."
+			} else {
+				message = "This Google account is not approved for this sign-in. Use your company account for Get started, or an approved administrator account for Admin login."
+			}
 		case "expired":
-			message = "Google sign-in expired. Start a fresh sign-in using the button below."
+			if member {
+				message = "Your company sign-in expired. Start a fresh sign-in using the button below."
+			} else {
+				message = "Google sign-in expired. Start a fresh sign-in using the button below."
+			}
 		case "contact-operator":
 			message = "This administrator identity was not accepted. Contact your administrator with the error reference below."
 		case "busy":
@@ -506,7 +530,24 @@ func (a *app) googleErrorPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var body bytes.Buffer
-	if err := googleErrorTemplate.Execute(&body, struct{ Message, Reference, PublicSiteURL string }{message, reference, a.o.publicSite}); err != nil {
+	data := struct {
+		Message         string
+		Reference       string
+		PublicSiteURL   string
+		RetryURL        string
+		AlternatePrompt string
+		AlternateLabel  string
+		AlternateURL    string
+	}{
+		Message:         message,
+		Reference:       reference,
+		PublicSiteURL:   a.o.publicSite,
+		RetryURL:        retryURL,
+		AlternatePrompt: alternatePrompt,
+		AlternateLabel:  alternateLabel,
+		AlternateURL:    alternateURL,
+	}
+	if err := googleErrorTemplate.Execute(&body, data); err != nil {
 		fail(w, 503, "Sign-in page is temporarily unavailable")
 		return
 	}
@@ -521,13 +562,14 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 	g := a.google
 	flow, rejection := g.consume(r)
 	g.flowCookie(w, "", -1)
+	member := flow != nil && flow.member
 	if rejection != googleOK {
-		a.googleRejected(w, r, rejection)
+		a.googleRejected(w, r, rejection, member)
 		return
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || len(query["code"]) != 1 || query.Get("code") == "" || len(query.Get("code")) > 4096 || strings.ContainsAny(query.Get("code"), "\x00\r\n") || len(query["error"]) != 0 || (len(query["iss"]) != 0 && (len(query["iss"]) != 1 || query.Get("iss") != g.provider.issuer)) {
-		a.googleRejected(w, r, googleCallbackQuery)
+		a.googleRejected(w, r, googleCallbackQuery, member)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
@@ -535,29 +577,29 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 	identity, err := g.exchange(ctx, query.Get("code"), flow)
 	if err != nil {
 		// Never print provider errors, codes, ID tokens or rejected identities.
-		a.googleRejected(w, r, googleErrorStage(err))
+		a.googleRejected(w, r, googleErrorStage(err), member)
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if flow.cancelled || !time.Now().Before(flow.expires) {
 		if flow.cancelled {
-			a.googleRejected(w, r, googleTransactionCancelled)
+			a.googleRejected(w, r, googleTransactionCancelled, member)
 		} else {
-			a.googleRejected(w, r, googleTransactionExpired)
+			a.googleRejected(w, r, googleTransactionExpired, member)
 		}
 		return
 	}
 	if !flow.member || g.allowed(identity.email) {
 		if err := g.pin(identity); err != nil {
-			a.googleRejected(w, r, googleIdentityPin)
+			a.googleRejected(w, r, googleIdentityPin, member)
 			return
 		}
 	}
 	// The ID token must still be valid when the login completes. The session
 	// then has its own fixed lifetime, independent of the provider token.
 	if !identity.expires.After(time.Now()) {
-		a.googleRejected(w, r, googleClaimsTime)
+		a.googleRejected(w, r, googleClaimsTime, member)
 		return
 	}
 	if session, ok := a.issueRoleSession(w, identity.email, identity.subject, time.Now().Add(googleSessionTTL), flow.member); ok {
@@ -568,7 +610,7 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Redirect(w, r, destination, http.StatusSeeOther)
 	} else {
-		a.googleRejected(w, r, googleSessionIssue)
+		a.googleRejected(w, r, googleSessionIssue, member)
 	}
 }
 func (g *googleAuth) exchange(ctx context.Context, code string, flow *googleFlow) (googleIdentity, error) {
