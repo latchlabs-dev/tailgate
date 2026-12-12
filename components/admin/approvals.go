@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+const maxTagConcurrency = 4
+
 // Every selector is an administrator-owned, unclaimable node tag. Never compile
 // email/IP selectors: Headscale can reuse addresses after a node is deleted.
 type accessTeam struct {
@@ -659,9 +661,24 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if p.Revision != w.state.Revision {
 		return errors.New("proposal revision is stale")
 	}
-	nodes, err := a.approvalInventory(ctx)
-	if err != nil {
-		return err
+	var (
+		nodes    []approvalNode
+		invErr   error
+		guardErr error
+		preWg    sync.WaitGroup
+	)
+	preWg.Add(2)
+	go func() {
+		defer preWg.Done()
+		nodes, invErr = a.approvalInventory(ctx)
+	}()
+	go func() {
+		defer preWg.Done()
+		guardErr = a.policyGuard(ctx)
+	}()
+	preWg.Wait()
+	if invErr != nil {
+		return invErr
 	}
 	if inventoryDigest(nodes) != p.Inventory {
 		return errors.New("device inventory changed; create and review a fresh proposal")
@@ -669,11 +686,11 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if p.UserAccess == nil && len(w.state.UserAccess) > 0 {
 		p.Plan = compileUserServices(p.Plan, w.state.UserAccess, nodes, w)
 	}
-	if err = validatePlan(&p.Plan, nodes, w); err != nil {
+	if err := validatePlan(&p.Plan, nodes, w); err != nil {
 		return err
 	}
-	if err = a.policyGuard(ctx); err != nil {
-		return err
+	if guardErr != nil {
+		return guardErr
 	}
 	for _, n := range nodes {
 		if !slices.Contains(p.Plan.Devices, n.ID) {
@@ -684,7 +701,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 				return errors.New("approval ledger device limit reached; deliberate archival is required")
 			}
 			b := make([]byte, 16)
-			if _, err = rand.Read(b); err != nil {
+			if _, err := rand.Read(b); err != nil {
 				return err
 			}
 			expiry := n.Expiry
@@ -703,32 +720,71 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	w.state.Pending = p.ID
 	w.record(who, "application started", p.ID)
-	if err = w.store.write(w.state); err != nil {
+	if err := w.store.write(w.state); err != nil {
 		return err
 	}
-	stage, err := w.compileAccess(w.state.Plan)
-	if err == nil {
-		err = a.putPolicy(ctx, stage)
+	type tagTarget struct {
+		id  string
+		tag string
 	}
-	if err == nil {
-		for _, n := range nodes {
-			if !slices.Contains(p.Plan.Devices, n.ID) {
-				continue
+	var toTag []tagTarget
+	for _, n := range nodes {
+		if !slices.Contains(p.Plan.Devices, n.ID) {
+			continue
+		}
+		r := w.state.Receipts[n.ID]
+		if len(n.Tags) == 1 && n.Tags[0] == r.Tag {
+			continue
+		}
+		toTag = append(toTag, tagTarget{id: n.ID, tag: r.Tag})
+	}
+	var err error
+	if len(toTag) > 0 {
+		var stage string
+		stage, err = w.compileAccess(w.state.Plan)
+		if err == nil {
+			err = a.putPolicy(ctx, stage)
+		}
+		if err == nil {
+			tagCtx, cancelTags := context.WithCancel(ctx)
+			defer cancelTags()
+			sem := make(chan struct{}, maxTagConcurrency)
+			var tagWg sync.WaitGroup
+			var errMu sync.Mutex
+			for _, target := range toTag {
+				if tagCtx.Err() != nil {
+					break
+				}
+				select {
+				case sem <- struct{}{}:
+				case <-tagCtx.Done():
+					continue
+				}
+				tagWg.Add(1)
+				go func(target tagTarget) {
+					defer tagWg.Done()
+					defer func() { <-sem }()
+					if tagErr := a.upstreamContext(tagCtx, "POST", "/api/v1/node/"+target.id+"/tags", map[string][]string{"tags": {target.tag}}, nil); tagErr != nil {
+						errMu.Lock()
+						if err == nil {
+							err = tagErr
+							cancelTags()
+						}
+						errMu.Unlock()
+					}
+				}(target)
 			}
-			r := w.state.Receipts[n.ID]
-			if len(n.Tags) == 1 && n.Tags[0] == r.Tag {
-				continue
-			}
-			if err = a.upstreamContext(ctx, "POST", "/api/v1/node/"+n.ID+"/tags", map[string][]string{"tags": {r.Tag}}, nil); err != nil {
-				break
+			tagWg.Wait()
+			if err == nil && tagCtx.Err() != nil {
+				err = tagCtx.Err()
 			}
 		}
-	}
-	if err == nil {
-		nodes, err = a.approvalInventory(ctx)
-	}
-	if err == nil {
-		err = validatePlan(&p.Plan, nodes, w)
+		if err == nil {
+			nodes, err = a.approvalInventory(ctx)
+		}
+		if err == nil {
+			err = validatePlan(&p.Plan, nodes, w)
+		}
 	}
 	final := ""
 	if err == nil {
@@ -799,13 +855,6 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 	case "/api/workflow/service-save":
 		err = a.saveService(ctx, in.Service, in.Revision, in.Inventory, actor(s))
 	case "/api/workflow/propose", "/api/workflow/service-propose":
-		var userAccess []userServiceAccess
-		if r.URL.Path == "/api/workflow/service-propose" {
-			in.Plan, userAccess, err = a.servicePermissionPlan(ctx, in.Destination, in.Port, in.UserIDs, in.Revision, in.Inventory)
-			if err != nil {
-				break
-			}
-		}
 		if w.state.Blocked != "" {
 			err = errors.New("workflow is blocked; reconcile first")
 			break
@@ -818,6 +867,13 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		if in.Revision != w.state.Revision || in.Inventory != inventoryDigest(nodes) {
 			err = errors.New("inventory or revision changed; refresh before proposing")
 			break
+		}
+		var userAccess []userServiceAccess
+		if r.URL.Path == "/api/workflow/service-propose" {
+			in.Plan, userAccess, err = a.servicePermissionPlan(nodes, in.Destination, in.Port, in.UserIDs)
+			if err != nil {
+				break
+			}
 		}
 		if len(in.Comment) > 512 {
 			err = errors.New("comment exceeds 512 characters")

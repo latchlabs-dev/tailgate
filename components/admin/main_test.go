@@ -17,7 +17,7 @@ import (
 const testLogin = "test-only-administrator-token-32-characters"
 const testKey = "test-only-headscale-key"
 
-func credential(t *testing.T, name, value string) string {
+func credential(t testing.TB, name, value string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), name)
 	if e := os.WriteFile(p, []byte(value), 0600); e != nil {
@@ -46,7 +46,7 @@ func call(a *app, method, path, payload, cookie, csrf, origin, host string) *htt
 	a.handler().ServeHTTP(w, r)
 	return w
 }
-func authorized(t *testing.T, a *app) (string, string) {
+func authorized(t testing.TB, a *app) (string, string) {
 	t.Helper()
 	w := call(a, "POST", "/api/login", `{"token":"`+testLogin+`"}`, "", "", a.o.origin, "127.0.0.1:18100")
 	if w.Code != 200 {
