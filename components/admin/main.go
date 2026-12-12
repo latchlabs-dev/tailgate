@@ -409,6 +409,10 @@ func (a *app) handler() http.Handler {
 				a.workflowRequest(w, r, s)
 				return
 			}
+			if r.Method == "POST" && r.URL.Path == "/api/machines/bulk" {
+				a.bulkMachines(w, r)
+				return
+			}
 			if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/machines/") {
 				a.machine(w, r)
 				return
@@ -769,6 +773,151 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("device_action action=%s id=%s result=success demo=%t", action, id, a.o.demo)
 	respond(w, 200, map[string]bool{"ok": true})
+}
+
+const maxBulkDevices = 50
+
+type bulkDevice struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type bulkResult struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Error string `json:"error,omitempty"`
+}
+
+func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request) {
+	if !a.o.demo && !a.o.writes {
+		fail(w, 403, "Device changes are disabled")
+		return
+	}
+	var in struct {
+		Action  string       `json:"action"`
+		Devices []bulkDevice `json:"devices"`
+	}
+	if !body(w, r, &in) {
+		return
+	}
+	if in.Action != "expire" && in.Action != "delete" {
+		fail(w, 400, "Unknown action")
+		return
+	}
+	if len(in.Devices) == 0 {
+		fail(w, 400, "Select at least one device")
+		return
+	}
+	if len(in.Devices) > maxBulkDevices {
+		fail(w, 400, "Bulk actions are limited to 50 devices at a time")
+		return
+	}
+	seen := make(map[string]struct{}, len(in.Devices))
+	for _, d := range in.Devices {
+		if !idPattern.MatchString(d.ID) {
+			fail(w, 400, "Invalid device")
+			return
+		}
+		if _, dup := seen[d.ID]; dup {
+			fail(w, 400, "Duplicate device in request")
+			return
+		}
+		seen[d.ID] = struct{}{}
+		if d.Name == "" {
+			fail(w, 400, "Device name confirmation is required")
+			return
+		}
+	}
+	if !a.o.demo && a.workflow != nil && !a.o.accessWrites {
+		fail(w, 403, "Access changes are disabled")
+		return
+	}
+
+	succeeded := []bulkResult{}
+	failed := []bulkResult{}
+
+	if a.o.demo {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for _, d := range in.Devices {
+			index := -1
+			var n node
+			for i, v := range a.demo.Nodes {
+				if v.ID == d.ID {
+					index = i
+					n = v
+					break
+				}
+			}
+			if index < 0 {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Device not found"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			name := n.GivenName
+			if name == "" {
+				name = n.Name
+			}
+			if d.Name != name {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Device name confirmation does not match"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			switch in.Action {
+			case "expire":
+				a.demo.Nodes[index].Online = false
+				a.demo.Nodes[index].Expiry = time.Now().UTC().Format(time.RFC3339)
+			case "delete":
+				a.demo.Nodes = append(a.demo.Nodes[:index], a.demo.Nodes[index+1:]...)
+			}
+			succeeded = append(succeeded, bulkResult{ID: d.ID, Name: name})
+			log.Printf("device_action action=%s id=%s result=success demo=%t", in.Action, d.ID, a.o.demo)
+		}
+	} else {
+		for _, d := range in.Devices {
+			var v struct {
+				Node node `json:"node"`
+			}
+			if e := a.upstreamContext(r.Context(), "GET", "/api/v1/node/"+d.ID, nil, &v); e != nil {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: e.Error()})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			n := v.Node
+			name := n.GivenName
+			if name == "" {
+				name = n.Name
+			}
+			if d.Name != name {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Device name confirmation does not match"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			if a.workflow != nil {
+				if err := a.withdrawDevice(r.Context(), d.ID); err != nil {
+					failed = append(failed, bulkResult{ID: d.ID, Name: name, Error: err.Error()})
+					log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+					continue
+				}
+			}
+			path := "/api/v1/node/" + d.ID
+			method := "POST"
+			if in.Action == "expire" {
+				path += "/expire"
+			} else {
+				method = "DELETE"
+			}
+			if e := a.upstreamContext(r.Context(), method, path, nil, nil); e != nil {
+				failed = append(failed, bulkResult{ID: d.ID, Name: name, Error: e.Error()})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			succeeded = append(succeeded, bulkResult{ID: d.ID, Name: name})
+			log.Printf("device_action action=%s id=%s result=success demo=%t", in.Action, d.ID, a.o.demo)
+		}
+	}
+
+	respond(w, 200, map[string]any{"succeeded": succeeded, "failed": failed})
 }
 func demoData() snapshot {
 	now := time.Now().UTC()

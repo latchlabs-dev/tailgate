@@ -350,3 +350,158 @@ func TestHeadscaleAPIKeyRotationAndFailClosed(t *testing.T) {
 		t.Fatal("rotation was not applied, or invalid key reached upstream")
 	}
 }
+
+func TestBulkMachinesValidationAndReadOnly(t *testing.T) {
+	u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("upstream should not be called for invalid/read-only bulk request: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(500)
+	}))
+	defer u.Close()
+
+	// Read-only mode must reject bulk mutations.
+	ro := testApp(t, u.URL, false)
+	roCookie, roCSRF := authorized(t, ro)
+	if w := call(ro, "POST", "/api/machines/bulk", `{"action":"expire","devices":[{"id":"1","name":"dev-1"}]}`, roCookie, roCSRF, ro.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("read-only bulk status %d, want 403", w.Code)
+	}
+
+	// Write mode validation checks.
+	a := testApp(t, u.URL, true)
+	cookie, csrf := authorized(t, a)
+
+	tooMany := make([]bulkDevice, 51)
+	for i := range tooMany {
+		tooMany[i] = bulkDevice{ID: fmt.Sprintf("%d", i+1), Name: fmt.Sprintf("dev-%d", i+1)}
+	}
+	tooManyPayload, _ := json.Marshal(map[string]any{"action": "expire", "devices": tooMany})
+
+	cases := []struct {
+		name   string
+		body   string
+		csrf   string
+		status int
+	}{
+		{"wrong csrf", `{"action":"expire","devices":[{"id":"1","name":"dev-1"}]}`, "wrong-csrf", 403},
+		{"unknown action", `{"action":"rename","devices":[{"id":"1","name":"dev-1"}]}`, csrf, 400},
+		{"empty devices", `{"action":"expire","devices":[]}`, csrf, 400},
+		{"over 50 devices", string(tooManyPayload), csrf, 400},
+		{"invalid device id", `{"action":"delete","devices":[{"id":"abc","name":"dev-1"}]}`, csrf, 400},
+		{"duplicate device id", `{"action":"delete","devices":[{"id":"1","name":"dev-1"},{"id":"1","name":"dev-1"}]}`, csrf, 400},
+		{"missing device name", `{"action":"expire","devices":[{"id":"1","name":""}]}`, csrf, 400},
+		{"unknown field", `{"action":"expire","devices":[{"id":"1","name":"dev-1"}],"extra":true}`, csrf, 400},
+	}
+	for _, tc := range cases {
+		w := call(a, "POST", "/api/machines/bulk", tc.body, cookie, tc.csrf, a.o.origin, "127.0.0.1:18100")
+		if w.Code != tc.status {
+			t.Fatalf("%s: status %d, want %d (body: %s)", tc.name, w.Code, tc.status, w.Body.String())
+		}
+	}
+}
+
+func TestBulkMachinesMismatchedNameAndPartialFailure(t *testing.T) {
+	var actions []string
+	u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/node/1":
+			_, _ = io.WriteString(w, `{"node":{"id":"1","givenName":"alpha"}}`)
+		case r.Method == "GET" && r.URL.Path == "/api/v1/node/2":
+			_, _ = io.WriteString(w, `{"node":{"id":"2","givenName":"beta-actual"}}`)
+		case r.Method == "GET" && r.URL.Path == "/api/v1/node/3":
+			_, _ = io.WriteString(w, `{"node":{"id":"3","givenName":"gamma"}}`)
+		case r.Method == "GET" && r.URL.Path == "/api/v1/node/4":
+			_, _ = io.WriteString(w, `{"node":{"id":"4","givenName":"delta"}}`)
+		case r.Method == "POST" && r.URL.Path == "/api/v1/node/3/expire":
+			actions = append(actions, r.Method+" "+r.URL.Path)
+			w.WriteHeader(500)
+			_, _ = io.WriteString(w, `{"error":"boom"}`)
+		default:
+			actions = append(actions, r.Method+" "+r.URL.Path)
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	defer u.Close()
+
+	a := testApp(t, u.URL, true)
+	cookie, csrf := authorized(t, a)
+	payload := `{"action":"expire","devices":[{"id":"1","name":"alpha"},{"id":"2","name":"beta-wrong"},{"id":"3","name":"gamma"},{"id":"4","name":"delta"}]}`
+	w := call(a, "POST", "/api/machines/bulk", payload, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("bulk expire status %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Succeeded []bulkResult `json:"succeeded"`
+		Failed    []bulkResult `json:"failed"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Succeeded) != 2 || resp.Succeeded[0].ID != "1" || resp.Succeeded[1].ID != "4" {
+		t.Fatalf("unexpected succeeded: %+v", resp.Succeeded)
+	}
+	if len(resp.Failed) != 2 || resp.Failed[0].ID != "2" || !strings.Contains(resp.Failed[0].Error, "does not match") || resp.Failed[1].ID != "3" || !strings.Contains(resp.Failed[1].Error, "500") {
+		t.Fatalf("unexpected failed: %+v", resp.Failed)
+	}
+	if strings.Join(actions, "|") != "POST /api/v1/node/1/expire|POST /api/v1/node/3/expire|POST /api/v1/node/4/expire" {
+		t.Fatalf("unexpected upstream actions: %v", actions)
+	}
+}
+
+func TestBulkMachinesWorkflowWithdrawal(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.mutations = nil
+
+	// When workflow is active but accessWrites is false, bulk mutations must be rejected.
+	f.a.o.accessWrites = false
+	if w := call(f.a, "POST", "/api/machines/bulk", `{"action":"delete","devices":[{"id":"1","name":"device-1"}]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("expected 403 when accessWrites is disabled, got %d", w.Code)
+	}
+
+	// Re-enable accessWrites and bulk delete both approved devices.
+	f.a.o.accessWrites = true
+	w := call(f.a, "POST", "/api/machines/bulk", `{"action":"delete","devices":[{"id":"1","name":"device-1"},{"id":"2","name":"device-2"}]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("bulk delete status %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Succeeded []bulkResult `json:"succeeded"`
+		Failed    []bulkResult `json:"failed"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Succeeded) != 2 || len(resp.Failed) != 0 {
+		t.Fatalf("unexpected workflow bulk result: %+v / %+v", resp.Succeeded, resp.Failed)
+	}
+	// Policy withdrawal must happen before each device deletion.
+	if strings.Join(f.mutations, ",") != "policy,delete:1,policy,delete:2" {
+		t.Fatalf("unexpected workflow mutation order: %v", f.mutations)
+	}
+	var p compiledPolicy
+	_ = json.Unmarshal([]byte(f.policy), &p)
+	if len(p.Grants) != 0 {
+		t.Fatalf("expected all grants withdrawn, got %+v", p.Grants)
+	}
+}
+
+func TestBulkMachinesDemoMode(t *testing.T) {
+	a, err := newApp(options{listen: "127.0.0.1:18100", origin: "http://127.0.0.1:18100", demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := call(a, "POST", "/api/machines/bulk", `{"action":"delete","devices":[{"id":"3","name":"design-desktop"},{"id":"6","name":"wrong-name"}]}`, "", "local-demo", a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("demo bulk delete status %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Succeeded []bulkResult `json:"succeeded"`
+		Failed    []bulkResult `json:"failed"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Succeeded) != 1 || resp.Succeeded[0].ID != "3" || len(resp.Failed) != 1 || resp.Failed[0].ID != "6" {
+		t.Fatalf("unexpected demo bulk result: %+v / %+v", resp.Succeeded, resp.Failed)
+	}
+}
+
