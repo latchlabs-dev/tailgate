@@ -1022,3 +1022,253 @@ test("skip link stays hidden on login and focuses main without changing the acti
   await h.run("showLogin()");
   assertSignedOut(h);
 });
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("dataTable() renders semantic table headers with scope='col' and sr-only labels", () => {
+  const h = harness();
+  const table = h.run(`dataTable(
+    ["Name", { label: "Owner", class: "owner-col" }, { label: "Actions", srOnly: true }],
+    [el("tr", {}, el("td", {}, "app"), el("td", {}, "alice"), el("td", {}, "Edit"))],
+  )`);
+  assert.equal(table.tagName, "table");
+  assert.ok(table.querySelector("thead"));
+  assert.ok(table.querySelector("tbody"));
+  const headers = table.querySelectorAll("thead th");
+  assert.equal(headers.length, 3);
+  for (const th of headers) {
+    assert.equal(th.attributes.get("scope"), "col");
+    assert.ok(th.textContent.trim().length > 0);
+  }
+  assert.equal(headers[0].textContent, "Name");
+  assert.equal(headers[1].className, "owner-col");
+  assert.equal(headers[1].textContent, "Owner");
+  const srOnly = headers[2].querySelector("span.sr-only");
+  assert.ok(srOnly);
+  assert.equal(srOnly.textContent, "Actions");
+  assert.equal(table.querySelectorAll("tbody tr").length, 1);
+});
+
+test("liveStatus() debounces input updates, announces immediately on change, and cancels timers on sign-out and re-render", async () => {
+  const h = await signedIn();
+  const hidden = h.run(`liveStatus({ srOnly: true, debounceMs: 40 })`);
+  assert.equal(hidden.element.className, "sr-only");
+  assert.equal(hidden.element.attributes.get("role"), "status");
+  assert.equal(hidden.element.attributes.get("aria-live"), "polite");
+  assert.equal(hidden.element.attributes.get("aria-atomic"), "true");
+  assert.equal(hidden.element.textContent, "");
+
+  // Debounced calls coalesce to the latest text after the debounce window.
+  hidden.announce("First", { debounce: true });
+  hidden.announce("Second", { debounce: true });
+  assert.equal(hidden.element.textContent, "");
+  await wait(70);
+  assert.equal(hidden.element.textContent, "Second");
+
+  // Immediate announcement updates synchronously.
+  hidden.announce("Immediate", { debounce: false });
+  assert.equal(hidden.element.textContent, "Immediate");
+
+  // Pending timer is cancelled on view re-render.
+  hidden.announce("Stale after render", { debounce: true });
+  h.run('location.hash = "#settings"; render();');
+  await wait(70);
+  assert.equal(hidden.element.textContent, "Immediate");
+
+  // Pending timer is cancelled on clearProtectedState().
+  hidden.announce("Stale after sign-out", { debounce: true });
+  h.run("clearProtectedState();");
+  await wait(70);
+  assert.equal(hidden.element.textContent, "Immediate");
+});
+
+test("machines(), users(), and dns() tables render scope='col' and non-empty headers", async () => {
+  const h = await signedIn();
+
+  // Machines table
+  h.run('location.hash = "#machines"; render();');
+  const machineHeaders = h.element("main").querySelectorAll("table thead th");
+  assert.equal(machineHeaders.length, 5);
+  assert.deepEqual(
+    machineHeaders.map((th) => th.textContent),
+    ["Machine", "Address", "Managed by", "Last seen", "Actions"],
+  );
+  for (const th of machineHeaders) {
+    assert.equal(th.attributes.get("scope"), "col");
+  }
+  const actionsSr = machineHeaders[4].querySelector("span.sr-only");
+  assert.ok(actionsSr);
+  assert.equal(actionsSr.textContent, "Actions");
+
+  // Users table (workflow mode: 5 columns)
+  h.run(`data.workflow = ${JSON.stringify(directoryFixture)}; location.hash = "#users"; render();`);
+  const workflowUserHeaders = h.element("main").querySelectorAll("table thead th");
+  assert.equal(workflowUserHeaders.length, 5);
+  assert.deepEqual(
+    workflowUserHeaders.map((th) => th.textContent),
+    ["User", "Status", "Devices", "Service permissions", "Actions"],
+  );
+  for (const th of workflowUserHeaders) {
+    assert.equal(th.attributes.get("scope"), "col");
+  }
+  assert.equal(workflowUserHeaders[4].className, "actions-col");
+
+  // Users table (non-workflow mode: 3 columns)
+  h.run('data.workflow = null; location.hash = "#users"; render();');
+  const basicUserHeaders = h.element("main").querySelectorAll("table thead th");
+  assert.equal(basicUserHeaders.length, 3);
+  assert.deepEqual(
+    basicUserHeaders.map((th) => th.textContent),
+    ["User", "Devices", "Service permissions"],
+  );
+  for (const th of basicUserHeaders) {
+    assert.equal(th.attributes.get("scope"), "col");
+  }
+
+  // DNS table
+  h.run(`data.settings.records = [{ name: "app.mesh.example.com", type: "A", value: "100.64.0.10" }]; location.hash = "#dns"; render();`);
+  const dnsHeaders = h.element("main").querySelectorAll("table thead th");
+  assert.equal(dnsHeaders.length, 3);
+  assert.deepEqual(
+    dnsHeaders.map((th) => th.textContent),
+    ["Name", "Type", "Address"],
+  );
+  for (const th of dnsHeaders) {
+    assert.equal(th.attributes.get("scope"), "col");
+  }
+});
+
+test("machines() and users() counts expose persistent live status and preserve focus during filtering", async () => {
+  const h = await signedIn();
+  h.run(`data.nodes = [
+    { id: "1", name: "alpha-mac", givenName: "alpha-mac", ipAddresses: ["100.64.0.2"], online: true, user: { id: "1", name: "Alice", email: "alice@example.com" }, tags: [], approvedRoutes: [] },
+    { id: "2", name: "beta-linux", givenName: "beta-linux", ipAddresses: ["100.64.0.3"], online: false, user: { id: "2", name: "Bob", email: "bob@example.com" }, tags: [], approvedRoutes: [] },
+  ]; data.users = [
+    { id: "1", name: "Alice", email: "alice@example.com" },
+    { id: "2", name: "Bob", email: "bob@example.com" },
+  ]; location.hash = "#machines"; render();`);
+
+  const mCounts = h.element("main").querySelector(".counts");
+  assert.equal(mCounts.attributes.get("role"), "status");
+  assert.equal(mCounts.attributes.get("aria-live"), "polite");
+  assert.equal(mCounts.attributes.get("aria-atomic"), "true");
+  const mLive = mCounts.querySelector(".sr-only");
+  assert.equal(mLive.textContent, "2 devices, 1 connected");
+
+  const mSearch = h.element("main").querySelector('input[type="search"]');
+  mSearch.focus();
+  mSearch.value = "alpha";
+  await mSearch.dispatch("input");
+  assert.equal(h.document.activeElement, mSearch);
+  assert.equal(mLive.textContent, "2 devices, 1 connected", "input announcement is debounced");
+  await wait(280);
+  assert.equal(mLive.textContent, "1 device, 1 connected");
+  assert.equal(h.element("main").querySelector(".counts"), mCounts, "counts container remains mounted");
+
+  const mState = h.element("main").querySelectorAll("select").find((s) => s.attributes.get("aria-label") === "Connection status");
+  mSearch.value = "";
+  await mSearch.dispatch("input");
+  mState.focus();
+  mState.value = "offline";
+  await mState.dispatch("change");
+  assert.equal(h.document.activeElement, mState);
+  assert.equal(mLive.textContent, "1 device, 1 connected", "dropdown change announces immediately");
+
+  // Users live status
+  h.run(`data.workflow = ${JSON.stringify(directoryFixture)}; location.hash = "#users"; render();`);
+  const uCounts = h.element("main").querySelector(".counts");
+  assert.equal(uCounts.attributes.get("role"), "status");
+  assert.equal(uCounts.attributes.get("aria-live"), "polite");
+  assert.equal(uCounts.attributes.get("aria-atomic"), "true");
+  const uLive = uCounts.querySelector(".sr-only");
+
+  const uSearch = h.element("main").querySelector('input[type="search"]');
+  uSearch.focus();
+  uSearch.value = "satellite";
+  await uSearch.dispatch("input");
+  assert.equal(h.document.activeElement, uSearch);
+  assert.match(uLive.textContent, /3 users/, "users input announcement is debounced");
+  await wait(280);
+  assert.equal(uLive.textContent, "1 user · 1 approved");
+
+  const uSelect = h.element("main").querySelectorAll("select").find((s) => s.attributes.get("aria-label") === "Filter by status");
+  uSearch.value = "";
+  await uSearch.dispatch("input");
+  uSelect.focus();
+  uSelect.value = "revoked";
+  await uSelect.dispatch("change");
+  assert.equal(h.document.activeElement, uSelect);
+  assert.equal(uLive.textContent, "1 user · 1 revoked");
+
+  // Pending debounce timer cleared on sign-out
+  uSearch.value = "elena";
+  await uSearch.dispatch("input");
+  h.run("clearProtectedState();");
+  await wait(280);
+  assert.equal(uLive.textContent, "1 user · 1 revoked", "sign-out cancels pending live-status timer");
+});
+
+test("approvals() reviewed requests announce filter and toggle changes via mounted sr-only status region", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow = ${JSON.stringify(directoryFixture)}; location.hash = "#access"; render();`);
+
+  const status = h.element("main").querySelector(".sr-only[role='status']");
+  assert.ok(status, "mounted sr-only status region exists");
+  assert.equal(status.attributes.get("aria-live"), "polite");
+  assert.equal(status.attributes.get("aria-atomic"), "true");
+  assert.equal(status.textContent, "", "silent on initial render");
+
+  const showAll = h.element("main").querySelectorAll("button").find((b) => b.textContent.startsWith("Show all"));
+  await showAll.dispatch("click");
+  assert.equal(status.textContent, "21 reviewed requests shown.");
+
+  const showFewer = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Show fewer");
+  await showFewer.dispatch("click");
+  assert.equal(status.textContent, "Showing 5 of 21 reviewed requests.");
+
+  const reqSearch = h.element("main").querySelectorAll("input").find((i) => i.attributes.get("aria-label") === "Search reviewed company requests");
+  reqSearch.focus();
+  reqSearch.value = "elena.vance";
+  await reqSearch.dispatch("input");
+  assert.equal(h.document.activeElement, reqSearch);
+  assert.equal(status.textContent, "Showing 5 of 21 reviewed requests.", "search announcement is debounced");
+  await wait(280);
+  assert.equal(status.textContent, "1 reviewed request shown.");
+
+  reqSearch.value = "no-such-person";
+  await reqSearch.dispatch("input");
+  await wait(280);
+  assert.equal(status.textContent, "No matching reviewed requests.");
+  assert.equal(h.element("main").querySelector(".sr-only[role='status']"), status, "status element remains mounted");
+});
+
+test("addDevice() labels platform group and announces platform selection via mounted sr-only status", async () => {
+  const h = await signedIn();
+  h.run(`data.settings.controlURL = "https://control.example.com"; location.hash = "#machines"; render(); addDevice();`);
+
+  const modal = h.element("modal");
+  const platforms = modal.querySelector(".platforms");
+  assert.equal(platforms.attributes.get("role"), "group");
+  assert.equal(platforms.attributes.get("aria-label"), "Platform");
+
+  const status = modal.querySelector(".sr-only[role='status']");
+  assert.ok(status, "mounted sr-only status region exists in addDevice dialog");
+  assert.equal(status.attributes.get("aria-live"), "polite");
+  assert.equal(status.attributes.get("aria-atomic"), "true");
+  assert.equal(status.textContent, "", "silent on initial open");
+
+  const windowsBtn = platforms.querySelectorAll("button").find((b) => b.textContent === "Windows");
+  const linuxBtn = platforms.querySelectorAll("button").find((b) => b.textContent === "Linux");
+  windowsBtn.focus();
+  await windowsBtn.dispatch("click");
+  assert.equal(h.document.activeElement, windowsBtn);
+  assert.equal(windowsBtn.attributes.get("aria-pressed"), "true");
+  assert.match(status.textContent, /Windows selected\..*Install the standard Tailscale client/);
+
+  linuxBtn.focus();
+  await linuxBtn.dispatch("click");
+  assert.equal(h.document.activeElement, linuxBtn);
+  assert.equal(linuxBtn.attributes.get("aria-pressed"), "true");
+  assert.match(status.textContent, /Linux selected\..*Install the standard Tailscale client/);
+});
+
