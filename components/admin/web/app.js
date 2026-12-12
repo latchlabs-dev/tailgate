@@ -7,6 +7,10 @@ let data = null,
   query = "",
   filter = "all",
   owner = "all",
+  osFilter = "all",
+  approvalFilter = "all",
+  sortBy = "name",
+  sortDir = "asc",
   userQuery = "",
   userStatus = "all",
   requestQuery = "",
@@ -113,6 +117,10 @@ function clearProtectedState() {
   query = "";
   filter = "all";
   owner = "all";
+  osFilter = "all";
+  approvalFilter = "all";
+  sortBy = "name";
+  sortDir = "asc";
   userQuery = "";
   userStatus = "all";
   requestQuery = "";
@@ -206,13 +214,276 @@ function heading(title, subtitle, action) {
     action || null,
   );
 }
-function badges(n) {
+const isSubnetRouter = (n) =>
+  (n.approvedRoutes || []).some((r) => r !== "0.0.0.0/0" && r !== "::/0");
+function deviceApproval(n, approvalById) {
+  if (!data?.workflow) return null;
+  const wf = approvalById
+    ? approvalById.get(n.id)
+    : (data.workflow.devices || []).find((d) => d.id === n.id);
+  if (!wf) return null;
+  if (wf.approved)
+    return {
+      status: "approved",
+      label: "Approved",
+      badgeClass: "badge green",
+      reason: wf.reason || "",
+    };
+  if (wf.eligible)
+    return {
+      status: "pending",
+      label: "Pending approval",
+      badgeClass: "badge pending",
+      reason: wf.reason || "",
+    };
+  return {
+    status: "ineligible",
+    label: "Ineligible",
+    badgeClass: "badge muted",
+    reason: wf.reason || "",
+  };
+}
+const MACHINE_QUALIFIERS = new Set([
+  "os",
+  "tag",
+  "owner",
+  "status",
+  "property",
+  "approval",
+  "version",
+]);
+function parseMachineQuery(raw) {
+  const qualifiers = [];
+  const terms = [];
+  const input = String(raw || "").trim();
+  let i = 0;
+  while (i < input.length) {
+    while (i < input.length && /\s/.test(input[i])) i++;
+    if (i >= input.length) break;
+    const startsWithQuote = input[i] === '"';
+    let token = "";
+    let inQuote = false;
+    while (i < input.length) {
+      const ch = input[i];
+      if (ch === '"') {
+        inQuote = !inQuote;
+        i++;
+      } else if (!inQuote && /\s/.test(ch)) {
+        break;
+      } else {
+        token += ch;
+        i++;
+      }
+    }
+    if (!token) continue;
+    const colon = token.indexOf(":");
+    if (!startsWithQuote && colon > 0) {
+      const key = token.slice(0, colon).toLowerCase();
+      const value = token.slice(colon + 1).toLowerCase();
+      if (MACHINE_QUALIFIERS.has(key) && value) {
+        qualifiers.push({ key, value });
+        continue;
+      }
+    }
+    terms.push(token.toLowerCase());
+  }
+  return { qualifiers, terms };
+}
+function matchesMachineQualifier(n, { key, value }, approval) {
+  switch (key) {
+    case "os":
+      return [n.os, n.osVersion]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase()
+        .includes(value);
+    case "tag": {
+      const want = value.startsWith("tag:") ? value : "tag:" + value;
+      return (n.tags || []).some((t) => {
+        const lower = t.toLowerCase();
+        return lower === value || lower === want || lower.includes(value);
+      });
+    }
+    case "owner":
+      return [
+        n.user?.displayName,
+        n.user?.name,
+        n.user?.email,
+        n.tags?.length ? "tagged device" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase()
+        .includes(value);
+    case "status":
+      if (value === "online" || value === "connected")
+        return Boolean(n.online && !expired(n));
+      if (
+        value === "offline" ||
+        value === "disconnected" ||
+        value === "not-connected"
+      )
+        return !n.online;
+      if (value === "expired") return expired(n);
+      return false;
+    case "property": {
+      const prop = value.replace(/\s+/g, "-");
+      if (prop === "exit" || prop === "exit-node" || prop === "exitnode")
+        return isExit(n);
+      if (
+        prop === "subnet" ||
+        prop === "subnet-router" ||
+        prop === "subnetrouter" ||
+        prop === "routes"
+      )
+        return isSubnetRouter(n);
+      if (
+        prop === "no-expiry" ||
+        prop === "noexpiry" ||
+        prop === "expiry-disabled"
+      )
+        return noExpiry(n);
+      if (prop === "expired") return expired(n);
+      if (prop === "tagged" || prop === "tag")
+        return (n.tags || []).length > 0;
+      return false;
+    }
+    case "approval":
+      if (!data?.workflow || !approval) return false;
+      if (value === "approved") return approval.status === "approved";
+      if (
+        value === "pending" ||
+        value === "pending-approval" ||
+        value === "pending approval"
+      )
+        return approval.status === "pending";
+      if (value === "ineligible") return approval.status === "ineligible";
+      return false;
+    case "version":
+      return (n.version || "").toLowerCase().includes(value);
+    default:
+      return false;
+  }
+}
+function matchesMachineQuery(n, parsed, approval) {
+  for (const q of parsed.qualifiers) {
+    if (!matchesMachineQualifier(n, q, approval)) return false;
+  }
+  if (!parsed.terms.length) return true;
+  const haystack = [
+    deviceName(n),
+    n.name,
+    n.model,
+    n.os,
+    n.osVersion,
+    n.architecture,
+    n.version,
+    ...(n.ipAddresses || []),
+    n.user?.displayName,
+    n.user?.email,
+    n.user?.name,
+    ...(n.tags || []),
+    approval?.label,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return parsed.terms.every((term) => haystack.includes(term));
+}
+function parseIPSortKey(n) {
+  const ip = (n.ipAddresses || [])[0];
+  if (!ip) return null;
+  const parts = ip.split(".");
+  if (
+    parts.length === 4 &&
+    parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)
+  ) {
+    return {
+      family: 4,
+      value:
+        ((Number(parts[0]) * 256 + Number(parts[1])) * 256 + Number(parts[2])) *
+          256 +
+        Number(parts[3]),
+    };
+  }
+  return { family: 6, value: ip.toLowerCase() };
+}
+function lastSeenSortKey(n) {
+  if (n.online && !expired(n)) return Number.MAX_SAFE_INTEGER;
+  if (!n.lastSeen || n.lastSeen.startsWith("0001-")) return null;
+  const ts = Date.parse(n.lastSeen);
+  if (Number.isNaN(ts) || new Date(ts).getFullYear() < 2000) return null;
+  return ts;
+}
+function machineOwnerLabel(n) {
+  if (n.tags?.length) return "Tagged device";
+  return n.user?.displayName || n.user?.name || n.user?.email || "";
+}
+function sortMachines(nodes) {
+  const dir = sortDir === "desc" ? -1 : 1;
+  const compareNames = (a, b) =>
+    deviceName(a).localeCompare(deviceName(b), undefined, {
+      numeric: true,
+      sensitivity: "base",
+    }) || String(a.id || "").localeCompare(String(b.id || ""));
+  return [...nodes].sort((a, b) => {
+    if (sortBy === "name") return dir * compareNames(a, b);
+    if (sortBy === "address") {
+      const ka = parseIPSortKey(a),
+        kb = parseIPSortKey(b);
+      if (!ka && !kb) return compareNames(a, b);
+      if (!ka) return 1;
+      if (!kb) return -1;
+      if (ka.family !== kb.family) return dir * (ka.family - kb.family);
+      const cmp =
+        ka.family === 4
+          ? ka.value - kb.value
+          : ka.value.localeCompare(kb.value);
+      return cmp !== 0 ? dir * cmp : compareNames(a, b);
+    }
+    if (sortBy === "owner") {
+      const oa = machineOwnerLabel(a),
+        ob = machineOwnerLabel(b);
+      if (!oa && !ob) return compareNames(a, b);
+      if (!oa) return 1;
+      if (!ob) return -1;
+      const cmp = oa.localeCompare(ob, undefined, {
+        numeric: true,
+        sensitivity: "base",
+      });
+      return cmp !== 0 ? dir * cmp : compareNames(a, b);
+    }
+    if (sortBy === "lastSeen") {
+      const ta = lastSeenSortKey(a),
+        tb = lastSeenSortKey(b);
+      if (ta === null && tb === null) return compareNames(a, b);
+      if (ta === null) return 1;
+      if (tb === null) return -1;
+      const cmp = ta - tb;
+      return cmp !== 0 ? dir * cmp : compareNames(a, b);
+    }
+    return compareNames(a, b);
+  });
+}
+function badges(n, approvalById) {
   const values = (n.tags || []).map((t) =>
     el("span", { class: "badge purple" }, t),
   );
   if (isExit(n)) values.push(el("span", { class: "badge blue" }, "Exit node"));
-  if ((n.approvedRoutes || []).some((r) => r !== "0.0.0.0/0" && r !== "::/0"))
+  if (isSubnetRouter(n))
     values.push(el("span", { class: "badge blue" }, "Subnet router"));
+  const approval = deviceApproval(n, approvalById);
+  if (approval)
+    values.push(
+      el(
+        "span",
+        {
+          class: approval.badgeClass,
+          ...(approval.reason ? { title: approval.reason } : {}),
+        },
+        approval.label,
+      ),
+    );
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
   if (expired(n)) values.push(el("span", { class: "badge" }, "Expired"));
   return values.length ? el("div", { class: "badges" }, values) : null;
@@ -339,6 +610,7 @@ function actions(n) {
   return details;
 }
 function showDevice(n, returnFocusTarget) {
+  const approval = deviceApproval(n);
   const rows = [
     ["Address", (n.ipAddresses || []).join("\n") || "Not reported"],
     [
@@ -348,6 +620,16 @@ function showDevice(n, returnFocusTarget) {
         : "Not available",
     ],
     ["Owner", n.user.email || n.user.name || "Tagged device"],
+    ...(approval
+      ? [
+          [
+            "Approval",
+            approval.reason
+              ? `${approval.label} (${approval.reason})`
+              : approval.label,
+          ],
+        ]
+      : []),
     ["Reported hostname", n.name || "Not reported"],
     ["Model", n.model || "Not reported"],
     ["Operating system", [n.os, n.osVersion].filter(Boolean).join(" ") || "Not reported"],
@@ -520,9 +802,12 @@ function machines() {
       el("p", {class: "empty-note"}, data.workflow?.blocked && !data.workflow.denial_verified ? "Access enforcement is unverified. Review access before relying on this network." : data.workflow ? "Devices of approved company members receive their assigned access after enrollment." : "Access is governed by your network policy.")));
     return section;
   }
+  const approvalById = new Map(
+    (data.workflow?.devices || []).map((d) => [d.id, d]),
+  );
   const search = el("input", {
     type: "search",
-    placeholder: "Search devices, models, OS, owners…",
+    placeholder: "Search machines, IPs, tags, or os:macos…",
     "aria-label": "Search machines",
     maxlength: 200,
     value: query,
@@ -546,28 +831,81 @@ function machines() {
       el("option", { value: u.id }, u.displayName || u.email || u.name),
     );
   ownerSelect.value = owner;
+  const osValues = [
+    ...new Set(data.nodes.map((n) => n.os).filter(Boolean)),
+  ].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  if (osFilter !== "all" && !osValues.includes(osFilter))
+    osValues.push(osFilter);
+  const osSelect = el(
+    "select",
+    { "aria-label": "Operating system" },
+    el("option", { value: "all" }, "All OS"),
+  );
+  for (const v of osValues) osSelect.append(el("option", { value: v }, v));
+  osSelect.value = osFilter;
+  let approvalSelect = null;
+  if (data.workflow) {
+    approvalSelect = el("select", { "aria-label": "Approval status" });
+    for (const [v, t] of [
+      ["all", "All approvals"],
+      ["approved", "Approved"],
+      ["pending", "Pending approval"],
+      ["ineligible", "Ineligible"],
+    ])
+      approvalSelect.append(el("option", { value: v }, t));
+    approvalSelect.value = approvalFilter;
+  }
+  const hasActiveFilters = () =>
+    Boolean(
+      query.trim() ||
+        filter !== "all" ||
+        owner !== "all" ||
+        osFilter !== "all" ||
+        (data.workflow && approvalFilter !== "all"),
+    );
+  const resetFilters = () => {
+    query = "";
+    filter = "all";
+    owner = "all";
+    osFilter = "all";
+    approvalFilter = "all";
+    search.value = "";
+    state.value = "all";
+    ownerSelect.value = "all";
+    osSelect.value = "all";
+    if (approvalSelect) approvalSelect.value = "all";
+    fill();
+    search.focus();
+  };
+  const clearBtn = button("Clear filters", "secondary clear-filters", resetFilters);
   const counts = el("div", { class: "counts" }),
     list = el("div", { class: "table-scroll" });
-  const fill = () => {
-    const matching = data.nodes.filter(
-      (n) =>
-        [
-          deviceName(n),
-          n.name, n.model, n.os, n.osVersion, n.architecture, n.version,
-          ...(n.ipAddresses || []),
-          n.user?.email,
-          n.user?.name,
-          ...(n.tags || []),
-        ]
-          .join(" ")
-          .toLowerCase()
-          .includes(query.toLowerCase()) &&
-        (owner === "all" || n.user.id === owner) &&
-        (filter === "all" ||
-          (filter === "online" && n.online && !expired(n)) ||
-          (filter === "offline" && !n.online) ||
-          (filter === "expired" && expired(n))),
+  const columns = [
+    { key: "name", label: "Machine" },
+    { key: "address", label: "Address" },
+    { key: "owner", label: "Managed by", cls: "owner-col" },
+    { key: "lastSeen", label: "Last seen" },
+  ];
+  const fill = (focusSortKey = null) => {
+    const parsed = parseMachineQuery(query);
+    const matching = sortMachines(
+      data.nodes.filter((n) => {
+        const approval = deviceApproval(n, approvalById);
+        return (
+          matchesMachineQuery(n, parsed, approval) &&
+          (owner === "all" || n.user?.id === owner) &&
+          (osFilter === "all" || (n.os || "") === osFilter) &&
+          (!data.workflow ||
+            approvalFilter === "all" ||
+            approval?.status === approvalFilter) &&
+          (filter === "all" ||
+            (filter === "online" && n.online && !expired(n)) ||
+            (filter === "offline" && !n.online) ||
+            (filter === "expired" && expired(n)))
+        );
+      }),
     );
+    clearBtn.hidden = !hasActiveFilters();
     counts.replaceChildren(
       `${matching.length} ${matching.length === 1 ? "device" : "devices"}`,
       el(
@@ -597,25 +935,56 @@ function machines() {
               ? "Try another search or clear the filters."
               : "Connect your first device to see it here.",
           ),
+          data.nodes.length && hasActiveFilters()
+            ? button("Clear filters", "secondary empty-reset", resetFilters)
+            : null,
         ),
       );
       return;
     }
+    const headerCells = columns.map((col) => {
+      const active = sortBy === col.key;
+      const ariaSort = active
+        ? sortDir === "asc"
+          ? "ascending"
+          : "descending"
+        : "none";
+      const arrow = active ? (sortDir === "asc" ? "↑" : "↓") : "⇅";
+      const sortBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "sort-btn" + (active ? " active" : ""),
+          "data-sort": col.key,
+          onclick: () => {
+            if (sortBy === col.key) sortDir = sortDir === "asc" ? "desc" : "asc";
+            else {
+              sortBy = col.key;
+              sortDir = "asc";
+            }
+            fill(col.key);
+          },
+        },
+        col.label,
+        el("span", { class: "sort-indicator", "aria-hidden": "true" }, arrow),
+      );
+      return el(
+        "th",
+        {
+          scope: "col",
+          "aria-sort": ariaSort,
+          ...(col.cls ? { class: col.cls } : {}),
+        },
+        sortBtn,
+      );
+    });
     const table = el(
       "table",
       {},
       el(
         "thead",
         {},
-        el(
-          "tr",
-          {},
-          el("th", {}, "Machine"),
-          el("th", {}, "Address"),
-          el("th", { class: "owner-col" }, "Managed by"),
-          el("th", {}, "Last seen"),
-          el("th", {}, ""),
-        ),
+        el("tr", {}, ...headerCells, el("th", { scope: "col" }, "")),
       ),
     );
     const body = el("tbody");
@@ -642,7 +1011,7 @@ function machines() {
                   { class: "secondary-text" },
                   devicePlatform(n),
                 ),
-                badges(n),
+                badges(n, approvalById),
               ),
             ),
           ),
@@ -687,6 +1056,8 @@ function machines() {
       );
     table.append(body);
     list.append(table);
+    if (focusSortKey)
+      table.querySelector(`.sort-btn[data-sort="${focusSortKey}"]`)?.focus();
   };
   search.addEventListener("input", () => {
     query = search.value;
@@ -700,6 +1071,15 @@ function machines() {
     owner = ownerSelect.value;
     fill();
   });
+  osSelect.addEventListener("change", () => {
+    osFilter = osSelect.value;
+    fill();
+  });
+  if (approvalSelect)
+    approvalSelect.addEventListener("change", () => {
+      approvalFilter = approvalSelect.value;
+      fill();
+    });
   fill();
   section.append(
     el(
@@ -713,6 +1093,9 @@ function machines() {
       ),
       state,
       ownerSelect,
+      osSelect,
+      approvalSelect,
+      clearBtn,
       button("↻ Refresh", "secondary refresh", refresh),
     ),
     counts,
