@@ -2,11 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -132,4 +136,466 @@ func TestBridgeAuditBudgetDoesNotInterruptService(t *testing.T) {
 	if r := gatewayRead(a, "test-gateway", bridgeTestToken); r.Code != 200 {
 		t.Fatal("audit growth blocked readers")
 	}
+}
+
+func TestBridgeReadersDoNotStallBehindSlowWrite(t *testing.T) {
+	a, cookie, csrf, _ := bridgeFixture(t)
+	writeStarted := make(chan struct{})
+	releaseWrite := make(chan struct{})
+	a.bridge.persist = func(next bridgeState) error {
+		close(writeStarted)
+		<-releaseWrite
+		return a.bridge.store.write(next)
+	}
+
+	writeDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		payload := `{"id":"test-gateway","revision":1,"enabled":true,"allowed_users":["alice@example.com"]}`
+		writeDone <- call(a, "POST", "/api/bridge-config", payload, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+	}()
+
+	select {
+	case <-writeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not reach persistence")
+	}
+
+	readDone := make(chan error, 1)
+	go func() {
+		gw := gatewayRead(a, "test-gateway", bridgeTestToken)
+		if gw.Code != 200 {
+			readDone <- fmt.Errorf("gatewayConfig status=%d body=%s", gw.Code, gw.Body.String())
+			return
+		}
+		var gwResp struct {
+			Revision     uint64   `json:"revision"`
+			Enabled      bool     `json:"enabled"`
+			AllowedUsers []string `json:"allowed_users"`
+		}
+		if err := json.Unmarshal(gw.Body.Bytes(), &gwResp); err != nil {
+			readDone <- err
+			return
+		}
+		if gwResp.Revision != 1 || gwResp.Enabled || len(gwResp.AllowedUsers) != 0 {
+			readDone <- fmt.Errorf("gatewayConfig observed uncommitted state: %+v", gwResp)
+			return
+		}
+
+		cfg := call(a, "GET", "/api/bridge-config", "", cookie, "", "", "127.0.0.1:18100")
+		if cfg.Code != 200 {
+			readDone <- fmt.Errorf("GET /api/bridge-config status=%d", cfg.Code)
+			return
+		}
+		var cfgResp struct {
+			Revision uint64 `json:"revision"`
+		}
+		if err := json.Unmarshal(cfg.Body.Bytes(), &cfgResp); err != nil {
+			readDone <- err
+			return
+		}
+		if cfgResp.Revision != 1 {
+			readDone <- fmt.Errorf("GET /api/bridge-config observed uncommitted revision %d", cfgResp.Revision)
+			return
+		}
+
+		snap := a.bridgeSnapshot()
+		var snapResp struct {
+			Revision uint64 `json:"revision"`
+		}
+		if err := json.Unmarshal(snap, &snapResp); err != nil {
+			readDone <- err
+			return
+		}
+		if snapResp.Revision != 1 {
+			readDone <- fmt.Errorf("bridgeSnapshot observed uncommitted revision %d", snapResp.Revision)
+			return
+		}
+		readDone <- nil
+	}()
+
+	select {
+	case err := <-readDone:
+		if err != nil {
+			close(releaseWrite)
+			t.Fatal(err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(releaseWrite)
+		t.Fatal("readers stalled behind in-flight store write")
+	}
+
+	close(releaseWrite)
+	w := <-writeDone
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"revision":2`) {
+		t.Fatalf("expected committed revision 2, got status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	gw := gatewayRead(a, "test-gateway", bridgeTestToken)
+	if gw.Code != 200 || !strings.Contains(gw.Body.String(), `"revision":2`) || !strings.Contains(gw.Body.String(), "alice@example.com") {
+		t.Fatalf("gatewayConfig did not observe committed revision 2: status=%d body=%s", gw.Code, gw.Body.String())
+	}
+	if !strings.Contains(string(a.bridgeSnapshot()), `"revision":2`) {
+		t.Fatalf("bridgeSnapshot did not observe committed revision 2: %s", string(a.bridgeSnapshot()))
+	}
+}
+
+func TestBridgeStorageFailureBlocksQueuedWriterAndReaders(t *testing.T) {
+	a, cookie, csrf, _ := bridgeFixture(t)
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var persistCalls atomic.Int32
+	a.bridge.persist = func(next bridgeState) error {
+		if persistCalls.Add(1) == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		return errors.New("simulated storage failure")
+	}
+
+	payload := `{"id":"test-gateway","revision":1,"enabled":true,"allowed_users":["alice@example.com"]}`
+	w1Done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w1Done <- call(a, "POST", "/api/bridge-config", payload, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+	}()
+
+	select {
+	case <-firstStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first writer did not reach persistence")
+	}
+
+	// Queue a second writer behind writeMu while the first write is still in-flight.
+	w2Done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w2Done <- call(a, "POST", "/api/bridge-config", payload, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	// Readers still observe the committed revision while the first write is in-flight.
+	if gw := gatewayRead(a, "test-gateway", bridgeTestToken); gw.Code != 200 || !strings.Contains(gw.Body.String(), `"revision":1`) {
+		close(releaseFirst)
+		t.Fatalf("expected committed revision 1 before failure, got status=%d body=%s", gw.Code, gw.Body.String())
+	}
+
+	close(releaseFirst)
+	w1 := <-w1Done
+	w2 := <-w2Done
+	if w1.Code != 503 {
+		t.Fatalf("expected first writer 503, got %d (%s)", w1.Code, w1.Body.String())
+	}
+	if w2.Code != 503 {
+		t.Fatalf("expected queued writer 503, got %d (%s)", w2.Code, w2.Body.String())
+	}
+	if got := persistCalls.Load(); got != 1 {
+		t.Fatalf("queued writer attempted persistence after storage failure: persistCalls=%d", got)
+	}
+	if gw := gatewayRead(a, "test-gateway", bridgeTestToken); gw.Code != 503 {
+		t.Fatalf("expected gatewayConfig 503 after storage failure, got %d", gw.Code)
+	}
+	if cfg := call(a, "GET", "/api/bridge-config", "", cookie, "", "", "127.0.0.1:18100"); cfg.Code != 503 {
+		t.Fatalf("expected GET /api/bridge-config 503 after storage failure, got %d", cfg.Code)
+	}
+	if !strings.Contains(string(a.bridgeSnapshot()), "bridge reads are closed") {
+		t.Fatalf("expected bridgeSnapshot fail-shut error, got %s", string(a.bridgeSnapshot()))
+	}
+}
+
+func TestBridgeConcurrentReadsAndWritesRace(t *testing.T) {
+	a, cookie, csrf, _ := bridgeFixture(t)
+	stop := make(chan struct{})
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+
+	var readers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			var lastRev uint64
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				gw := gatewayRead(a, "test-gateway", bridgeTestToken)
+				if gw.Code != 200 {
+					recordErr(fmt.Errorf("gatewayConfig status=%d", gw.Code))
+					return
+				}
+				var gwResp struct {
+					Revision uint64 `json:"revision"`
+				}
+				if err := json.Unmarshal(gw.Body.Bytes(), &gwResp); err != nil {
+					recordErr(err)
+					return
+				}
+				if gwResp.Revision < lastRev {
+					recordErr(fmt.Errorf("gatewayConfig revision regressed from %d to %d", lastRev, gwResp.Revision))
+					return
+				}
+				lastRev = gwResp.Revision
+
+				cfg := call(a, "GET", "/api/bridge-config", "", cookie, "", "", "127.0.0.1:18100")
+				if cfg.Code != 200 {
+					recordErr(fmt.Errorf("GET /api/bridge-config status=%d", cfg.Code))
+					return
+				}
+				var snapResp struct {
+					Revision uint64 `json:"revision"`
+				}
+				if err := json.Unmarshal(a.bridgeSnapshot(), &snapResp); err != nil {
+					recordErr(err)
+					return
+				}
+				if snapResp.Revision < 1 {
+					recordErr(fmt.Errorf("invalid snapshot revision %d", snapResp.Revision))
+					return
+				}
+			}
+		}()
+	}
+
+	// Competing stale writer should observe 409 conflicts without corrupting state.
+	readers.Add(1)
+	go func() {
+		defer readers.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			w := call(a, "POST", "/api/bridge-config", `{"id":"test-gateway","revision":999,"enabled":true,"allowed_users":["stale@example.com"]}`, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+			if w.Code != 409 {
+				recordErr(fmt.Errorf("expected 409 for stale revision, got %d", w.Code))
+				return
+			}
+		}
+	}()
+
+	for rev := uint64(1); rev <= 10; rev++ {
+		payload := fmt.Sprintf(`{"id":"test-gateway","revision":%d,"enabled":true,"allowed_users":["user%d@example.com"]}`, rev, rev)
+		w := call(a, "POST", "/api/bridge-config", payload, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+		if w.Code != 200 {
+			close(stop)
+			readers.Wait()
+			t.Fatalf("write rev %d failed: status=%d body=%s", rev, w.Code, w.Body.String())
+		}
+	}
+	close(stop)
+	readers.Wait()
+	if firstErr != nil {
+		t.Fatal(firstErr)
+	}
+}
+
+func bridgeBenchApp(b *testing.B, auditEntries, auditUsers, gatewayUsers int) (*app, string, string) {
+	b.Helper()
+	dir := b.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		b.Fatal(err)
+	}
+	writePriv := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			b.Fatal(err)
+		}
+		return p
+	}
+	tokenFile := writePriv("reader", bridgeTestToken)
+	otherTokenFile := writePriv("other-reader", bridgeTestToken+"-other")
+	cfg := map[string]any{
+		"state_path": filepath.Join(dir, "bridge.json"),
+		"gateways": []map[string]string{
+			{"id": "test-gateway", "token_file": tokenFile},
+			{"id": "other-gateway", "token_file": otherTokenFile},
+		},
+	}
+	cfgBytes, _ := json.Marshal(cfg)
+	registryPath := writePriv("registry.json", string(cfgBytes))
+	svc, err := loadBridgeService(registryPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { svc.store.close() })
+
+	gwRule := bridgeRule{Enabled: true, AllowedUsers: make([]string, gatewayUsers)}
+	for i := 0; i < gatewayUsers; i++ {
+		gwRule.AllowedUsers[i] = fmt.Sprintf("user%03d@example.com", i)
+	}
+	auditRule := bridgeRule{Enabled: true, AllowedUsers: make([]string, auditUsers)}
+	for i := 0; i < auditUsers; i++ {
+		auditRule.AllowedUsers[i] = fmt.Sprintf("audit%03d@example.com", i)
+	}
+	svc.state.Gateways["test-gateway"] = gwRule
+	svc.state.Audit = make([]bridgeAudit, auditEntries)
+	for i := 0; i < auditEntries; i++ {
+		svc.state.Audit[i] = bridgeAudit{
+			At:       "2026-01-01T00:00:00Z",
+			Actor:    "admin@example.com",
+			Gateway:  "test-gateway",
+			Revision: 1,
+			Rule:     auditRule,
+		}
+	}
+
+	a, err := newApp(options{
+		listen:    "127.0.0.1:18100",
+		origin:    "http://127.0.0.1:18100",
+		upstream:  "http://127.0.0.1:1",
+		keyFile:   writePriv("api", testKey),
+		loginFile: writePriv("login", testLogin),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	a.o.configWrites = true
+	a.bridge = svc
+	a.sessions["bench-admin"] = session{
+		id:      "bench-admin",
+		csrf:    "bench-csrf",
+		email:   "admin@example.com",
+		expires: time.Now().Add(time.Hour),
+	}
+	cookie := a.sessionCookieName() + "=bench-admin"
+	return a, cookie, "bench-csrf"
+}
+
+func reportLatencyPercentiles(b *testing.B, samples []time.Duration) {
+	b.Helper()
+	if len(samples) == 0 {
+		return
+	}
+	slices.Sort(samples)
+	p50 := samples[(len(samples)-1)*50/100]
+	p99 := samples[(len(samples)-1)*99/100]
+	b.ReportMetric(float64(p50)/float64(time.Millisecond), "p50-ms")
+	b.ReportMetric(float64(p99)/float64(time.Millisecond), "p99-ms")
+}
+
+func startBridgeBenchWriter(b *testing.B, a *app, cookie, csrf string, gatewayUsers int) (stop func()) {
+	b.Helper()
+	users := make([]string, gatewayUsers)
+	for i := 0; i < gatewayUsers; i++ {
+		users[i] = fmt.Sprintf("user%03d@example.com", i)
+	}
+	usersJSON, _ := json.Marshal(users)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rev := uint64(1)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			payload := fmt.Sprintf(`{"id":"test-gateway","revision":%d,"enabled":true,"allowed_users":%s}`, rev, usersJSON)
+			w := call(a, "POST", "/api/bridge-config", payload, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+			if w.Code != 200 {
+				return
+			}
+			rev++
+		}
+	}()
+	return func() {
+		close(done)
+		wg.Wait()
+	}
+}
+
+func BenchmarkBridgeGatewayConfigIsolated(b *testing.B) {
+	a, _, _ := bridgeBenchApp(b, 512, 16, 256)
+	samples := make([]time.Duration, 0, b.N)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := time.Now()
+		w := gatewayRead(a, "test-gateway", bridgeTestToken)
+		samples = append(samples, time.Since(start))
+		if w.Code != 200 {
+			b.Fatalf("unexpected status %d", w.Code)
+		}
+	}
+	b.StopTimer()
+	reportLatencyPercentiles(b, samples)
+}
+
+func BenchmarkBridgeGatewayConfigConcurrentSteadyWrite(b *testing.B) {
+	a, cookie, csrf := bridgeBenchApp(b, 512, 16, 256)
+	stop := startBridgeBenchWriter(b, a, cookie, csrf, 256)
+	defer stop()
+	samples := make([]time.Duration, 0, b.N)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := time.Now()
+		w := gatewayRead(a, "test-gateway", bridgeTestToken)
+		samples = append(samples, time.Since(start))
+		if w.Code != 200 {
+			b.Fatalf("unexpected status %d", w.Code)
+		}
+	}
+	b.StopTimer()
+	reportLatencyPercentiles(b, samples)
+}
+
+func BenchmarkBridgeGatewayConfigConcurrentPruningWrite(b *testing.B) {
+	a, cookie, csrf := bridgeBenchApp(b, 512, 256, 256)
+	stop := startBridgeBenchWriter(b, a, cookie, csrf, 256)
+	defer stop()
+	samples := make([]time.Duration, 0, b.N)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := time.Now()
+		w := gatewayRead(a, "test-gateway", bridgeTestToken)
+		samples = append(samples, time.Since(start))
+		if w.Code != 200 {
+			b.Fatalf("unexpected status %d", w.Code)
+		}
+	}
+	b.StopTimer()
+	reportLatencyPercentiles(b, samples)
+}
+
+func BenchmarkBridgeSnapshotIsolated(b *testing.B) {
+	a, _, _ := bridgeBenchApp(b, 512, 16, 256)
+	samples := make([]time.Duration, 0, b.N)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := time.Now()
+		raw := a.bridgeSnapshot()
+		samples = append(samples, time.Since(start))
+		if len(raw) == 0 {
+			b.Fatal("empty snapshot")
+		}
+	}
+	b.StopTimer()
+	reportLatencyPercentiles(b, samples)
+}
+
+func BenchmarkBridgeSnapshotConcurrentSteadyWrite(b *testing.B) {
+	a, cookie, csrf := bridgeBenchApp(b, 512, 16, 256)
+	stop := startBridgeBenchWriter(b, a, cookie, csrf, 256)
+	defer stop()
+	samples := make([]time.Duration, 0, b.N)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := time.Now()
+		raw := a.bridgeSnapshot()
+		samples = append(samples, time.Since(start))
+		if len(raw) == 0 {
+			b.Fatal("empty snapshot")
+		}
+	}
+	b.StopTimer()
+	reportLatencyPercentiles(b, samples)
 }

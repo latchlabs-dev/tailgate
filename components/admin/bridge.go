@@ -35,11 +35,23 @@ type bridgeState struct {
 	Audit    []bridgeAudit         `json:"audit"`
 }
 type bridgeService struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
+	writeMu sync.Mutex
 	store   *privateState
+	persist func(bridgeState) error
 	tokens  map[string][32]byte
 	state   bridgeState
 	blocked bool
+}
+
+func (svc *bridgeService) persistState(next bridgeState) error {
+	if svc.persist != nil {
+		return svc.persist(next)
+	}
+	if svc.store != nil {
+		return svc.store.write(next)
+	}
+	return nil
 }
 
 var bridgeID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
@@ -154,19 +166,21 @@ func (a *app) gatewayConfig(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401, "Invalid gateway credential")
 		return
 	}
-	svc.mu.Lock()
-	defer svc.mu.Unlock()
-	if svc.blocked {
+	svc.mu.RLock()
+	blocked := svc.blocked
+	revision := svc.state.Revision
+	rule := svc.state.Gateways[id]
+	svc.mu.RUnlock()
+	if blocked {
 		fail(w, 503, "Configuration unavailable")
 		return
 	}
-	rule := svc.state.Gateways[id]
 	respond(w, 200, struct {
 		Version  int    `json:"version"`
 		Gateway  string `json:"gateway"`
 		Revision uint64 `json:"revision"`
 		bridgeRule
-	}{1, id, svc.state.Revision, rule})
+	}{1, id, revision, rule})
 }
 func (a *app) bridgeConfig(w http.ResponseWriter, r *http.Request, s session) {
 	svc := a.bridge
@@ -174,18 +188,27 @@ func (a *app) bridgeConfig(w http.ResponseWriter, r *http.Request, s session) {
 		fail(w, 503, "Configuration service has not been installed")
 		return
 	}
-	svc.mu.Lock()
-	defer svc.mu.Unlock()
-	if svc.blocked {
-		fail(w, 503, "Configuration storage needs operator recovery; bridge reads are closed")
-		return
-	}
 	writes := a.o.configWrites || a.o.demo
 	if r.Method == "GET" {
+		svc.mu.RLock()
+		blocked := svc.blocked
+		state := svc.state
+		svc.mu.RUnlock()
+		if blocked {
+			fail(w, 503, "Configuration storage needs operator recovery; bridge reads are closed")
+			return
+		}
 		respond(w, 200, struct {
 			bridgeState
 			Writes bool `json:"writes"`
-		}{svc.state, writes})
+		}{state, writes})
+		return
+	}
+	svc.mu.RLock()
+	blocked := svc.blocked
+	svc.mu.RUnlock()
+	if blocked {
+		fail(w, 503, "Configuration storage needs operator recovery; bridge reads are closed")
 		return
 	}
 	if !writes {
@@ -200,79 +223,93 @@ func (a *app) bridgeConfig(w http.ResponseWriter, r *http.Request, s session) {
 	if !body(w, r, &req) {
 		return
 	}
-	if _, ok := svc.state.Gateways[req.ID]; !ok {
-		fail(w, 400, "Unknown gateway")
-		return
-	}
-	if err := validateBridgeRule(req.bridgeRule); err != nil {
-		fail(w, 400, err.Error())
-		return
-	}
-	if req.Revision != svc.state.Revision {
-		fail(w, 409, "Configuration changed; reload before saving")
-		return
-	}
-	if req.Revision == ^uint64(0) {
-		fail(w, 409, "Revision exhausted")
-		return
-	}
-	// Copy before writing: readers must never observe a non-durable approval.
-	b, _ := json.Marshal(svc.state)
-	var next bridgeState
-	_ = json.Unmarshal(b, &next)
-	if req.AllowedUsers == nil {
-		req.AllowedUsers = []string{}
-	}
-	sort.Strings(req.AllowedUsers)
-	next.Revision++
-	next.Gateways[req.ID] = req.bridgeRule
-	actor := s.email
-	if actor == "" {
-		actor = "token-administrator"
-		if a.o.demo {
-			actor = "preview-administrator"
+	status, errMsg, revision := func() (int, string, uint64) {
+		svc.writeMu.Lock()
+		defer svc.writeMu.Unlock()
+		svc.mu.RLock()
+		blocked := svc.blocked
+		current := svc.state
+		svc.mu.RUnlock()
+		if blocked {
+			return 503, "Configuration storage needs operator recovery; bridge reads are closed", 0
 		}
-	}
-	next.Audit = append(next.Audit, bridgeAudit{time.Now().UTC().Format(time.RFC3339), actor, req.ID, next.Revision, req.bridgeRule})
-	if len(next.Audit) > 512 {
-		next.Audit = next.Audit[len(next.Audit)-512:]
-	}
-	// Retain recent audit entries within the same bounded durable-state budget.
-	// Large valid rosters must not eventually close the service as audit grows.
-	for {
-		encoded, _ := json.MarshalIndent(next, "", "  ")
-		if len(encoded) <= maxResponse {
-			break
+		if _, ok := current.Gateways[req.ID]; !ok {
+			return 400, "Unknown gateway", 0
 		}
-		if len(next.Audit) <= 1 {
-			fail(w, 400, "Configuration exceeds its storage limit")
-			return
+		if err := validateBridgeRule(req.bridgeRule); err != nil {
+			return 400, err.Error(), 0
 		}
-		next.Audit = next.Audit[len(next.Audit)/2:]
-	}
-	if svc.store != nil {
-		if err := svc.store.write(next); err != nil {
+		if req.Revision != current.Revision {
+			return 409, "Configuration changed; reload before saving", 0
+		}
+		if req.Revision == ^uint64(0) {
+			return 409, "Revision exhausted", 0
+		}
+		// Copy before writing: readers must never observe a non-durable approval.
+		b, _ := json.Marshal(current)
+		var next bridgeState
+		_ = json.Unmarshal(b, &next)
+		if req.AllowedUsers == nil {
+			req.AllowedUsers = []string{}
+		}
+		sort.Strings(req.AllowedUsers)
+		next.Revision++
+		next.Gateways[req.ID] = req.bridgeRule
+		actor := s.email
+		if actor == "" {
+			actor = "token-administrator"
+			if a.o.demo {
+				actor = "preview-administrator"
+			}
+		}
+		next.Audit = append(next.Audit, bridgeAudit{time.Now().UTC().Format(time.RFC3339), actor, req.ID, next.Revision, req.bridgeRule})
+		if len(next.Audit) > 512 {
+			next.Audit = next.Audit[len(next.Audit)-512:]
+		}
+		// Retain recent audit entries within the same bounded durable-state budget.
+		// Large valid rosters must not eventually close the service as audit grows.
+		for {
+			encoded, _ := json.MarshalIndent(next, "", "  ")
+			if len(encoded) <= maxResponse {
+				break
+			}
+			if len(next.Audit) <= 1 {
+				return 400, "Configuration exceeds its storage limit", 0
+			}
+			next.Audit = next.Audit[len(next.Audit)/2:]
+		}
+		if err := svc.persistState(next); err != nil {
+			svc.mu.Lock()
 			svc.blocked = true
-			fail(w, 503, "Configuration storage failed; bridge reads are closed")
-			return
+			svc.mu.Unlock()
+			return 503, "Configuration storage failed; bridge reads are closed", 0
 		}
+		svc.mu.Lock()
+		svc.state = next
+		svc.mu.Unlock()
+		return 200, "", next.Revision
+	}()
+	if status != 200 {
+		fail(w, status, errMsg)
+		return
 	}
-	svc.state = next
-	respond(w, 200, map[string]any{"revision": next.Revision, "saved": true})
+	respond(w, 200, map[string]any{"revision": revision, "saved": true})
 }
 
 func (a *app) bridgeSnapshot() json.RawMessage {
 	if a.bridge == nil {
 		return json.RawMessage(`{"error":"Configuration service has not been installed"}`)
 	}
-	a.bridge.mu.Lock()
-	defer a.bridge.mu.Unlock()
-	if a.bridge.blocked {
+	a.bridge.mu.RLock()
+	blocked := a.bridge.blocked
+	state := a.bridge.state
+	a.bridge.mu.RUnlock()
+	if blocked {
 		return json.RawMessage(`{"error":"Configuration storage needs operator recovery; bridge reads are closed"}`)
 	}
 	b, _ := json.Marshal(struct {
 		bridgeState
 		Writes bool `json:"writes"`
-	}{a.bridge.state, a.o.configWrites || a.o.demo})
+	}{state, a.o.configWrites || a.o.demo})
 	return b
 }
