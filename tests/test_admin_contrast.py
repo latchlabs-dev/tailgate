@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STYLE_CSS = ROOT / "components/admin/web/style.css"
 
 WCAG_AA_MIN_CONTRAST = 4.5
+WCAG_NON_TEXT_MIN_CONTRAST = 3.0
 
 TOKEN_SURFACE_PAIRS = {
     "--muted": ("#ffffff", "#fcfdfb", "#fafbf8", "#f6f7f4"),
@@ -29,6 +30,7 @@ EXPLICIT_SURFACE_SELECTORS = (
     ".pill",
     ".pill.muted",
     ".preview",
+    '.platforms button[aria-pressed="true"]',
 )
 
 HEX_COLOR_RE = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b")
@@ -212,6 +214,66 @@ class AdminContrastTest(unittest.TestCase):
                 f"  {sel}: color {raw} ({fg}) on {bg} = {ratio:.2f}:1"
                 for sel, raw, fg, bg, ratio in violations
             ),
+        )
+
+    def test_pressed_platform_toggle_meets_non_text_and_text_contrast(self):
+        rules_by_selector = {}
+        for selector, declarations in self.rules:
+            rules_by_selector.setdefault(selector, {}).update(declarations)
+
+        dialog_decls = rules_by_selector.get("dialog", {})
+        dialog_bg_raw = dialog_decls.get("background-color") or dialog_decls.get("background")
+        dialog_bg = resolve_hex_color(dialog_bg_raw, self.tokens)
+        self.assertIsNotNone(dialog_bg, "dialog must declare an explicit background color")
+
+        pressed_selector = '.platforms button[aria-pressed="true"]'
+        pressed_decls = rules_by_selector.get(pressed_selector, {})
+        fill_raw = pressed_decls.get("background-color") or pressed_decls.get("background")
+        border_raw = pressed_decls.get("border-color")
+        text_raw = pressed_decls.get("color")
+
+        fill_hex = resolve_hex_color(fill_raw, self.tokens)
+        border_hex = resolve_hex_color(border_raw, self.tokens)
+        text_hex = resolve_hex_color(text_raw, self.tokens)
+
+        self.assertEqual(resolve_hex_color("var(--accent)", self.tokens), "#2d654d")
+        self.assertIsNotNone(fill_hex, f"{pressed_selector} must resolve background to hex")
+        self.assertIsNotNone(border_hex, f"{pressed_selector} must resolve border-color to hex")
+        self.assertIsNotNone(text_hex, f"{pressed_selector} must resolve color to hex")
+
+        fill_ratio = contrast_ratio(fill_hex, dialog_bg)
+        border_ratio = contrast_ratio(border_hex, dialog_bg)
+        text_ratio = contrast_ratio(text_hex, fill_hex)
+
+        self.assertGreaterEqual(
+            fill_ratio,
+            WCAG_NON_TEXT_MIN_CONTRAST,
+            f"{pressed_selector} fill ({fill_hex}) on dialog ({dialog_bg}) = {fill_ratio:.2f}:1 (< {WCAG_NON_TEXT_MIN_CONTRAST}:1)",
+        )
+        self.assertGreaterEqual(
+            border_ratio,
+            WCAG_NON_TEXT_MIN_CONTRAST,
+            f"{pressed_selector} border ({border_hex}) on dialog ({dialog_bg}) = {border_ratio:.2f}:1 (< {WCAG_NON_TEXT_MIN_CONTRAST}:1)",
+        )
+        self.assertGreaterEqual(
+            text_ratio,
+            WCAG_AA_MIN_CONTRAST,
+            f"{pressed_selector} text ({text_hex}) on fill ({fill_hex}) = {text_ratio:.2f}:1 (< {WCAG_AA_MIN_CONTRAST}:1)",
+        )
+
+        hover_selector = '.platforms button[aria-pressed="true"]:hover'
+        hover_decls = rules_by_selector.get(hover_selector, {})
+        hover_fill_raw = hover_decls.get("background-color") or hover_decls.get("background")
+        hover_fill_hex = resolve_hex_color(hover_fill_raw, self.tokens) if hover_fill_raw else fill_hex
+        self.assertGreaterEqual(
+            contrast_ratio(hover_fill_hex, dialog_bg),
+            WCAG_NON_TEXT_MIN_CONTRAST,
+            f"{hover_selector} fill ({hover_fill_hex}) on dialog ({dialog_bg}) drops below {WCAG_NON_TEXT_MIN_CONTRAST}:1",
+        )
+        self.assertGreaterEqual(
+            contrast_ratio(text_hex, hover_fill_hex),
+            WCAG_AA_MIN_CONTRAST,
+            f"{hover_selector} text ({text_hex}) on hover fill ({hover_fill_hex}) drops below {WCAG_AA_MIN_CONTRAST}:1",
         )
 
     def test_validator_rejects_deliberately_light_hex_color(self):

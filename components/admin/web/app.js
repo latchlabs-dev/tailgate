@@ -461,7 +461,7 @@ function addDevice() {
     tabs
       .querySelectorAll("button")
       .forEach((b) =>
-        b.setAttribute("aria-pressed", String(b.textContent === platform)),
+        b.setAttribute("aria-pressed", String(b.dataset.platform === platform)),
       );
     command.textContent =
       (platform === "macOS"
@@ -475,7 +475,19 @@ function addDevice() {
         : "Install the standard Tailscale client, then run this command.";
   };
   for (const p of ["macOS", "Windows", "Linux"])
-    tabs.append(button(p, "secondary", () => select(p)));
+    tabs.append(
+      el(
+        "button",
+        {
+          class: "secondary",
+          type: "button",
+          "data-platform": p,
+          onclick: () => select(p),
+        },
+        el("span", { class: "platform-check", "aria-hidden": "true" }, "✓"),
+        p,
+      ),
+    );
   select("macOS");
   showDialog(
     "Connect a device",
