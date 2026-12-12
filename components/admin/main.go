@@ -17,6 +17,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -70,6 +71,7 @@ type node struct {
 	Online              bool     `json:"online"`
 	Tags                []string `json:"tags"`
 	Routes              []string `json:"approvedRoutes"`
+	AvailableRoutes     []string `json:"availableRoutes"`
 	OS                  string   `json:"os,omitempty"`
 	OSVersion           string   `json:"osVersion,omitempty"`
 	Model               string   `json:"model,omitempty"`
@@ -679,6 +681,10 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, action := parts[0], parts[1]
+	if action == "routes" {
+		a.machineRoutes(w, r, id)
+		return
+	}
 	if action != "rename" && action != "expire" && action != "delete" {
 		fail(w, 404, "Unknown action")
 		return
@@ -770,15 +776,104 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 	log.Printf("device_action action=%s id=%s result=success demo=%t", action, id, a.o.demo)
 	respond(w, 200, map[string]bool{"ok": true})
 }
+
+func validateRoutes(submitted, available, approved []string) ([]string, error) {
+	if submitted == nil {
+		return nil, errors.New("Route selection is required")
+	}
+	if len(submitted) > 256 {
+		return nil, errors.New("Too many routes selected")
+	}
+	allowed := make(map[string]bool, len(available)+len(approved))
+	for _, r := range available {
+		allowed[r] = true
+	}
+	for _, r := range approved {
+		allowed[r] = true
+	}
+	clean := make([]string, 0, len(submitted))
+	seen := make(map[string]bool, len(submitted))
+	for _, raw := range submitted {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil || !p.IsValid() || p.Addr().Is4In6() || p.Masked() != p || p.String() != raw {
+			return nil, errors.New("Invalid route CIDR")
+		}
+		if !allowed[raw] {
+			return nil, errors.New("Route is not advertised by this device")
+		}
+		if !seen[raw] {
+			seen[raw] = true
+			clean = append(clean, raw)
+		}
+	}
+	return clean, nil
+}
+
+func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, id string) {
+	var in struct {
+		Routes []string `json:"routes"`
+	}
+	if !body(w, r, &in) {
+		return
+	}
+	var clean []string
+	if a.o.demo {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		index := -1
+		for i, v := range a.demo.Nodes {
+			if v.ID == id {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			fail(w, 404, "Device not found")
+			return
+		}
+		var err error
+		clean, err = validateRoutes(in.Routes, a.demo.Nodes[index].AvailableRoutes, a.demo.Nodes[index].Routes)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		a.demo.Nodes[index].Routes = clean
+	} else {
+		var v struct {
+			Node node `json:"node"`
+		}
+		if e := a.upstreamContext(r.Context(), "GET", "/api/v1/node/"+id, nil, &v); e != nil {
+			log.Printf("device_action action=routes id=%s routes=%d result=error demo=false", id, len(in.Routes))
+			fail(w, 502, e.Error())
+			return
+		}
+		var err error
+		clean, err = validateRoutes(in.Routes, v.Node.AvailableRoutes, v.Node.Routes)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		payload := struct {
+			Routes []string `json:"routes"`
+		}{Routes: clean}
+		if e := a.upstreamContext(r.Context(), "POST", "/api/v1/node/"+id+"/approve_routes", payload, nil); e != nil {
+			log.Printf("device_action action=routes id=%s routes=%d result=error demo=false", id, len(clean))
+			fail(w, 502, e.Error())
+			return
+		}
+	}
+	log.Printf("device_action action=routes id=%s routes=%d result=success demo=%t", id, len(clean), a.o.demo)
+	respond(w, 200, map[string]bool{"ok": true})
+}
 func demoData() snapshot {
 	now := time.Now().UTC()
 	alice := user{ID: "1", Name: "alice", DisplayName: "Alice Chen", Email: "alice@example.com", Provider: "oidc", CreatedAt: now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)}
 	bob := user{ID: "2", Name: "bob", DisplayName: "Bob Rivera", Email: "bob@example.com", Provider: "oidc", CreatedAt: alice.CreatedAt}
 	nodes := []node{
 		{ID: "1", GivenName: "alice-macbook", Name: "Alice’s MacBook", IPs: []string{"100.64.0.2"}, User: alice, Online: true, OS: "macOS", Version: "1.102.5"},
-		{ID: "2", GivenName: "build-01", Name: "build-01", IPs: []string{"100.64.0.10"}, User: alice, Online: true, OS: "Linux", Version: "1.102.5", Tags: []string{"tag:build"}},
+		{ID: "2", GivenName: "build-01", Name: "build-01", IPs: []string{"100.64.0.10"}, User: alice, Online: true, OS: "Linux", Version: "1.102.5", Tags: []string{"tag:build"}, Routes: []string{}, AvailableRoutes: []string{"0.0.0.0/0", "::/0", "10.40.0.0/16"}},
 		{ID: "3", GivenName: "design-desktop", Name: "design-desktop", IPs: []string{"100.64.0.12"}, User: bob, Online: false, OS: "Windows", Version: "1.102.5", LastSeen: now.Add(-2 * time.Hour).Format(time.RFC3339)},
-		{ID: "4", GivenName: "exit-london", Name: "exit-london", IPs: []string{"100.64.0.20"}, User: alice, Online: true, OS: "Linux", Version: "1.102.5", Tags: []string{"tag:exit"}, Routes: []string{"0.0.0.0/0", "::/0"}},
+		{ID: "4", GivenName: "exit-london", Name: "exit-london", IPs: []string{"100.64.0.20"}, User: alice, Online: true, OS: "Linux", Version: "1.102.5", Tags: []string{"tag:exit"}, Routes: []string{"0.0.0.0/0", "::/0", "10.20.0.0/16"}, AvailableRoutes: []string{"0.0.0.0/0", "::/0", "10.20.0.0/16", "10.30.0.0/16"}},
 		{ID: "5", GivenName: "bob-iphone", Name: "Bob’s iPhone", IPs: []string{"100.64.0.30"}, User: bob, Online: true, OS: "iOS", OSVersion: "18.0", Model: "iPhone14,7", Architecture: "arm64", Version: "1.102.5"},
 		{ID: "6", GivenName: "dev-workstation", Name: "dev-workstation", IPs: []string{"100.64.0.40"}, User: alice, Online: false, OS: "Linux", Version: "1.102.5", Tags: []string{"tag:dev"}, LastSeen: now.Add(-22 * time.Hour).Format(time.RFC3339)},
 	}
