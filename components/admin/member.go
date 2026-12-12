@@ -31,8 +31,8 @@ type companyRequest struct {
 // enrolled by this request's verified Google subject.
 type companyAccess struct {
 	Service       string `json:"service"`
-	DestinationID string `json:"destination_id"`
-	Port          string `json:"port"`
+	DestinationID string `json:"destination_id,omitempty"`
+	Port          string `json:"port,omitempty"`
 }
 
 func validCompanyAccess(access *companyAccess) bool {
@@ -58,7 +58,7 @@ func validateCompanyRequests(requests []companyRequest) error {
 	seen := map[string]bool{}
 	for _, r := range requests {
 		_, err := time.Parse(time.RFC3339, r.CreatedAt)
-		if len(r.ID) != 43 || seen[r.ID] || !googleMemberSubject.MatchString(r.Subject) || !strings.Contains(r.Email, "@") || strings.TrimSpace(r.Reason) == "" || !requestText(r.Reason, 1000) || !requestText(r.Note, 1000) || !validCompanyAccess(r.AutoAccess) || (r.Status != "approved" && r.AutoAccess != nil) || err != nil || (r.Status != "pending" && r.Status != "approved" && r.Status != "rejected" && r.Status != "revoked") {
+		if len(r.ID) != 43 || seen[r.ID] || !googleMemberSubject.MatchString(r.Subject) || !strings.Contains(r.Email, "@") || strings.TrimSpace(r.Reason) == "" || !requestText(r.Reason, 1000) || !requestText(r.Note, 1000) || !validCompanyAccess(r.AutoAccess) || (r.Status != "approved" && r.AutoAccess != nil) || err != nil || (r.Status != "pending" && r.Status != "approved" && r.Status != "rejected" && r.Status != "revoked" && r.Status != "cancelled") {
 			return errors.New("invalid company request ledger")
 		}
 		seen[r.ID] = true
@@ -103,6 +103,24 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 	return nil
 }
 
+type memberService struct {
+	Name string `json:"name"`
+	Port string `json:"port"`
+}
+
+type memberDevice struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Status    string   `json:"status"`
+	Online    bool     `json:"online"`
+	IPs       []string `json:"ipAddresses"`
+	LastSeen  string   `json:"lastSeen,omitempty"`
+	Expiry    string   `json:"expiry,omitempty"`
+	OS        string   `json:"os,omitempty"`
+	OSVersion string   `json:"osVersion,omitempty"`
+	Version   string   `json:"version,omitempty"`
+}
+
 func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session) {
 	if a.workflow == nil || a.google == nil || s.subject == "" || !a.google.memberAllowed(s.email) {
 		fail(out, 403, "Company sign-in required")
@@ -115,7 +133,7 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 		approved := false
 		for _, entry := range w.state.Requests {
 			if entry.Subject == s.subject {
-				// Reviewer identities are for the administrator audit view only.
+				// Reviewer identities and internal destination IDs are for the administrator view only.
 				entry.Subject, entry.Reviewer = "", ""
 				if entry.AutoAccess != nil {
 					entry.AutoAccess = &companyAccess{Service: entry.AutoAccess.Service}
@@ -124,36 +142,79 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 				approved = approved || entry.Status == "approved"
 			}
 		}
-		result := map[string]any{"email": s.email, "requests": mine, "approved": approved}
+		result := map[string]any{
+			"email":    s.email,
+			"requests": mine,
+			"approved": approved,
+			"writes":   a.o.accessWrites,
+			"blocked":  w.state.Blocked != "",
+		}
 		if approved {
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 			nodes, err := a.approvalInventory(ctx)
 			cancel()
-			if err == nil {
-				type memberDevice struct {
-					Name   string `json:"name"`
-					Status string `json:"status"`
+			uid := permissionIdentity("accounts.google.com/" + s.subject)
+			services := []memberService{}
+			if uid != "" {
+				var accessNodes []approvalNode
+				if err == nil {
+					accessNodes = nodes
 				}
-				devices := []memberDevice{}
-				for _, node := range nodes {
-					mine := node.UserIdentity.Email == s.email && googleSubject(node.UserIdentity.ProviderID) == s.subject
-					if receipt, ok := w.state.Receipts[node.ID]; ok {
-						mine = receipt.Original.Email == s.email && googleSubject(receipt.ProviderID) == s.subject && receipt.Fingerprint == nodeFingerprint(node)
+				access := w.effectiveUserAccess(accessNodes)
+				for _, svc := range serviceInventory(w.state) {
+					for _, grant := range access {
+						if grant.Destination == svc.Destination && grant.Port == svc.Port && slices.Contains(grant.Users, uid) {
+							services = append(services, memberService{Name: svc.Name, Port: svc.Port})
+							break
+						}
 					}
-					if !mine {
+				}
+			}
+			result["services"] = services
+			if err == nil {
+				plainNodes := make([]node, len(nodes))
+				for i := range nodes {
+					plainNodes[i] = nodes[i].node
+				}
+				applyDeviceMetadata(a.o.deviceMetadataFile, plainNodes)
+				devices := []memberDevice{}
+				for i, n := range nodes {
+					owned := n.UserIdentity.Email == s.email && googleSubject(n.UserIdentity.ProviderID) == s.subject
+					if _, isWorkload := w.workloads[n.ID]; isWorkload {
+						owned = false
+					}
+					if receipt, ok := w.state.Receipts[n.ID]; ok {
+						owned = !receipt.Workload && receipt.Original.Email == s.email && googleSubject(receipt.ProviderID) == s.subject && receipt.Fingerprint == nodeFingerprint(n)
+					}
+					if !owned {
 						continue
 					}
-					name := node.GivenName
+					name := n.GivenName
 					if name == "" {
-						name = node.Name
+						name = n.Name
 					}
 					status := "waiting"
-					if slices.Contains(w.state.Plan.Devices, node.ID) {
-						if ok, _ := w.eligible(node); ok {
+					if slices.Contains(w.state.Plan.Devices, n.ID) {
+						if ok, _ := w.eligible(n); ok {
 							status = "approved"
 						}
 					}
-					devices = append(devices, memberDevice{Name: name, Status: status})
+					ips := append([]string{}, n.IPs...)
+					if ips == nil {
+						ips = []string{}
+					}
+					devices = append(devices, memberDevice{
+						ID:        n.ID,
+						Name:      name,
+						Status:    status,
+						Online:    n.Online,
+						IPs:       ips,
+						LastSeen:  n.LastSeen,
+						Expiry:    n.Expiry,
+						OS:        plainNodes[i].OS,
+						OSVersion: plainNodes[i].OSVersion,
+						Version:   plainNodes[i].Version,
+					})
 				}
 				result["devices"] = devices
 				result["devicesAvailable"] = true
@@ -169,10 +230,25 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 		respond(out, 200, result)
 		return
 	}
-	if r.Method != "POST" || r.URL.Path != "/api/member/request" {
+	if r.Method != "POST" {
 		fail(out, 404, "Unknown request action")
 		return
 	}
+	switch r.URL.Path {
+	case "/api/member/request":
+		a.memberCreateRequest(out, r, s)
+	case "/api/member/request/edit":
+		a.memberEditRequest(out, r, s)
+	case "/api/member/request/cancel":
+		a.memberCancelRequest(out, r, s)
+	case "/api/member/devices/remove":
+		a.memberRemoveDevice(out, r, s)
+	default:
+		fail(out, 404, "Unknown request action")
+	}
+}
+
+func (a *app) memberCreateRequest(out http.ResponseWriter, r *http.Request, s session) {
 	if !a.o.accessWrites {
 		fail(out, 403, "Requests are temporarily unavailable")
 		return
@@ -188,13 +264,18 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 		fail(out, 400, "Describe the access you need in up to 1,000 characters")
 		return
 	}
+	w := a.workflow
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.state.Blocked != "" {
+		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
+		return
+	}
 	count := 0
 	for _, entry := range w.state.Requests {
 		if entry.Subject == s.subject {
 			count++
-			if entry.Status == "pending" || entry.Status == "approved" {
+			if entry.Status == "pending" {
 				respond(out, 200, map[string]string{"id": entry.ID, "status": entry.Status})
 				return
 			}
@@ -211,6 +292,179 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 		return
 	}
 	respond(out, 201, map[string]string{"id": entry.ID, "status": entry.Status})
+}
+
+func (a *app) memberEditRequest(out http.ResponseWriter, r *http.Request, s session) {
+	if !a.o.accessWrites {
+		fail(out, 403, "Requests are temporarily unavailable")
+		return
+	}
+	var in struct {
+		ID     string `json:"id"`
+		Reason string `json:"reason"`
+	}
+	if !body(out, r, &in) {
+		return
+	}
+	in.Reason = strings.TrimSpace(in.Reason)
+	if in.Reason == "" || !requestText(in.Reason, 1000) {
+		fail(out, 400, "Describe the access you need in up to 1,000 characters")
+		return
+	}
+	w := a.workflow
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state.Blocked != "" {
+		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
+		return
+	}
+	next := append([]companyRequest{}, w.state.Requests...)
+	for i, entry := range next {
+		if entry.ID != in.ID {
+			continue
+		}
+		if entry.Subject != s.subject {
+			fail(out, 403, "You can only edit your own request")
+			return
+		}
+		if entry.Status != "pending" {
+			fail(out, 409, "Only pending requests can be edited")
+			return
+		}
+		next[i].Reason = in.Reason
+		if err := w.saveCompanyRequests(next, s.email, "company-request-edited", entry.ID); err != nil {
+			fail(out, 503, "Your request could not be updated; try again")
+			return
+		}
+		respond(out, 200, map[string]string{"id": entry.ID, "status": next[i].Status, "reason": next[i].Reason})
+		return
+	}
+	fail(out, 404, "Request not found")
+}
+
+func (a *app) memberCancelRequest(out http.ResponseWriter, r *http.Request, s session) {
+	if !a.o.accessWrites {
+		fail(out, 403, "Requests are temporarily unavailable")
+		return
+	}
+	var in struct {
+		ID string `json:"id"`
+	}
+	if !body(out, r, &in) {
+		return
+	}
+	w := a.workflow
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state.Blocked != "" {
+		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
+		return
+	}
+	next := append([]companyRequest{}, w.state.Requests...)
+	for i, entry := range next {
+		if entry.ID != in.ID {
+			continue
+		}
+		if entry.Subject != s.subject {
+			fail(out, 403, "You can only cancel your own request")
+			return
+		}
+		if entry.Status != "pending" {
+			fail(out, 409, "Only pending requests can be cancelled")
+			return
+		}
+		next[i].Status = "cancelled"
+		if err := w.saveCompanyRequests(next, s.email, "company-request-cancelled", entry.ID); err != nil {
+			fail(out, 503, "Your request could not be cancelled; try again")
+			return
+		}
+		respond(out, 200, map[string]string{"id": entry.ID, "status": next[i].Status})
+		return
+	}
+	fail(out, 404, "Request not found")
+}
+
+func (a *app) memberRemoveDevice(out http.ResponseWriter, r *http.Request, s session) {
+	if !a.o.accessWrites {
+		fail(out, 403, "Device changes are temporarily unavailable")
+		return
+	}
+	var in struct {
+		ID           string `json:"id"`
+		Confirmation string `json:"confirmation"`
+	}
+	if !body(out, r, &in) {
+		return
+	}
+	if !idPattern.MatchString(in.ID) {
+		fail(out, 400, "Invalid device")
+		return
+	}
+	w := a.workflow
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state.Blocked != "" || w.state.Pending != "" {
+		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	nodes, err := a.approvalInventory(ctx)
+	if err != nil {
+		fail(out, 502, err.Error())
+		return
+	}
+	var target approvalNode
+	found := false
+	for _, n := range nodes {
+		if n.ID == in.ID {
+			target = n
+			found = true
+			break
+		}
+	}
+	if !found {
+		fail(out, 404, "Device not found")
+		return
+	}
+	if _, isWorkload := w.workloads[in.ID]; isWorkload {
+		fail(out, 403, "Workload devices cannot be removed from self-service")
+		return
+	}
+	if receipt, ok := w.state.Receipts[in.ID]; ok {
+		if receipt.Workload {
+			fail(out, 403, "Workload devices cannot be removed from self-service")
+			return
+		}
+		if receipt.Original.Email != s.email || googleSubject(receipt.ProviderID) != s.subject {
+			fail(out, 403, "You can only remove your own devices")
+			return
+		}
+		if receipt.Fingerprint != nodeFingerprint(target) {
+			fail(out, 409, "Device identity verification failed; contact your administrator")
+			return
+		}
+	} else if target.UserIdentity.Email != s.email || googleSubject(target.UserIdentity.ProviderID) != s.subject {
+		fail(out, 403, "You can only remove your own devices")
+		return
+	}
+	name := target.GivenName
+	if name == "" {
+		name = target.Name
+	}
+	if in.Confirmation != name {
+		fail(out, 409, "Device name confirmation does not match")
+		return
+	}
+	if err := a.withdrawDeviceLocked(ctx, in.ID, s.email); err != nil {
+		fail(out, 409, err.Error())
+		return
+	}
+	if err := a.upstreamContext(ctx, "DELETE", "/api/v1/node/"+in.ID, nil, nil); err != nil {
+		fail(out, 502, err.Error())
+		return
+	}
+	respond(out, 200, map[string]bool{"ok": true})
 }
 
 func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session) {

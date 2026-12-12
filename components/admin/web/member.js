@@ -1,30 +1,53 @@
 "use strict";
+const headerHost = document.querySelector("#member-header");
 const main = document.querySelector("#member-main");
 let csrf = "", publicSite = "", epoch = 0, refreshID = 0, timer, signedIn = false;
+let lastData = null;
+let editingRequestId = null;
+let confirmingDeviceId = null;
+let openDrawer = null;
+let flashMessage = "";
 const pending = new Set();
+
 const el = (tag, attrs = {}, ...children) => {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
+    if (value == null) continue;
     if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else if (key === "disabled" || key === "required") { if (value) node.setAttribute(key, ""); }
     else node.setAttribute(key, value);
   }
   for (const child of children.flat()) if (child != null) node.append(child instanceof Node ? child : String(child));
   return node;
 };
-const button = (label, cls, action) => el("button", {type: "button", class: cls, onclick: action}, label);
+const button = (label, cls, action, attrs = {}) => el("button", {type: "button", class: cls, onclick: action, ...attrs}, label);
 const brand = () => el("div", {class: "brand login-brand"}, el("img", {src: "/favicon.svg", alt: "", width: "32", height: "32"}), "tailgate");
 const info = () => publicSite ? el("nav", {class: "information-links", "aria-label": "Tailgate information"}, ...[["Home", "/"], ["Privacy", "/privacy"], ["Terms", "/terms"], ["Support", "/support"]].map(([label, path]) => el("a", {href: publicSite + path}, label))) : null;
-const shell = (...children) => main.replaceChildren(el("section", {class: "login member-panel"}, brand(), ...children, info()));
+
+const shell = (...children) => {
+  headerHost.replaceChildren();
+  main.className = "wrap login-shell";
+  main.replaceChildren(el("section", {class: "login member-panel"}, brand(), ...children, info()));
+};
+
 class StaleRequest extends Error {}
+
 async function api(path, payload, logout = false) {
   const generation = epoch, controller = new AbortController();
   if (!logout) pending.add(controller);
   try {
-    const response = await fetch(path, {method: payload === undefined ? "GET" : "POST", credentials: "same-origin", headers: payload === undefined ? {} : {"Content-Type": "application/json", "X-CSRF-Token": csrf}, body: payload === undefined ? undefined : JSON.stringify(payload), signal: controller.signal});
+    const response = await fetch(path, {
+      method: payload === undefined ? "GET" : "POST",
+      credentials: "same-origin",
+      headers: payload === undefined ? {} : {"Content-Type": "application/json", "X-CSRF-Token": csrf},
+      body: payload === undefined ? undefined : JSON.stringify(payload),
+      signal: controller.signal
+    });
     const result = await response.json();
     if (!logout && generation !== epoch) throw new StaleRequest();
     if (response.status === 401) {
       signedIn = false; csrf = ""; epoch++; clearTimeout(timer);
+      editingRequestId = null; confirmingDeviceId = null; closeDrawer();
       for (const request of pending) request.abort();
       pending.clear(); showLogin(); throw new StaleRequest();
     }
@@ -32,73 +55,525 @@ async function api(path, payload, logout = false) {
     return result;
   } finally { pending.delete(controller); }
 }
+
+function isInteractiveOpen() {
+  return Boolean(editingRequestId || confirmingDeviceId || openDrawer);
+}
+
+function scheduleRefresh() {
+  clearTimeout(timer);
+  if (!signedIn || isInteractiveOpen()) return;
+  timer = setTimeout(refresh, 30000);
+}
+
+function closeDrawer() {
+  if (openDrawer) {
+    openDrawer.close();
+    openDrawer.remove();
+    openDrawer = null;
+  }
+}
+
+function formatRelativeAgo(iso) {
+  if (!iso || iso.startsWith("0001-")) return "";
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const mins = Math.floor(ms / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return mins + "m ago";
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return hours + "h ago";
+  const days = Math.floor(hours / 24);
+  return days + "d ago";
+}
+
+function formatExpiry(iso) {
+  if (!iso || iso.startsWith("0001-")) return null;
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return null;
+  const diffDays = Math.ceil((ts - Date.now()) / 86400000);
+  if (diffDays <= 0) return {text: "Key expired", soon: true};
+  return {text: "Expires in " + diffDays + (diffDays === 1 ? " day" : " days"), soon: diffDays <= 30};
+}
+
+function formatPlatform(device) {
+  return [device.os, device.osVersion, device.version].filter(Boolean).join(" ");
+}
+
 function showLogin() {
   document.title = "Get started · Tailgate";
   const signin = el("a", {class: "primary google-signin", href: "/auth/google/member/start", "aria-label": "Sign in with Google"}, el("img", {src: "/google-sign-in.png", alt: "Sign in with Google", width: "177", height: "40"}));
   shell(el("h1", {}, "Get started"), el("p", {}, "Sign in with your company Google account to request access. An administrator will review your request."), signin, el("p", {}, el("a", {href: "/"}, "Admin login")));
 }
+
 async function signout() {
   const token = csrf;
   signedIn = false; epoch++; clearTimeout(timer);
+  editingRequestId = null; confirmingDeviceId = null; closeDrawer();
   for (const request of pending) request.abort();
   pending.clear(); csrf = token;
   shell(el("h1", {}, "Signing out…"));
   try { await api("/api/logout", {}, true); csrf = ""; showLogin(); }
   catch { shell(el("h1", {}, "Sign-out could not be completed"), el("p", {role: "alert"}, "Try again to end your session."), button("Retry sign out", "secondary", signout)); }
 }
+
+function openSetupDrawer(data) {
+  closeDrawer();
+  const body = [];
+  if (data.controlURL) {
+    body.push(
+      el("p", {}, "Install Tailscale on your work device and connect it to the company control server. Repeat these steps on each device you want to use."),
+      el("ol", {class: "member-steps"},
+        el("li", {}, el("strong", {}, "Install and open Tailscale."), el("p", {}, el("a", {href: "https://tailscale.com/download", target: "_blank", rel: "noopener noreferrer"}, "Download Tailscale"), " on your work device. If it's already installed, open it and continue.")),
+        el("li", {}, el("strong", {}, "Choose the company server."), el("p", {}, "Use the custom control server option in Tailscale and enter this address:"), el("code", {class: "member-code-block"}, data.controlURL),
+          el("p", {}, "On macOS with an existing account: open Tailscale → Settings → Accounts, then the down arrow at the bottom left. Enter the address above and choose Add account."),
+          el("p", {}, "Setting up a Mac for the first time? Open Tailscale, then paste this command into Terminal and press Return:"),
+          el("code", {class: "member-code-block"}, "/Applications/Tailscale.app/Contents/MacOS/Tailscale login --login-server=" + data.controlURL),
+          el("p", {}, el("a", {href: "https://tailscale.com/docs/how-to/set-up-custom-control-server", target: "_blank", rel: "noopener noreferrer"}, "Windows, Linux, iPhone and Android setup instructions"), " — choose your device on that page and use the server address above.")),
+        el("li", {}, el("strong", {}, "Sign in with your company Google account."), el("p", {}, "Follow the sign-in link opened or shown by Tailscale. In the browser, choose ", el("strong", {}, data.email), ". If Google selects a personal account, choose Use another account. Finish the browser confirmation and any device or VPN permission prompts.")),
+        el("li", {}, el("strong", {}, "Check your device, then open your work tools."), el("p", {}, "Return to this page and select Check device status. Once your device shows Approved, keep Tailscale connected and open the service link provided by your administrator."))),
+      el("p", {class: "member-help-note"}, "Device missing? Check that Tailscale is using the company server above and the same Google account shown on this page.")
+    );
+  } else {
+    body.push(el("p", {role: "status"}, "Your setup address is currently unavailable. Contact your administrator for the company server address before signing in through Tailscale."));
+  }
+  showMemberDrawer("Connect another device", body);
+}
+
+function openRequestDrawer(data, pendingReq) {
+  closeDrawer();
+  const body = [];
+  if (pendingReq) {
+    body.push(
+      el("p", {}, "You already have a pending request awaiting administrator review. You can edit its reason or cancel it from the Pending request card."),
+      el("div", {class: "member-drawer-quote"}, el("strong", {}, "Current pending request"), el("p", {}, pendingReq.reason)),
+      button("Close", "secondary", () => { closeDrawer(); scheduleRefresh(); })
+    );
+  } else if (data.writes === false) {
+    body.push(el("p", {role: "status"}, "Service requests are temporarily unavailable. Contact your company administrator."));
+  } else if (data.blocked) {
+    body.push(el("p", {role: "status"}, "Access changes are temporarily paused while an administrator reconciles the workflow."));
+  } else {
+    const error = el("p", {class: "login-error", role: "alert"});
+    const reason = el("textarea", {id: "followup-reason", name: "reason", rows: "4", maxlength: "1000", required: true, placeholder: "Which service do you need, and what will you use it for?"});
+    const submit = el("button", {type: "submit", class: "primary"}, "Submit request");
+    const cancel = button("Cancel", "secondary", () => { closeDrawer(); scheduleRefresh(); });
+    const generation = epoch;
+    const form = el("form", {class: "member-drawer-form", onsubmit: async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true; error.textContent = "";
+      try {
+        await api("/api/member/request", {reason: reason.value});
+        if (generation === epoch) {
+          closeDrawer();
+          flashMessage = "Service request submitted for administrator review.";
+          await refresh();
+        }
+      } catch (e) {
+        if (generation === epoch && !(e instanceof StaleRequest) && e.name !== "AbortError") {
+          error.textContent = e.message;
+          submit.disabled = false;
+        }
+      }
+    }},
+      el("p", {}, "Request access to an additional internal service. Your existing approved services and devices remain active while an administrator reviews this request."),
+      el("label", {for: "followup-reason", class: "member-field-label"}, "Service and justification"),
+      reason,
+      el("div", {class: "member-form-actions"}, submit, cancel),
+      error
+    );
+    body.push(form);
+  }
+  showMemberDrawer("Request another service", body);
+}
+
+function showMemberDrawer(title, bodyNodes) {
+  const close = el("button", {type: "button", class: "close", "aria-label": "Close", onclick: () => { closeDrawer(); scheduleRefresh(); }}, "×");
+  const dialog = el("dialog", {class: "drawer member-drawer", "aria-label": title},
+    close,
+    el("h2", {}, title),
+    ...bodyNodes
+  );
+  dialog.addEventListener("close", () => {
+    if (openDrawer === dialog) {
+      openDrawer = null;
+      dialog.remove();
+      scheduleRefresh();
+    }
+  });
+  dialog.addEventListener("click", event => {
+    if (event.target === dialog) {
+      closeDrawer();
+      scheduleRefresh();
+    }
+  });
+  document.body.append(dialog);
+  openDrawer = dialog;
+  clearTimeout(timer);
+  dialog.showModal();
+}
+
+function renderTopHeader(email) {
+  headerHost.replaceChildren(
+    el("header", {class: "member-topbar"},
+      el("div", {class: "member-topbar-inner"},
+        el("a", {class: "member-brand", href: "/start"},
+          el("img", {src: "/favicon.svg", alt: "", width: "22", height: "22"}),
+          el("span", {}, "tailgate")
+        ),
+        el("div", {class: "member-topbar-right"},
+          el("span", {class: "member-topbar-email"}, email),
+          el("span", {class: "member-topbar-sep", "aria-hidden": "true"}),
+          button("Sign out", "member-topbar-signout", signout)
+        )
+      )
+    )
+  );
+}
+
+function renderServicesCard(services) {
+  const count = services.length;
+  const countText = count + (count === 1 ? " grant" : " grants");
+  const list = count
+    ? el("div", {class: "member-list"}, ...services.map(svc =>
+        el("div", {class: "member-service-row"},
+          el("span", {class: "member-service-name"}, svc.name),
+          el("span", {class: "member-port-pill"}, svc.port)
+        )
+      ))
+    : el("div", {class: "member-empty"}, "No active service grants yet. Use Request another service to ask an administrator for access.");
+  return el("section", {class: "member-card"},
+    el("div", {class: "member-card-head"},
+      el("h2", {}, "Active services"),
+      el("span", {class: "member-count"}, countText)
+    ),
+    list
+  );
+}
+
+function renderPendingRequestCard(req, data, standalone = false) {
+  const isEditing = editingRequestId === req.id;
+  const error = el("p", {class: "login-error", role: "alert"});
+  const generation = epoch;
+  const writesDisabled = data.writes === false || data.blocked;
+
+  const cardBody = [
+    el("div", {class: "member-pending-head"},
+      el("h2", {}, "Pending request"),
+      el("span", {class: "member-badge member-badge-pending"}, "Awaiting administrator review")
+    )
+  ];
+
+  if (standalone) {
+    cardBody.push(el("p", {class: "member-pending-sub", role: "status"}, "Your request has been sent. Once approved, you'll see active services and instructions to connect your devices here."));
+  }
+
+  if (isEditing) {
+    const textarea = el("textarea", {id: "edit-request-reason", class: "member-edit-textarea", rows: "3", maxlength: "1000", required: true});
+    textarea.value = req.reason;
+    const saveBtn = el("button", {type: "submit", class: "primary member-btn-sm"}, "Save changes");
+    const cancelEditBtn = button("Cancel", "secondary member-btn-sm", () => {
+      editingRequestId = null;
+      renderPortal(lastData);
+      scheduleRefresh();
+    });
+    const form = el("form", {class: "member-edit-form", onsubmit: async event => {
+      event.preventDefault();
+      if (saveBtn.disabled) return;
+      saveBtn.disabled = true; error.textContent = "";
+      try {
+        await api("/api/member/request/edit", {id: req.id, reason: textarea.value});
+        if (generation === epoch) {
+          editingRequestId = null;
+          flashMessage = "Pending request reason updated.";
+          await refresh();
+        }
+      } catch (e) {
+        if (generation === epoch && !(e instanceof StaleRequest) && e.name !== "AbortError") {
+          error.textContent = e.message;
+          saveBtn.disabled = false;
+        }
+      }
+    }},
+      el("label", {for: "edit-request-reason", class: "member-field-label"}, "Edit request reason"),
+      textarea,
+      el("div", {class: "member-card-actions"}, saveBtn, cancelEditBtn),
+      error
+    );
+    cardBody.push(form);
+  } else {
+    cardBody.push(el("p", {class: "member-request-reason"}, req.reason));
+    const cancelBtn = button("Cancel request", "member-btn-danger-text", async () => {
+      if (cancelBtn.disabled) return;
+      cancelBtn.disabled = true; error.textContent = "";
+      try {
+        await api("/api/member/request/cancel", {id: req.id});
+        if (generation === epoch) {
+          editingRequestId = null;
+          flashMessage = "Pending request cancelled.";
+          await refresh();
+        }
+      } catch (e) {
+        if (generation === epoch && !(e instanceof StaleRequest) && e.name !== "AbortError") {
+          error.textContent = e.message;
+          cancelBtn.disabled = false;
+        }
+      }
+    }, {disabled: writesDisabled});
+    const editBtn = button("Edit reason", "secondary member-btn-sm", () => {
+      editingRequestId = req.id;
+      clearTimeout(timer);
+      renderPortal(lastData);
+    }, {disabled: writesDisabled});
+    const actions = [editBtn, cancelBtn];
+    if (standalone) actions.push(button("Check status", "secondary member-btn-sm", refresh));
+    cardBody.push(el("div", {class: "member-card-actions"}, ...actions), error);
+  }
+
+  return el("section", {class: "member-card member-card-pad"}, ...cardBody);
+}
+
+function renderDeviceRow(device, data) {
+  const isConfirming = confirmingDeviceId === device.id;
+  const writesDisabled = data.writes === false || data.blocked;
+  const badges = [
+    el("span", {class: "member-badge member-badge-neutral"}, device.status === "approved" ? "Approved" : "Finishing setup")
+  ];
+  if (device.online) {
+    badges.push(el("span", {class: "member-badge member-badge-online"}, el("span", {class: "member-status-dot", "aria-hidden": "true"}), "Online"));
+  } else if (device.lastSeen && !device.lastSeen.startsWith("0001-")) {
+    const ago = formatRelativeAgo(device.lastSeen);
+    badges.push(el("span", {class: "member-badge member-badge-neutral"}, ago ? "Offline (" + ago + ")" : "Offline"));
+  }
+
+  const metaParts = [];
+  const ip = (device.ipAddresses || []).join(", ");
+  if (ip) metaParts.push(el("span", {class: "member-device-ip"}, ip));
+  const platform = formatPlatform(device);
+  if (platform) {
+    if (metaParts.length) metaParts.push(el("span", {class: "member-meta-sep", "aria-hidden": "true"}, "·"));
+    metaParts.push(el("span", {}, platform));
+  }
+  const expiry = formatExpiry(device.expiry);
+  if (expiry) {
+    if (metaParts.length) metaParts.push(el("span", {class: "member-meta-sep", "aria-hidden": "true"}, "·"));
+    metaParts.push(el("span", {class: expiry.soon ? "member-expiry-soon" : null}, expiry.text));
+  }
+
+  const removeToggle = button("Remove", isConfirming ? "member-remove-btn is-active" : "member-remove-btn", () => {
+    confirmingDeviceId = isConfirming ? null : device.id;
+    renderPortal(lastData);
+    scheduleRefresh();
+  }, {disabled: writesDisabled, "aria-expanded": isConfirming ? "true" : "false"});
+
+  const rowChildren = [
+    el("div", {class: "member-device-top"},
+      el("div", {class: "member-device-info"},
+        el("div", {class: "member-device-title-row"},
+          el("span", {class: "member-device-name"}, device.name),
+          ...badges
+        ),
+        metaParts.length ? el("div", {class: "member-device-meta"}, ...metaParts) : null
+      ),
+      removeToggle
+    )
+  ];
+
+  if (isConfirming) {
+    const error = el("p", {class: "login-error", role: "alert"});
+    const input = el("input", {
+      type: "text",
+      class: "member-confirm-input",
+      placeholder: "Type " + device.name + " to confirm",
+      "aria-label": "Confirm device name " + device.name,
+      autocomplete: "off",
+      spellcheck: "false"
+    });
+    const confirmBtn = el("button", {type: "submit", class: "danger member-btn-sm"}, "Confirm remove");
+    const cancelBtn = button("Cancel", "secondary member-btn-sm", () => {
+      confirmingDeviceId = null;
+      renderPortal(lastData);
+      scheduleRefresh();
+    });
+    const generation = epoch;
+    const confirmForm = el("form", {class: "member-confirm-panel", onsubmit: async event => {
+      event.preventDefault();
+      if (confirmBtn.disabled) return;
+      if (input.value.trim() !== device.name) {
+        error.textContent = "Type the exact device name (" + device.name + ") to confirm removal.";
+        return;
+      }
+      confirmBtn.disabled = true; error.textContent = "";
+      try {
+        await api("/api/member/devices/remove", {id: device.id, confirmation: input.value.trim()});
+        if (generation === epoch) {
+          confirmingDeviceId = null;
+          flashMessage = "Removed " + device.name + " and withdrew its access grants.";
+          await refresh();
+        }
+      } catch (e) {
+        if (generation === epoch && !(e instanceof StaleRequest) && e.name !== "AbortError") {
+          error.textContent = e.message;
+          confirmBtn.disabled = false;
+        }
+      }
+    }},
+      el("p", {class: "member-confirm-copy"}, "Confirm removal of ", el("code", {}, device.name), ". Access grants will be withdrawn before deletion."),
+      el("div", {class: "member-confirm-controls"},
+        input,
+        el("div", {class: "member-confirm-buttons"}, confirmBtn, cancelBtn)
+      ),
+      error
+    );
+    rowChildren.push(confirmForm);
+  }
+
+  return el("div", {class: isConfirming ? "member-device-row is-confirming" : "member-device-row"}, ...rowChildren);
+}
+
+function renderDevicesCard(data) {
+  let body;
+  if (!data.devicesAvailable) {
+    body = el("div", {class: "member-empty", role: "status"}, "Device status is temporarily unavailable. Try again shortly.");
+  } else if (!(data.devices || []).length) {
+    body = el("div", {class: "member-empty", role: "status"}, "No devices enrolled yet. Select Connect another device to enroll your first device with Tailscale.");
+  } else {
+    body = el("div", {class: "member-list"}, ...(data.devices || []).map(device => renderDeviceRow(device, data)));
+  }
+  return el("section", {class: "member-card"},
+    el("div", {class: "member-card-head"},
+      el("h2", {}, "Your devices"),
+      button("Check device status", "secondary member-btn-sm", refresh)
+    ),
+    body
+  );
+}
+
+function renderPortal(data) {
+  if (!data) return;
+  document.title = "Your company access · Tailgate";
+  renderTopHeader(data.email);
+  main.className = "member-portal-main";
+
+  const requests = data.requests || [];
+  const pendingReq = [...requests].reverse().find(r => r.status === "pending") || null;
+  const latest = requests.at(-1) || null;
+  const services = data.services || [];
+
+  const nodes = [];
+
+  if (data.approved) {
+    nodes.push(
+      el("div", {class: "member-page-head"},
+        el("h1", {}, "Your company access"),
+        el("div", {class: "member-head-actions"},
+          button("Connect another device", "secondary", () => openSetupDrawer(data)),
+          button("Request another service", "primary", () => openRequestDrawer(data, pendingReq))
+        )
+      )
+    );
+  } else {
+    nodes.push(el("div", {class: "member-page-head"}, el("h1", {}, "Your company access")));
+  }
+
+  if (flashMessage) {
+    const msg = flashMessage;
+    nodes.push(el("div", {class: "member-flash", role: "status"},
+      el("span", {}, msg),
+      button("Dismiss", "quiet member-flash-close", () => { flashMessage = ""; renderPortal(lastData); })
+    ));
+  }
+
+  if (data.blocked) {
+    nodes.push(el("div", {class: "member-notice-warn", role: "status"}, "Access changes are temporarily paused while an administrator reconciles the workflow."));
+  }
+
+  if (data.approved) {
+    const leftCol = [renderServicesCard(services)];
+    if (pendingReq) {
+      leftCol.push(renderPendingRequestCard(pendingReq, data, false));
+    }
+    const latestApproved = [...requests].reverse().find(r => r.status === "approved");
+    if (latestApproved?.note) {
+      leftCol.push(el("p", {class: "member-admin-note"}, "Administrator note: " + latestApproved.note));
+    }
+    nodes.push(
+      el("div", {class: "member-grid"},
+        el("div", {class: "member-col-left"}, ...leftCol),
+        el("div", {class: "member-col-right"}, renderDevicesCard(data))
+      )
+    );
+  } else if (pendingReq) {
+    nodes.push(el("div", {class: "member-narrow"}, renderPendingRequestCard(pendingReq, data, true)));
+  } else {
+    const cardChildren = [];
+    if (latest?.status === "rejected" || latest?.status === "revoked" || latest?.status === "cancelled") {
+      const statusCopy = latest.status === "revoked"
+        ? "Your previous company access was withdrawn."
+        : latest.status === "cancelled"
+          ? "Your previous request was cancelled."
+          : "Your previous request was declined.";
+      cardChildren.push(el("p", {class: "member-status-note", role: "status"}, statusCopy));
+      if (latest.note) cardChildren.push(el("p", {class: "member-admin-note"}, "Administrator note: " + latest.note));
+    }
+    const error = el("p", {class: "login-error", role: "alert"});
+    const reason = el("textarea", {id: "request-reason", name: "reason", rows: "4", maxlength: "1000", required: true, placeholder: "Which tools do you need, and what will you use them for?"});
+    const submit = el("button", {type: "submit", class: "primary", disabled: data.writes === false || data.blocked}, "Send request");
+    const generation = epoch;
+    const form = el("form", {class: "member-initial-form", onsubmit: async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true; error.textContent = "";
+      try {
+        await api("/api/member/request", {reason: reason.value});
+        if (generation === epoch) {
+          flashMessage = "Access request submitted for administrator review.";
+          await refresh();
+        }
+      } catch (e) {
+        if (generation === epoch && !(e instanceof StaleRequest) && e.name !== "AbortError") {
+          error.textContent = e.message;
+          submit.disabled = false;
+        }
+      }
+    }},
+      el("p", {}, "First, request access to the work tools you need. After your administrator approves the request, this page will show your active services and how to connect your device."),
+      el("label", {for: "request-reason", class: "member-field-label"}, "What access do you need?"),
+      reason,
+      submit,
+      error
+    );
+    cardChildren.push(form);
+    nodes.push(el("div", {class: "member-narrow"}, el("section", {class: "member-card member-card-pad"}, el("h2", {}, "Request company access"), ...cardChildren)));
+  }
+
+  const infoNav = info();
+  if (infoNav) nodes.push(el("footer", {class: "member-footer"}, infoNav));
+  main.replaceChildren(...nodes);
+}
+
 async function refresh() {
   const generation = epoch, currentRefresh = ++refreshID;
   clearTimeout(timer);
   try {
     const data = await api("/api/member");
     if (generation !== epoch || currentRefresh !== refreshID || !signedIn) return;
-    document.title = "Your company access · Tailgate";
-    const requests = data.requests || [], latest = requests.at(-1), error = el("p", {class: "login-error", role: "alert"});
-    const content = [el("h1", {}, "Your company access"), el("p", {class: "member-account"}, "Signed in as " + data.email)];
-    if (data.approved) {
-      content.push(el("h2", {}, "You're approved — connect your device"), el("p", {}, "You're signed in to the Tailgate website. Next, connect your work device using the Tailscale app. Repeat these steps on each device you want to use."));
-      if (latest?.note) content.push(el("p", {}, "Administrator note: " + latest.note));
-      if (latest?.auto_access?.service) content.push(el("p", {}, "Approved service: " + latest.auto_access.service + "."));
-      if (data.controlURL) content.push(
-        el("ol", {class: "member-steps"},
-          el("li", {}, el("strong", {}, "Install and open Tailscale."), el("p", {}, el("a", {href: "https://tailscale.com/download"}, "Download Tailscale"), " on your work device. If it's already installed, open it and continue.")),
-          el("li", {}, el("strong", {}, "Choose the company server."), el("p", {}, "Use the custom control server option in Tailscale and enter this address:"), el("code", {}, data.controlURL),
-            el("p", {}, "On macOS with an existing account: open Tailscale → Settings → Accounts, then the down arrow at the bottom left. Enter the address above and choose Add account."),
-            el("p", {}, "Setting up a Mac for the first time? Open Tailscale, then paste this command into Terminal and press Return:"),
-            el("code", {}, "/Applications/Tailscale.app/Contents/MacOS/Tailscale login --login-server=" + data.controlURL),
-            el("p", {}, el("a", {href: "https://tailscale.com/docs/how-to/set-up-custom-control-server", target: "_blank", rel: "noopener noreferrer"}, "Windows, Linux, iPhone and Android setup instructions"), " — choose your device on that page and use the server address above.")),
-          el("li", {}, el("strong", {}, "Sign in with your company Google account."), el("p", {}, "Follow the sign-in link opened or shown by Tailscale. In the browser, choose ", el("strong", {}, data.email), ". If Google selects a personal account, choose Use another account. Finish the browser confirmation and any device or VPN permission prompts.")),
-          el("li", {}, el("strong", {}, "Check your device, then open your work tools."), el("p", {}, "Return to this page and select Check device status below. Once your device shows Approved, keep Tailscale connected and open the service link provided by your administrator. Each work tool may still ask you to sign in."))),
-        el("p", {}, "Device missing? Check that Tailscale is using the company server above and the same Google account shown on this page. If setup stays unfinished or a work tool won't open, contact your administrator with the device name and the message you see."));
-      else content.push(el("p", {role: "status"}, "Your setup address is currently unavailable. Contact your administrator for the company server address before signing in through Tailscale."));
-      content.push(el("h3", {}, "Your devices"));
-      if (!data.devicesAvailable) content.push(el("p", {role: "status"}, "Device status is temporarily unavailable. Try again shortly."));
-      else if (!(data.devices || []).length) content.push(el("p", {role: "status"}, "No devices enrolled yet. After you sign in through Tailscale, your device will appear here."));
-      else content.push(el("ul", {class: "member-devices"}, ...(data.devices || []).map(device => el("li", {}, device.name + " — " + (device.status === "approved" ? "Approved" : "Finishing setup")))));
-      content.push(button("Check device status", "secondary", refresh));
-      timer = setTimeout(refresh, 30000);
-    } else if (latest?.status === "pending") {
-      content.push(el("h2", {}, "Awaiting administrator review"), el("p", {role: "status"}, "Your request has been sent. Your next step is to wait for approval; this page checks automatically. Once approved, you’ll see instructions here to install Tailscale and sign in on your device."), el("p", {}, "Requested access: " + latest.reason), button("Check status", "secondary", refresh));
-      timer = setTimeout(refresh, 30000);
-    } else {
-      if (latest?.status === "rejected" || latest?.status === "revoked") content.push(el("p", {role: "status"}, latest.status === "revoked" ? "Your previous company access was withdrawn." : "Your previous request was declined."), latest.note ? el("p", {}, "Administrator note: " + latest.note) : null);
-      const reason = el("textarea", {id: "request-reason", name: "reason", rows: "4", maxlength: "1000", required: "", placeholder: "Which tools do you need, and what will you use them for?"});
-      const submit = el("button", {type: "submit", class: "primary"}, "Send request");
-      const form = el("form", {onsubmit: async event => {
-        event.preventDefault(); if (submit.disabled) return;
-        submit.disabled = true; error.textContent = "";
-        try { await api("/api/member/request", {reason: reason.value}); if (generation === epoch) await refresh(); }
-        catch (e) { if (generation === epoch && !(e instanceof StaleRequest) && e.name !== "AbortError") { error.textContent = e.message; submit.disabled = false; } }
-      }}, el("label", {for: "request-reason"}, "What access do you need?"), reason, submit, error);
-      content.push(el("p", {}, "First, request access to the work tools you need. After your administrator approves the request, this page will show you how to connect your device and sign in."), form);
+    lastData = data;
+    if (confirmingDeviceId && !(data.devices || []).some(d => d.id === confirmingDeviceId)) {
+      confirmingDeviceId = null;
     }
-    content.push(button("Sign out", "quiet", signout));
-    shell(...content);
+    if (editingRequestId && !(data.requests || []).some(r => r.id === editingRequestId && r.status === "pending")) {
+      editingRequestId = null;
+    }
+    renderPortal(data);
+    scheduleRefresh();
   } catch (e) {
     if (generation !== epoch || e instanceof StaleRequest || e.name === "AbortError") return;
     shell(el("h1", {}, "Your company access"), el("p", {class: "login-error", role: "alert"}, e.message), button("Try again", "secondary", refresh), button("Sign out", "quiet", signout));
   }
 }
+
 (async () => {
   try {
     const session = await api("/api/session");

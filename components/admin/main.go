@@ -385,7 +385,7 @@ func (a *app) handler() http.Handler {
 				respond(w, 200, map[string]bool{"ok": true})
 				return
 			}
-			if r.URL.Path == "/api/member" || r.URL.Path == "/api/member/request" {
+			if r.URL.Path == "/api/member" || strings.HasPrefix(r.URL.Path, "/api/member/") {
 				a.memberRequest(w, r, s)
 				return
 			}
