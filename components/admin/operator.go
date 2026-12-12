@@ -46,31 +46,37 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	w := a.workflow
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return err
 	}
 	var userAccess []userServiceAccess
+	w.mu.RLock()
 	if request.UserService != nil {
 		if request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated {
+			w.mu.RUnlock()
 			return errors.New("a user service change must be reviewed separately")
 		}
 		if w.state.Blocked != "" || w.state.Pending != "" {
+			w.mu.RUnlock()
 			return errors.New("restore workflow before changing user permissions")
 		}
 		request.Plan, userAccess, err = w.withUserService(nodes, w.state.UserAccess, *request.UserService)
 		if err != nil {
+			w.mu.RUnlock()
 			return err
 		}
 	}
 	if request.MigrateUserServices {
 		if w.state.Blocked != "" || w.state.Pending != "" {
+			w.mu.RUnlock()
 			return errors.New("restore workflow before migrating user permissions")
 		}
 		userAccess = w.effectiveUserAccess(nodes)
 		if err = validateUserAccess(userAccess); err != nil {
+			w.mu.RUnlock()
 			return err
 		}
 		request.Plan = compileUserServices(w.state.Plan, userAccess, nodes, w)
@@ -83,13 +89,17 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 		validationNodes, _ = w.reauthProjection(request.Plan, nodes)
 	}
 	if err = validatePlan(&request.Plan, validationNodes, w); err != nil {
+		w.mu.RUnlock()
 		return err
 	}
+	revision := w.state.Revision
+	blocked := w.state.Blocked
+	w.mu.RUnlock()
 	inventory := inventoryDigest(nodes)
 	if !apply {
-		return json.NewEncoder(out).Encode(map[string]any{"revision": w.state.Revision, "inventory": inventory, "plan": request.Plan, "user_access": userAccess, "blocked": w.state.Blocked, "apply": false})
+		return json.NewEncoder(out).Encode(map[string]any{"revision": revision, "inventory": inventory, "plan": request.Plan, "user_access": userAccess, "blocked": blocked, "apply": false})
 	}
-	if request.Revision != w.state.Revision || request.Inventory != inventory {
+	if request.Revision != revision || request.Inventory != inventory {
 		return errors.New("operator request inventory or revision changed; review again")
 	}
 	if request.RestoreReauthenticated {
@@ -100,33 +110,46 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 		inventory = inventoryDigest(nodes)
 	}
 	if request.Reconcile {
+		w.mu.RLock()
 		bootstrap := len(w.state.Receipts) == 0 && len(w.state.Plan.Devices) == 0 && len(w.state.Plan.Grants) == 0
 		if !bootstrap {
 			if w.state.Blocked == "" && w.state.Pending == "" {
+				w.mu.RUnlock()
 				return errors.New("operator reconciliation requires a blocked approval workflow")
 			}
 			if !w.state.DenialVerified || w.state.Pending != "" || len(w.state.Plan.Devices) != 0 || len(w.state.Plan.Grants) != 0 {
+				w.mu.RUnlock()
 				return errors.New("operator recovery requires verified deny-all and an empty current plan")
 			}
 		}
+		w.mu.RUnlock()
 		if err = a.reconcileWorkflow(ctx, true, request.Actor); err != nil {
 			return err
 		}
 	}
+	w.mu.Lock()
 	if w.state.Blocked != "" || w.state.Pending != "" {
+		w.mu.Unlock()
 		return errors.New("workflow is blocked; explicit reconciliation is required")
 	}
 	if len(w.state.Proposals) >= 128 {
+		w.mu.Unlock()
 		return errors.New("pending proposal limit reached")
 	}
 	id := randomToken()
 	w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: inventory, Plan: request.Plan, UserAccess: userAccess, Comment: request.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: request.Actor})
 	w.record(request.Actor, "proposed", id)
 	if err = w.store.write(w.state); err != nil {
+		w.mu.Unlock()
 		return err
 	}
+	w.mu.Unlock()
 	if err = a.applyProposal(ctx, id, request.Actor); err != nil {
 		return err
 	}
-	return json.NewEncoder(out).Encode(map[string]any{"revision": w.state.Revision, "proposal": id, "status": "approved", "plan": w.state.Plan})
+	w.mu.RLock()
+	finalRevision := w.state.Revision
+	finalPlan := copyPlan(w.state.Plan)
+	w.mu.RUnlock()
+	return json.NewEncoder(out).Encode(map[string]any{"revision": finalRevision, "proposal": id, "status": "approved", "plan": finalPlan})
 }

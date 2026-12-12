@@ -172,12 +172,15 @@ func (w *workflow) compileAccess(plan accessPlan) (string, error) {
 // other divergence is left to the existing guards.
 func (a *app) syncSSHAccess(ctx context.Context) error {
 	w := a.workflow
+	w.mu.RLock()
 	desired, err := w.compileAccess(w.state.Plan)
+	policyHash := w.state.PolicyHash
+	w.mu.RUnlock()
 	if err != nil {
 		return err
 	}
 	h, err := canonicalPolicy(desired)
-	if err != nil || h == w.state.PolicyHash {
+	if err != nil || h == policyHash {
 		return err
 	}
 	live, err := a.currentPolicy(ctx)
@@ -192,10 +195,13 @@ func (a *app) syncSSHAccess(ctx context.Context) error {
 	if err = a.putPolicy(ctx, desired); err != nil {
 		return err
 	}
+	w.mu.Lock()
 	w.state.PolicyHash = h
 	w.state.Revision++
 	w.record("system", "SSH access configuration applied", "")
-	return w.store.write(w.state)
+	err = w.store.write(w.state)
+	w.mu.Unlock()
+	return err
 }
 
 func policyWithoutSSH(raw string) (string, bool) {
