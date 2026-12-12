@@ -32,6 +32,24 @@ class DOMNode {
       this.children.push(child);
     }
   }
+  prepend(...children) {
+    const normalized = children.map((child) => {
+      if (!(child instanceof DOMNode)) {
+        const text = new DOMNode();
+        text.ownText = String(child);
+        child = text;
+      }
+      child.parent = this;
+      return child;
+    });
+    this.children.unshift(...normalized);
+  }
+  remove() {
+    if (!this.parent) return;
+    const index = this.parent.children.indexOf(this);
+    if (index !== -1) this.parent.children.splice(index, 1);
+    this.parent = null;
+  }
   replaceChildren(...children) {
     for (const child of this.children) child.parent = null;
     this.children = [];
@@ -1022,3 +1040,172 @@ test("skip link stays hidden on login and focuses main without changing the acti
   await h.run("showLogin()");
   assertSignedOut(h);
 });
+
+test("refresh failure shows a dismissible top banner without wiping the active view or open modal", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow = ${JSON.stringify(workflowFixture)}; location.hash = '#access'; render(); planEditor();`);
+  assert.equal(h.element("modal").open, true);
+
+  const failedRefresh = h.run("refresh()");
+  h.take("/api/snapshot").reply({ error: "Coordinator temporarily unavailable" }, 502);
+  await failedRefresh;
+
+  const banner = h.document.querySelector("#refresh-banner");
+  assert.ok(banner, "refresh failure shows top banner");
+  assert.equal(banner.attributes.get("role"), "alert");
+  assert.match(banner.textContent, /Coordinator temporarily unavailable/);
+  assert.match(h.element("main").textContent, /Access approvals/, "active view stays intact");
+  assert.equal(h.element("modal").open, true, "open modal stays intact");
+
+  // Retry button calls refresh() and clears the banner on success.
+  const retry = banner.querySelectorAll("button").find((b) => b.textContent === "Retry");
+  const retryRun = retry.dispatch("click");
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: workflowFixture });
+  await retryRun;
+  assert.equal(h.document.querySelector("#refresh-banner"), null, "successful refresh clears banner");
+
+  // Dismiss removes the banner, and clearProtectedState also clears it.
+  const failedAgain = h.run("refresh()");
+  h.take("/api/snapshot").reply({ error: "Transient 503" }, 503);
+  await failedAgain;
+  const dismiss = h.document.querySelector("#refresh-banner").querySelectorAll("button").find((b) => b.textContent === "Dismiss");
+  await dismiss.dispatch("click");
+  assert.equal(h.document.querySelector("#refresh-banner"), null, "Dismiss removes banner");
+
+  const failedThird = h.run("refresh()");
+  h.take("/api/snapshot").reply({ error: "Transient 503" }, 503);
+  await failedThird;
+  assert.ok(h.document.querySelector("#refresh-banner"));
+  h.run("clearProtectedState()");
+  assert.equal(h.document.querySelector("#refresh-banner"), null, "clearProtectedState clears banner");
+});
+
+test("error toasts use role=alert and persist until dismissed", async () => {
+  const h = await signedIn();
+  h.run(`toast("Action failed", { error: true });`);
+  const toastEl = h.element("toast");
+  assert.equal(toastEl.hidden, false);
+  assert.equal(toastEl.attributes.get("role"), "alert");
+  assert.ok(toastEl.className.split(/\s+/).includes("toast-error"));
+  assert.match(toastEl.textContent, /Action failed/);
+  const dismiss = toastEl.querySelector("button");
+  assert.ok(dismiss, "error toast has a dismiss button");
+  await dismiss.dispatch("click");
+  assert.equal(toastEl.hidden, true);
+  assert.equal(toastEl.attributes.get("role"), "status");
+});
+
+test("workflow modals show inline errors, disable submit while pending, and retry with live revision and inventory", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow = ${JSON.stringify(workflowFixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modalEl = h.element("modal");
+  const draft = modalEl.querySelector("textarea");
+  const submit = modalEl.querySelectorAll("button").find((b) => b.textContent === "Submit for review");
+
+  // Invalid JSON shows inline modal alert without issuing a request.
+  draft.value = "{bad json";
+  await submit.dispatch("click");
+  assert.equal(h.requests.length, 0);
+  const inlineErr = modalEl.querySelector(".modal-error");
+  assert.equal(inlineErr.hidden, false);
+  assert.equal(inlineErr.attributes.get("role"), "alert");
+  assert.match(inlineErr.textContent, /valid JSON/);
+
+  // Valid JSON conflict keeps modal open, displays inline error, refreshes tokens, and retries with live revision.
+  draft.value = JSON.stringify(workflowFixture.plan, null, 2);
+  const firstSubmit = submit.dispatch("click");
+  assert.equal(submit.disabled, true, "submit button disabled while pending");
+  const req1 = h.take("/api/workflow/propose");
+  assert.equal(JSON.parse(req1.options.body).revision, 4);
+  req1.reply({ error: "inventory or revision changed; refresh before proposing" }, 409);
+  await settle();
+  const updatedWorkflow = { ...workflowFixture, revision: 5, inventory: "updated-inventory-fingerprint" };
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: updatedWorkflow });
+  await firstSubmit;
+
+  assert.equal(modalEl.open, true, "modal stays open on error");
+  assert.equal(submit.disabled, false, "submit button re-enabled after failure");
+  assert.equal(inlineErr.hidden, false);
+  assert.match(inlineErr.textContent, /revision changed/);
+
+  // Second submit uses updated revision 5 and updated inventory.
+  const secondSubmit = submit.dispatch("click");
+  const req2 = h.take("/api/workflow/propose");
+  assert.equal(JSON.parse(req2.options.body).revision, 5);
+  assert.equal(JSON.parse(req2.options.body).inventory, "updated-inventory-fingerprint");
+  req2.reply({ ok: true, proposal_id: "new-prop" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: updatedWorkflow });
+  await secondSubmit;
+  assert.equal(modalEl.open, false);
+
+  // editService() also shows inline errors and retries with live revision.
+  h.run(`editService();`);
+  const saveSvc = modalEl.querySelectorAll("button").find((b) => b.textContent === "Save service");
+  modalEl.querySelectorAll("input").find((i) => i.attributes.get("aria-label") === "Service name").value = "Internal API";
+  const svcAttempt1 = saveSvc.dispatch("click");
+  const svcReq1 = h.take("/api/workflow/service-save");
+  assert.equal(JSON.parse(svcReq1.options.body).revision, 5);
+  svcReq1.reply({ error: "revision conflict" }, 409);
+  await settle();
+  const workflowRev6 = { ...updatedWorkflow, revision: 6, inventory: "rev6-inventory" };
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: workflowRev6 });
+  await svcAttempt1;
+  assert.equal(modalEl.open, true);
+  assert.match(modalEl.querySelector(".modal-error").textContent, /revision conflict/);
+  const svcAttempt2 = saveSvc.dispatch("click");
+  const svcReq2 = h.take("/api/workflow/service-save");
+  assert.equal(JSON.parse(svcReq2.options.body).revision, 6);
+  assert.equal(JSON.parse(svcReq2.options.body).inventory, "rev6-inventory");
+  svcReq2.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: workflowRev6 });
+  await svcAttempt2;
+  assert.equal(modalEl.open, false);
+});
+
+test("blocked workflow renders drift detail, recovery steps, and last approved plan recovery draft", async () => {
+  const h = await signedIn();
+  const savedPlan = {
+    device_ids: ["1"],
+    teams: [{ name: "developers", device_ids: ["1"] }],
+    grants: [{ team: "developers", destination_ids: ["1"], ports: ["tcp:443"] }],
+  };
+  const blockedWorkflow = {
+    ...workflowFixture,
+    blocked: "Approved inventory changed or expired; access withdrawn",
+    blocked_detail: "device 1: Approval or device has expired; delete and re-enroll",
+    denial_verified: true,
+    plan: { device_ids: [], teams: [], grants: [] },
+    last_plan: savedPlan,
+  };
+  h.run(`data.workflow = ${JSON.stringify(blockedWorkflow)}; location.hash = '#access'; render();`);
+  const mainText = h.element("main").textContent;
+  assert.match(mainText, /Drift cause: device 1: Approval or device has expired/);
+  assert.match(mainText, /Recovery checklist/);
+  assert.match(mainText, /Verify deny-all and reconcile to clear the block/);
+
+  // Preview last approved plan opens a read-only dialog with the saved plan.
+  const previewBtn = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Preview last approved plan");
+  assert.ok(previewBtn, "Preview last approved plan button is rendered when last_plan is present");
+  await previewBtn.dispatch("click");
+  assert.equal(h.element("modal").open, true);
+  assert.match(h.element("modal").textContent, /"developers"/);
+  h.element("modal").close();
+
+  // After reconciliation (unblocked with last_plan still present), planEditor offers Load last approved plan.
+  const reconciledWorkflow = { ...blockedWorkflow, blocked: "", blocked_detail: "", denial_verified: false };
+  h.run(`data.workflow = ${JSON.stringify(reconciledWorkflow)}; render(); planEditor();`);
+  const loadBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Load last approved plan");
+  assert.ok(loadBtn, "Load last approved plan button appears in planEditor when last_plan is present");
+  await loadBtn.dispatch("click");
+  const loaded = JSON.parse(h.element("modal").querySelector("textarea").value);
+  assert.deepEqual(loaded, savedPlan);
+
+  // Legacy workflow without last_plan omits recovery draft buttons.
+  h.run(`data.workflow = ${JSON.stringify({ ...workflowFixture, blocked: "Blocked without last plan" })}; render();`);
+  assert.equal(h.element("main").querySelectorAll("button").find((b) => b.textContent === "Preview last approved plan"), undefined);
+  h.run(`data.workflow = ${JSON.stringify(workflowFixture)}; render(); planEditor();`);
+  assert.equal(h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Load last approved plan"), undefined);
+});
+

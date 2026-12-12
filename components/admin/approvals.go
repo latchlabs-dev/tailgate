@@ -92,7 +92,9 @@ type workflowState struct {
 	PolicyHash     string                   `json:"policy_hash"`
 	Pending        string                   `json:"pending"`
 	Blocked        string                   `json:"blocked"`
+	BlockedDetail  string                   `json:"blocked_detail,omitempty"`
 	DenialVerified bool                     `json:"denial_verified"`
+	LastPlan       *accessPlan              `json:"last_plan,omitempty"`
 	Requests       []companyRequest         `json:"requests,omitempty"`
 	AutoExcluded   map[string]string        `json:"auto_excluded,omitempty"`
 }
@@ -121,8 +123,10 @@ type workflowView struct {
 	Inventory      string              `json:"inventory"`
 	Writes         bool                `json:"writes"`
 	Blocked        string              `json:"blocked"`
+	BlockedDetail  string              `json:"blocked_detail,omitempty"`
 	DenialVerified bool                `json:"denial_verified"`
 	Plan           accessPlan          `json:"plan"`
+	LastPlan       *accessPlan         `json:"last_plan,omitempty"`
 	Devices        []pendingDevice     `json:"devices"`
 	Proposals      []accessProposal    `json:"proposals"`
 	Audit          []workflowAudit     `json:"audit"`
@@ -273,6 +277,34 @@ func loadWorkflow(path string) (*workflow, error) {
 }
 func emptyPlan() accessPlan {
 	return accessPlan{Devices: []string{}, Teams: []accessTeam{}, Grants: []accessGrant{}}
+}
+func planHasAccess(p accessPlan) bool {
+	return len(p.Devices) > 0 || len(p.Teams) > 0 || len(p.Grants) > 0 || len(p.Transport) > 0
+}
+func clonePlan(p accessPlan) accessPlan {
+	out := accessPlan{
+		Devices: append([]string{}, p.Devices...),
+		Teams:   make([]accessTeam, len(p.Teams)),
+		Grants:  make([]accessGrant, len(p.Grants)),
+	}
+	if out.Devices == nil {
+		out.Devices = []string{}
+	}
+	for i, t := range p.Teams {
+		out.Teams[i] = accessTeam{Name: t.Name, Devices: append([]string{}, t.Devices...)}
+	}
+	for i, g := range p.Grants {
+		out.Grants[i] = accessGrant{Team: g.Team, Destinations: append([]string{}, g.Destinations...), Ports: append([]string{}, g.Ports...)}
+	}
+	if len(p.Transport) > 0 {
+		out.Transport = make([]transportGrant, len(p.Transport))
+		for i, tg := range p.Transport {
+			tgCopy := tg
+			tgCopy.Sources = append([]string{}, tg.Sources...)
+			out.Transport[i] = tgCopy
+		}
+	}
+	return out
 }
 func digest(v any) string {
 	b, _ := json.Marshal(v)
@@ -513,7 +545,7 @@ func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &workflowView{Users: w.permissionUsers(nodes), ServiceAccess: w.effectiveUserAccess(nodes), Services: serviceInventory(w.state), Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	v := &workflowView{Users: w.permissionUsers(nodes), ServiceAccess: w.effectiveUserAccess(nodes), Services: serviceInventory(w.state), Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
 	for _, n := range nodes {
 		ok, reason := w.eligible(n)
 		email := n.UserIdentity.Email
@@ -611,8 +643,20 @@ func (a *app) policyGuard(ctx context.Context) error {
 	return nil
 }
 func (a *app) blockWorkflow(reason string) error {
+	return a.blockWorkflowWithDetail(reason, "")
+}
+func (a *app) blockWorkflowWithDetail(reason, detail string) error {
 	w := a.workflow
 	newFailure := w.state.Blocked != reason || w.state.DenialVerified || w.state.Pending != ""
+	if detail != "" {
+		w.state.BlockedDetail = detail
+	} else if w.state.Blocked != reason {
+		w.state.BlockedDetail = ""
+	}
+	if planHasAccess(w.state.Plan) {
+		saved := clonePlan(w.state.Plan)
+		w.state.LastPlan = &saved
+	}
 	w.state.Blocked = reason
 	w.state.DenialVerified = false
 	w.state.Pending = ""
@@ -739,9 +783,13 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	if err != nil {
 		w.state.Proposals[index].Status = "failed"
-		return a.blockWorkflow("Policy application failed; review reconciliation and re-enrollment requirements")
+		return a.blockWorkflowWithDetail("Policy application failed; review reconciliation and re-enrollment requirements", err.Error())
 	}
 	w.state.Plan = p.Plan
+	if planHasAccess(p.Plan) {
+		w.state.LastPlan = nil
+	}
+	w.state.BlockedDetail = ""
 	if p.UserAccess != nil {
 		w.state.UserAccess = p.UserAccess
 	}
@@ -972,6 +1020,7 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 		w.state.Plan = emptyPlan()
 		w.state.Pending = ""
 		w.state.Blocked = ""
+		w.state.BlockedDetail = ""
 		w.state.DenialVerified = false
 		w.state.PolicyHash, _ = canonicalPolicy(p)
 		w.state.Revision++
@@ -980,18 +1029,18 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 	}
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
-		return a.blockWorkflow("Authoritative inventory unavailable; access cannot be verified")
+		return a.blockWorkflowWithDetail("Authoritative inventory unavailable; access cannot be verified", err.Error())
 	}
 	if err = a.policyGuard(ctx); err != nil {
-		return a.blockWorkflow("Policy changed outside the approval workflow")
+		return a.blockWorkflowWithDetail("Policy changed outside the approval workflow", err.Error())
 	}
 	nodes, err = a.restoreReauthenticated(ctx, w.state.Plan, nodes, who)
 	if err != nil {
-		return a.blockWorkflow("Approved identity restoration failed; review required")
+		return a.blockWorkflowWithDetail("Approved identity restoration failed; review required", err.Error())
 	}
 	copyPlan := w.state.Plan
 	if err = validatePlan(&copyPlan, nodes, w); err != nil {
-		return a.blockWorkflow("Approved inventory changed or expired; access withdrawn")
+		return a.blockWorkflowWithDetail("Approved inventory changed or expired; access withdrawn", err.Error())
 	}
 	if err = a.syncSSHAccess(ctx); err != nil {
 		return errors.New("SSH access configuration could not be applied: " + err.Error())

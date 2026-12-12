@@ -564,3 +564,117 @@ func TestWorkflowSnapshotEmptyCollectionsAreArraysWithoutChangingLedger(t *testi
 		}
 	}
 }
+
+func TestDriftProjectsBlockedDetailAndPreservesLastPlanAcrossReconciliation(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	expectedPlan := f.a.workflow.state.Plan
+
+	// Expire device 1's receipt to trigger validatePlan drift.
+	r := f.a.workflow.state.Receipts["1"]
+	r.Expiry = time.Now().Add(-time.Second).UTC().Format(time.RFC3339)
+	f.a.workflow.state.Receipts["1"] = r
+	f.nodes[0].Expiry = ""
+
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
+		t.Fatal("expected drift error")
+	}
+	if !strings.Contains(f.a.workflow.state.BlockedDetail, "device 1:") {
+		t.Fatalf("expected concrete validatePlan detail, got %q", f.a.workflow.state.BlockedDetail)
+	}
+	if f.a.workflow.state.LastPlan == nil || len(f.a.workflow.state.LastPlan.Devices) != len(expectedPlan.Devices) {
+		t.Fatalf("expected LastPlan to preserve previous approved plan, got %+v", f.a.workflow.state.LastPlan)
+	}
+	view, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.BlockedDetail != f.a.workflow.state.BlockedDetail || view.LastPlan == nil || len(view.LastPlan.Grants) != 1 {
+		t.Fatalf("snapshot did not project BlockedDetail and LastPlan: %+v", view)
+	}
+
+	// Running blockWorkflow again while already blocked must not overwrite LastPlan with emptyPlan.
+	_ = f.a.blockWorkflow("Repeated block while already blocked")
+	if f.a.workflow.state.LastPlan == nil || len(f.a.workflow.state.LastPlan.Devices) != len(expectedPlan.Devices) {
+		t.Fatalf("second block overwrote LastPlan: %+v", f.a.workflow.state.LastPlan)
+	}
+
+	// Explicit reconciliation clears Blocked and BlockedDetail while keeping LastPlan.
+	rec := f.request("reconcile", map[string]any{})
+	if rec.Code != 200 {
+		t.Fatalf("reconcile failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if f.a.workflow.state.Blocked != "" || f.a.workflow.state.BlockedDetail != "" {
+		t.Fatalf("expected Blocked and BlockedDetail cleared, got %q / %q", f.a.workflow.state.Blocked, f.a.workflow.state.BlockedDetail)
+	}
+	if f.a.workflow.state.LastPlan == nil || len(f.a.workflow.state.LastPlan.Devices) != len(expectedPlan.Devices) {
+		t.Fatalf("explicit reconcile cleared LastPlan prematurely: %+v", f.a.workflow.state.LastPlan)
+	}
+
+	// Verify LastPlan persists across ledger reload.
+	f.a.workflow.store.close()
+	cfg := credential(t, "workflow-reload-lastplan.json", `{"state_path":"`+f.ledgerPath+`","allowed_domains":["example.com"]}`)
+	reloaded, err := loadWorkflow(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reloaded.store.close)
+	f.a.workflow = reloaded
+	if reloaded.state.LastPlan == nil || len(reloaded.state.LastPlan.Devices) != len(expectedPlan.Devices) {
+		t.Fatalf("LastPlan did not survive reload: %+v", reloaded.state.LastPlan)
+	}
+
+	// Applying a new non-empty plan clears LastPlan.
+	newPlan := accessPlan{Devices: []string{"2"}, Teams: []accessTeam{}, Grants: []accessGrant{}}
+	propID := f.propose(t, newPlan)
+	res := f.request("approve", map[string]string{"id": propID})
+	if res.Code != 200 {
+		t.Fatalf("approve new plan failed: %d %s", res.Code, res.Body.String())
+	}
+	if f.a.workflow.state.LastPlan != nil {
+		t.Fatalf("expected LastPlan cleared after applying non-empty plan, got %+v", f.a.workflow.state.LastPlan)
+	}
+}
+
+func TestPolicyGuardDriftProjectsBlockedDetail(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.policy = `{"grants":[{"src":["*"],"dst":["*"],"ip":["*"]}]}`
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
+		t.Fatal("expected policy drift error")
+	}
+	if !strings.Contains(f.a.workflow.state.BlockedDetail, "policy changed outside the approval workflow") {
+		t.Fatalf("expected policyGuard detail, got %q", f.a.workflow.state.BlockedDetail)
+	}
+	if f.a.workflow.state.LastPlan == nil || len(f.a.workflow.state.LastPlan.Devices) != 2 {
+		t.Fatalf("expected LastPlan saved on policy drift, got %+v", f.a.workflow.state.LastPlan)
+	}
+}
+
+func TestLegacyLedgerWithoutBlockedDetailOrLastPlanLoadsCleanly(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.workflow.store.close()
+	legacy := `{"version":1,"revision":2,"plan":{"device_ids":[],"teams":[],"grants":[]},"receipts":{},"proposals":[],"audit":[],"policy_hash":"","pending":"","blocked":"","denial_verified":false}`
+	if err := os.WriteFile(f.ledgerPath, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := credential(t, "legacy-workflow.json", `{"state_path":"`+f.ledgerPath+`","allowed_domains":["example.com"]}`)
+	reloaded, err := loadWorkflow(cfg)
+	if err != nil {
+		t.Fatalf("legacy ledger failed to load: %v", err)
+	}
+	t.Cleanup(reloaded.store.close)
+	f.a.workflow = reloaded
+	if reloaded.state.BlockedDetail != "" || reloaded.state.LastPlan != nil {
+		t.Fatalf("unexpected fields on legacy ledger: detail=%q lastPlan=%+v", reloaded.state.BlockedDetail, reloaded.state.LastPlan)
+	}
+	view, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(view)
+	if strings.Contains(string(raw), "blocked_detail") || strings.Contains(string(raw), "last_plan") {
+		t.Fatalf("expected omitempty for absent drift fields, got %s", string(raw))
+	}
+}
+
