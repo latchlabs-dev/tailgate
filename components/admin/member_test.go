@@ -189,3 +189,103 @@ func TestMemberGoogleRequiresVerifiedCompanyDomainAndUnchangedTokenValidation(t 
 		t.Fatal("removed company domain kept its session")
 	}
 }
+func TestMemberGoogleErrorPreservesMemberFlowAndRecoveryCopy(t *testing.T) {
+	f := newGoogleFixture(t)
+	workflow := newApprovalFixture(t)
+	f.a.workflow = workflow.a.workflow
+	f.a.o.publicSite = "https://control.example.com"
+	f.a.google.memberDomains = map[string]bool{"corp.example": true}
+
+	startMember := func() (string, string) {
+		t.Helper()
+		w := call(f.a, "GET", "/auth/google/member/start", "", "", "", "", "admin.example.com")
+		if w.Code != http.StatusSeeOther {
+			t.Fatalf("member login start %d", w.Code)
+		}
+		u, err := url.Parse(w.Header().Get("Location"))
+		if err != nil {
+			t.Fatalf("invalid redirect: %v", err)
+		}
+		state := u.Query().Get("state")
+		flow := f.a.google.flows[state]
+		if flow == nil || !flow.member {
+			t.Fatal("member flow not stored")
+		}
+		f.mu.Lock()
+		f.nonce, f.verifier = flow.nonce, flow.verifier
+		f.mu.Unlock()
+		c := w.Result().Cookies()[0]
+		return state, c.Name + "=" + c.Value
+	}
+
+	assertMemberErrorRedirect := func(w *httptest.ResponseRecorder, wantReason string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(w.Header().Get("Location"))
+		if err != nil || w.Code != http.StatusSeeOther || sessionCookie(w) != nil || u.Scheme != "" || u.Host != "" || u.Path != "/auth/google/error" || len(u.Query()) != 3 || u.Query().Get("reason") != wantReason || u.Query().Get("flow") != "member" || !googleReferencePattern.MatchString(u.Query().Get("ref")) {
+			t.Fatalf("member rejection did not preserve flow=member (%d %q)", w.Code, w.Header().Get("Location"))
+		}
+		return u
+	}
+
+	// Rejected member callback (account outside company domain) preserves flow=member.
+	state, binding := startMember()
+	f.mu.Lock()
+	f.mode = "unapproved-email"
+	f.mu.Unlock()
+	w := f.callback(state, binding)
+	u := assertMemberErrorRedirect(w, "account-not-approved")
+	page := call(f.a, "GET", u.String(), "", "", "", "", "admin.example.com")
+	if page.Code != http.StatusForbidden || page.Header().Get("Content-Type") != "text/html; charset=utf-8" || sessionCookie(page) != nil {
+		t.Fatalf("member error page unexpected response: %d", page.Code)
+	}
+	body := page.Body.String()
+	for _, expected := range []string{
+		"Sign-in unsuccessful",
+		"This Google account is not approved for company access. Sign in with your company Google account, or contact your administrator.",
+		u.Query().Get("ref"),
+		`href="/auth/google/member/start"`,
+		`aria-label="Sign in with Google"`,
+		`Administrator? <a href="/">Admin login</a>`,
+		"https://control.example.com/privacy",
+	} {
+		if !strings.Contains(body, expected) {
+			t.Fatalf("member account-not-approved error page missing %q", expected)
+		}
+	}
+	if strings.Contains(body, `href="/auth/google/start"`) || strings.Contains(body, `href="/start"`) {
+		t.Fatal("member error page linked to admin retry or /start")
+	}
+
+	// Expired member flow with valid binding hash preserves flow=member.
+	state, binding = startMember()
+	f.a.google.mu.Lock()
+	f.a.google.flows[state].expires = time.Now().Add(-time.Minute)
+	f.a.google.mu.Unlock()
+	w = f.callback(state, binding)
+	u = assertMemberErrorRedirect(w, "expired")
+	page = call(f.a, "GET", u.String(), "", "", "", "", "admin.example.com")
+	body = page.Body.String()
+	for _, expected := range []string{
+		"Your company sign-in expired. Start a fresh sign-in using the button below.",
+		u.Query().Get("ref"),
+		`href="/auth/google/member/start"`,
+		`Administrator? <a href="/">Admin login</a>`,
+	} {
+		if !strings.Contains(body, expected) {
+			t.Fatalf("member expired error page missing %q", expected)
+		}
+	}
+
+	// Invalid binding hash on a member flow must not trust flow.member.
+	state, _ = startMember()
+	w = f.callback(state, googleFlowCookie+"="+state+".wrong-binding-token")
+	assertGoogleRejection(t, w)
+
+	// Start-time member rejection preserves flow=member.
+	req := httptest.NewRequest("GET", "/auth/google/member/start", nil)
+	req.Host = "admin.example.com"
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec := httptest.NewRecorder()
+	f.a.handler().ServeHTTP(rec, req)
+	assertMemberErrorRedirect(rec, "not-accepted")
+}
