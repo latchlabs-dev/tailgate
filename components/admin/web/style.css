@@ -763,11 +763,50 @@ dialog textarea {
   font: 12px/1.5 monospace;
   resize: vertical;
 }
+.form-field {
+  margin: 14px 0;
+}
+.form-field label {
+  display: block;
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-muted-strong);
+}
+dialog .form-field select {
+  width: 100%;
+}
+.field-hint {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+fieldset.approval-picker {
+  margin: 14px 0;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+fieldset.approval-picker legend {
+  float: left;
+  width: 100%;
+  padding: 0;
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #242622;
+}
+fieldset.approval-picker legend + * {
+  clear: both;
+}
 .approval-picker label {
   display: flex;
   align-items: center;
   gap: 8px;
   margin: 8px 0;
+  font-size: 13px;
+  color: #2e3826;
 }
 .approval-picker input[type="checkbox"] {
   width: auto;
