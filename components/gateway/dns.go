@@ -57,46 +57,72 @@ func answer(q []byte, end int, rcode byte) []byte {
 	return r
 }
 
-func resolve(q []byte, upstream, domain, network string) []byte {
+func validateQuery(q []byte, domain string) (end int, reply []byte, forward bool) {
 	name, kind, end, err := question(q)
 	if err != nil {
-		return nil
+		return 0, nil, false
 	}
 	if name != domain && !strings.HasSuffix(name, "."+domain) {
-		return answer(q, end, 5)
+		return end, answer(q, end, 5), false
 	}
 	// IPv6 is intentionally unavailable during this migration. NODATA prevents
 	// clients from selecting an unreachable Tailgate AAAA address.
 	if kind == 28 {
-		return answer(q, end, 0)
+		return end, answer(q, end, 0), false
 	}
 	if kind != 1 {
-		return answer(q, end, 5)
+		return end, answer(q, end, 5), false
+	}
+	return end, nil, true
+}
+
+func exchangeTCP(c net.Conn, q []byte) ([]byte, error) {
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	frame := make([]byte, 2+len(q))
+	binary.BigEndian.PutUint16(frame, uint16(len(q)))
+	copy(frame[2:], q)
+	if _, err := c.Write(frame); err != nil {
+		return nil, err
+	}
+	var size [2]byte
+	if _, err := io.ReadFull(c, size[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(size[:]))
+	if n < 12 || n > 4096 {
+		return nil, errors.New("invalid frame")
+	}
+	response := make([]byte, n)
+	if _, err := io.ReadFull(c, response); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
+func validResponse(q, response []byte, end int) bool {
+	return len(response) >= end &&
+		len(response) <= 4096 &&
+		bytes.Equal(q[:2], response[:2]) &&
+		response[2]&0x80 != 0 &&
+		bytes.Equal(q[4:6], response[4:6]) &&
+		bytes.Equal(q[12:end], response[12:end])
+}
+
+func resolve(q []byte, upstream, domain, network string) []byte {
+	end, reply, forward := validateQuery(q, domain)
+	if !forward {
+		return reply
 	}
 	c, err := net.DialTimeout(network, upstream, 2*time.Second)
 	if err != nil {
 		return answer(q, end, 2)
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
 	var response []byte
 	if network == "tcp" {
-		frame := make([]byte, 2+len(q))
-		binary.BigEndian.PutUint16(frame, uint16(len(q)))
-		copy(frame[2:], q)
-		if _, err = c.Write(frame); err == nil {
-			var size [2]byte
-			if _, err = io.ReadFull(c, size[:]); err == nil {
-				n := int(binary.BigEndian.Uint16(size[:]))
-				if n < 12 || n > 4096 {
-					err = errors.New("invalid frame")
-				} else {
-					response = make([]byte, n)
-					_, err = io.ReadFull(c, response)
-				}
-			}
-		}
+		response, err = exchangeTCP(c, q)
 	} else {
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
 		if _, err = c.Write(q); err == nil {
 			response = make([]byte, 4097)
 			var n int
@@ -104,7 +130,7 @@ func resolve(q []byte, upstream, domain, network string) []byte {
 			response = response[:n]
 		}
 	}
-	if err != nil || len(response) < end || len(response) > 4096 || !bytes.Equal(q[:2], response[:2]) || response[2]&0x80 == 0 || !bytes.Equal(q[4:6], response[4:6]) || !bytes.Equal(q[12:end], response[12:end]) {
+	if err != nil || !validResponse(q, response, end) {
 		return answer(q, end, 2)
 	}
 	// Legacy UDP requests have a 512-byte limit; EDNS requests are bounded to
@@ -119,6 +145,39 @@ func resolve(q []byte, upstream, domain, network string) []byte {
 		return r
 	}
 	return response
+}
+
+func resolveTCP(q []byte, up *net.Conn, upstream, domain string) []byte {
+	end, reply, forward := validateQuery(q, domain)
+	if !forward {
+		return reply
+	}
+	reused := *up != nil
+	for attempt := 0; attempt < 2; attempt++ {
+		if *up == nil {
+			c, err := net.DialTimeout("tcp", upstream, 2*time.Second)
+			if err != nil {
+				return answer(q, end, 2)
+			}
+			*up = c
+		}
+		response, err := exchangeTCP(*up, q)
+		if err == nil {
+			if !validResponse(q, response, end) {
+				(*up).Close()
+				*up = nil
+				return answer(q, end, 2)
+			}
+			return response
+		}
+		(*up).Close()
+		*up = nil
+		if !reused {
+			break
+		}
+		reused = false
+	}
+	return answer(q, end, 2)
 }
 
 type dnsServer struct {
@@ -142,8 +201,9 @@ func startDNS(parent context.Context, listen, upstream, domain string) (*dnsServ
 	}
 	ctx, cancel := context.WithCancel(parent)
 	d := &dnsServer{udp: u, tcp: t, cancel: cancel}
-	// Bound concurrency, memory, upstream work and slow TCP sessions.
-	slots := make(chan struct{}, 128)
+	// Bound concurrency, memory, upstream work and slow TCP sessions independently.
+	udpSlots := make(chan struct{}, 128)
+	tcpSlots := make(chan struct{}, 128)
 	go func() { <-ctx.Done(); d.Close() }()
 	go func() {
 		for {
@@ -153,9 +213,9 @@ func startDNS(parent context.Context, listen, upstream, domain string) (*dnsServ
 				return
 			}
 			select {
-			case slots <- struct{}{}:
+			case udpSlots <- struct{}{}:
 				go func(q []byte, p net.Addr) {
-					defer func() { <-slots }()
+					defer func() { <-udpSlots }()
 					r := resolve(q, upstream, domain, "udp")
 					if r != nil {
 						_, _ = u.WriteTo(r, p)
@@ -172,9 +232,16 @@ func startDNS(parent context.Context, listen, upstream, domain string) (*dnsServ
 				return
 			}
 			select {
-			case slots <- struct{}{}:
+			case tcpSlots <- struct{}{}:
 				go func() {
-					defer func() { c.Close(); <-slots }()
+					var up net.Conn
+					defer func() {
+						if up != nil {
+							up.Close()
+						}
+						c.Close()
+						<-tcpSlots
+					}()
 					for {
 						_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 						var size [2]byte
@@ -189,7 +256,7 @@ func startDNS(parent context.Context, listen, upstream, domain string) (*dnsServ
 						if _, e := io.ReadFull(c, q); e != nil {
 							return
 						}
-						r := resolve(q, upstream, domain, "tcp")
+						r := resolveTCP(q, &up, upstream, domain)
 						if r == nil {
 							return
 						}

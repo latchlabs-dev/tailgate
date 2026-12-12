@@ -6,6 +6,8 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -161,4 +163,377 @@ func FuzzQuestion(f *testing.F) {
 			}
 		}
 	})
+}
+
+func mockDNSAnswer(q []byte) []byte {
+	_, _, end, err := question(q)
+	if err != nil {
+		return nil
+	}
+	r := answer(q, end, 0)
+	r[7] = 1
+	return append(r, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 100, 80, 0, 2)
+}
+
+func reservePort(tb testing.TB) string {
+	tb.Helper()
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	return addr
+}
+
+func tcpDNSQuery(c net.Conn, q []byte) ([]byte, error) {
+	if err := c.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return nil, err
+	}
+	frame := make([]byte, 2+len(q))
+	binary.BigEndian.PutUint16(frame, uint16(len(q)))
+	copy(frame[2:], q)
+	if _, err := c.Write(frame); err != nil {
+		return nil, err
+	}
+	var sz [2]byte
+	if _, err := io.ReadFull(c, sz[:]); err != nil {
+		return nil, err
+	}
+	r := make([]byte, binary.BigEndian.Uint16(sz[:]))
+	if _, err := io.ReadFull(c, r); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func TestDNSUDPNotStarvedByIdleTCP(t *testing.T) {
+	u, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	go func() {
+		for {
+			b := make([]byte, 4096)
+			n, p, e := u.ReadFrom(b)
+			if e != nil {
+				return
+			}
+			if r := mockDNSAnswer(b[:n]); r != nil {
+				_, _ = u.WriteTo(r, p)
+			}
+		}
+	}()
+
+	front := reservePort(t)
+	d, err := startDNS(context.Background(), front, u.LocalAddr().String(), "mesh.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// Saturate all 128 TCP slots with idle connections.
+	idle := make([]net.Conn, 0, 128)
+	defer func() {
+		for _, c := range idle {
+			c.Close()
+		}
+	}()
+	for i := 0; i < 128; i++ {
+		c, err := net.DialTimeout("tcp4", front, time.Second)
+		if err != nil {
+			t.Fatalf("dial idle tcp %d: %v", i, err)
+		}
+		idle = append(idle, c)
+	}
+
+	// Confirm all 128 TCP slots are held by checking that a 129th TCP connection is closed immediately.
+	saturated := false
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		probe, err := net.DialTimeout("tcp4", front, 200*time.Millisecond)
+		if err != nil {
+			saturated = true
+			break
+		}
+		_ = probe.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+		var one [1]byte
+		_, rerr := probe.Read(one[:])
+		probe.Close()
+		if ne, ok := rerr.(net.Error); !ok || !ne.Timeout() {
+			saturated = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !saturated {
+		t.Fatal("expected 128 idle TCP connections to saturate TCP slots")
+	}
+
+	// Run 50 concurrent UDP queries and verify zero drops.
+	const queries = 50
+	var wg sync.WaitGroup
+	errs := make(chan error, queries)
+	for i := 0; i < queries; i++ {
+		wg.Add(1)
+		go func(id uint16) {
+			defer wg.Done()
+			c, err := net.DialTimeout("udp4", front, time.Second)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(time.Second))
+			q := query("server.mesh.example.com", 1)
+			binary.BigEndian.PutUint16(q[:2], id)
+			if _, err := c.Write(q); err != nil {
+				errs <- err
+				return
+			}
+			buf := make([]byte, 512)
+			n, err := c.Read(buf)
+			if err != nil {
+				errs <- err
+				return
+			}
+			r := buf[:n]
+			if len(r) < 4 || binary.BigEndian.Uint16(r[:2]) != id || string(r[len(r)-4:]) != string([]byte{100, 80, 0, 2}) {
+				errs <- io.ErrUnexpectedEOF
+			}
+		}(uint16(i + 1))
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent UDP query failed under 128 idle TCP sessions: %v", err)
+	}
+}
+
+func TestDNSTCPUpstreamReuse(t *testing.T) {
+	up, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+
+	var dials atomic.Int64
+	go func() {
+		for {
+			c, e := up.Accept()
+			if e != nil {
+				return
+			}
+			dials.Add(1)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				for {
+					var sz [2]byte
+					if _, e := io.ReadFull(conn, sz[:]); e != nil {
+						return
+					}
+					q := make([]byte, binary.BigEndian.Uint16(sz[:]))
+					if _, e := io.ReadFull(conn, q); e != nil {
+						return
+					}
+					r := mockDNSAnswer(q)
+					binary.BigEndian.PutUint16(sz[:], uint16(len(r)))
+					if _, e := conn.Write(append(sz[:], r...)); e != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	front := reservePort(t)
+	d, err := startDNS(context.Background(), front, up.Addr().String(), "mesh.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	client, err := net.DialTimeout("tcp4", front, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// Refused and AAAA queries must be answered locally without dialing upstream.
+	refused, err := tcpDNSQuery(client, query("example.org", 1))
+	if err != nil {
+		t.Fatalf("refused query failed: %v", err)
+	}
+	if refused[3]&15 != 5 {
+		t.Fatalf("expected REFUSED rcode 5, got %d", refused[3]&15)
+	}
+	aaaa, err := tcpDNSQuery(client, query("server.mesh.example.com", 28))
+	if err != nil {
+		t.Fatalf("AAAA query failed: %v", err)
+	}
+	if aaaa[3]&15 != 0 || binary.BigEndian.Uint16(aaaa[6:8]) != 0 {
+		t.Fatalf("expected AAAA NODATA, got rcode=%d ancount=%d", aaaa[3]&15, binary.BigEndian.Uint16(aaaa[6:8]))
+	}
+	if got := dials.Load(); got != 0 {
+		t.Fatalf("expected 0 upstream dials for local-only queries, got %d", got)
+	}
+
+	// 100 sequential A queries on one client TCP session should use exactly 1 upstream TCP dial.
+	for i := 0; i < 100; i++ {
+		q := query("server.mesh.example.com", 1)
+		id := uint16(i + 1)
+		binary.BigEndian.PutUint16(q[:2], id)
+		r, err := tcpDNSQuery(client, q)
+		if err != nil {
+			t.Fatalf("query %d failed: %v", i, err)
+		}
+		if len(r) < 4 || binary.BigEndian.Uint16(r[:2]) != id || string(r[len(r)-4:]) != string([]byte{100, 80, 0, 2}) {
+			t.Fatalf("query %d unexpected response: %v", i, r)
+		}
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream TCP dial for 100 sequential queries, got %d", got)
+	}
+}
+
+func TestDNSTCPStaleUpstreamRetry(t *testing.T) {
+	up, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+
+	var dials atomic.Int64
+	firstClosed := make(chan struct{})
+	go func() {
+		for {
+			c, e := up.Accept()
+			if e != nil {
+				return
+			}
+			n := dials.Add(1)
+			go func(conn net.Conn, connNum int64) {
+				defer func() {
+					conn.Close()
+					if connNum == 1 {
+						close(firstClosed)
+					}
+				}()
+				var sz [2]byte
+				if _, e := io.ReadFull(conn, sz[:]); e != nil {
+					return
+				}
+				q := make([]byte, binary.BigEndian.Uint16(sz[:]))
+				if _, e := io.ReadFull(conn, q); e != nil {
+					return
+				}
+				r := mockDNSAnswer(q)
+				binary.BigEndian.PutUint16(sz[:], uint16(len(r)))
+				_, _ = conn.Write(append(sz[:], r...))
+			}(c, n)
+		}
+	}()
+
+	front := reservePort(t)
+	d, err := startDNS(context.Background(), front, up.Addr().String(), "mesh.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	client, err := net.DialTimeout("tcp4", front, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	q1 := query("server.mesh.example.com", 1)
+	binary.BigEndian.PutUint16(q1[:2], 1)
+	r1, err := tcpDNSQuery(client, q1)
+	if err != nil {
+		t.Fatalf("first query failed: %v", err)
+	}
+	if len(r1) < 4 || string(r1[len(r1)-4:]) != string([]byte{100, 80, 0, 2}) {
+		t.Fatalf("first query unexpected response: %v", r1)
+	}
+
+	<-firstClosed
+
+	q2 := query("server.mesh.example.com", 1)
+	binary.BigEndian.PutUint16(q2[:2], 2)
+	r2, err := tcpDNSQuery(client, q2)
+	if err != nil {
+		t.Fatalf("second query after upstream close failed: %v", err)
+	}
+	if r2[3]&15 != 0 || len(r2) < 4 || binary.BigEndian.Uint16(r2[:2]) != 2 || string(r2[len(r2)-4:]) != string([]byte{100, 80, 0, 2}) {
+		t.Fatalf("second query did not recover via redial: rcode=%d resp=%v", r2[3]&15, r2)
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("expected 2 upstream dials after stale-socket retry, got %d", got)
+	}
+}
+
+func BenchmarkDNSTCPPersistentSession(b *testing.B) {
+	up, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer up.Close()
+
+	var dials atomic.Int64
+	go func() {
+		for {
+			c, e := up.Accept()
+			if e != nil {
+				return
+			}
+			dials.Add(1)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				for {
+					var sz [2]byte
+					if _, e := io.ReadFull(conn, sz[:]); e != nil {
+						return
+					}
+					q := make([]byte, binary.BigEndian.Uint16(sz[:]))
+					if _, e := io.ReadFull(conn, q); e != nil {
+						return
+					}
+					r := mockDNSAnswer(q)
+					binary.BigEndian.PutUint16(sz[:], uint16(len(r)))
+					if _, e := conn.Write(append(sz[:], r...)); e != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	front := reservePort(b)
+	d, err := startDNS(context.Background(), front, up.Addr().String(), "mesh.example.com")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer d.Close()
+
+	client, err := net.DialTimeout("tcp4", front, time.Second)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+
+	q := query("server.mesh.example.com", 1)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		binary.BigEndian.PutUint16(q[:2], uint16(i+1))
+		r, err := tcpDNSQuery(client, q)
+		if err != nil {
+			b.Fatalf("query %d failed: %v", i, err)
+		}
+		if len(r) < 4 || r[3]&15 != 0 {
+			b.Fatalf("query %d unexpected response: %v", i, r)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(dials.Load())/float64(b.N), "upstream-dials/op")
 }
