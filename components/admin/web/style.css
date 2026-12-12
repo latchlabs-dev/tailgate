@@ -14,6 +14,7 @@
   --badge-neutral-text: #505f44;
   --badge-blue-text: #3d5e7e;
   --badge-purple-text: #614b80;
+  --badge-amber-text: #854d0e;
   --pill-success-text: #376141;
   --pill-muted-text: #5a6250;
   --preview-muted-text: #6e5e3a;
@@ -469,6 +470,11 @@ tbody tr:hover {
   color: var(--badge-purple-text);
   border-color: #e4dcef;
 }
+.badge.amber {
+  background: #fffbeb;
+  color: var(--badge-amber-text);
+  border-color: #fde68a;
+}
 .status {
   display: flex;
   align-items: center;
@@ -602,6 +608,11 @@ tbody tr:hover {
   color: var(--pill-muted-text);
   background: #f5f6f2;
   border-color: #e1e5da;
+}
+.pill.amber {
+  color: var(--badge-amber-text);
+  background: #fffbeb;
+  border-color: #fde68a;
 }
 .definition {
   display: grid;
@@ -1130,4 +1141,166 @@ dialog.drawer {
 .drawer-offboard .danger { margin-top: 12px; width: 100%; }
 .reviewed-toolbar { margin-top: 18px; }
 .reviewed-toggle-row { margin-top: 16px; }
+
+.drawer-copy-row {
+  margin-top: 18px;
+}
+.drawer .drawer-summary-dl {
+  margin-top: 20px;
+  gap: 12px 16px;
+}
+.drawer-details-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+.drawer-details-section h3 {
+  font-size: 14px;
+  font-weight: 620;
+  margin: 0 0 14px;
+  color: #242622;
+}
+.drawer-details-section .definition {
+  margin-top: 0;
+  gap: 14px 16px;
+}
+.route-settings {
+  margin-top: 22px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+.route-settings h3 {
+  font-size: 14px;
+  font-weight: 620;
+  margin: 0 0 14px;
+  color: #242622;
+}
+.route-group {
+  margin-bottom: 18px;
+}
+.route-group:last-of-type {
+  margin-bottom: 0;
+}
+.route-subheading {
+  font-size: 12px;
+  font-weight: 550;
+  color: #454b41;
+  margin-bottom: 8px;
+}
+.route-card {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fafbf8;
+}
+.route-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #242622;
+}
+.route-card-desc {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.route-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 22px;
+  padding: 2px;
+  border: 0;
+  border-radius: 999px;
+  background: #c7cdc2;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease;
+}
+.route-switch[aria-checked="true"] {
+  background: #272e28;
+}
+.route-switch-thumb {
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  transform: translateX(0);
+  transition: transform 0.15s ease;
+}
+.route-switch[aria-checked="true"] .route-switch-thumb {
+  transform: translateX(16px);
+}
+.route-list {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  overflow: hidden;
+}
+.route-list .route-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  padding: 11px 14px;
+  font-size: 13px;
+  color: #242622;
+  cursor: pointer;
+}
+.route-list .route-item + .route-item {
+  border-top: 1px solid var(--line);
+}
+.route-list .route-item:hover {
+  background: #fafbf8;
+}
+.route-list .route-item.readonly {
+  cursor: default;
+}
+.route-list .route-item.readonly:hover {
+  background: transparent;
+}
+.route-cidr {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.route-cidr input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: #272e28;
+}
+.route-empty {
+  font-size: 13px;
+  color: var(--text-muted);
+  margin: 0;
+}
+.route-note {
+  margin: 14px 0 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.drawer-footer {
+  position: sticky;
+  bottom: -29px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin: 22px -29px -29px;
+  padding: 16px 29px;
+  background: #fff;
+  border-top: 1px solid var(--line);
+}
+.drawer-footer .primary {
+  margin-top: 0;
+}
 

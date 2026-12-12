@@ -350,3 +350,121 @@ func TestHeadscaleAPIKeyRotationAndFailClosed(t *testing.T) {
 		t.Fatal("rotation was not applied, or invalid key reached upstream")
 	}
 }
+
+func TestRouteProjectionAndApprovalValidation(t *testing.T) {
+	var approvedPayloads [][]string
+	var paths []string
+	u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/node":
+			_, _ = io.WriteString(w, `{"nodes":[{"id":"4","givenName":"exit-london","approvedRoutes":["0.0.0.0/0","::/0","10.20.0.0/16"],"availableRoutes":["0.0.0.0/0","::/0","10.20.0.0/16","10.30.0.0/16"],"preAuthKey":{"key":"secret-key"},"nodeKey":"secret-node"}]}`)
+		case r.Method == "GET" && r.URL.Path == "/api/v1/user":
+			_, _ = io.WriteString(w, `{"users":[]}`)
+		case r.Method == "GET" && r.URL.Path == "/api/v1/node/4":
+			_, _ = io.WriteString(w, `{"node":{"id":"4","givenName":"exit-london","approvedRoutes":["0.0.0.0/0","::/0","10.20.0.0/16"],"availableRoutes":["0.0.0.0/0","::/0","10.20.0.0/16","10.30.0.0/16"]}}`)
+		case r.Method == "POST" && r.URL.Path == "/api/v1/node/4/approve_routes":
+			paths = append(paths, r.Method+" "+r.URL.Path)
+			var body struct {
+				Routes []string `json:"routes"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode approve_routes body: %v", err)
+			}
+			approvedPayloads = append(approvedPayloads, body.Routes)
+			_, _ = io.WriteString(w, `{"node":{"id":"4"}}`)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer u.Close()
+
+	// Read-only mode projects both approvedRoutes and availableRoutes, and blocks route writes.
+	ro := testApp(t, u.URL, false)
+	roCookie, roCSRF := authorized(t, ro)
+	snap := call(ro, "GET", "/api/snapshot", "", roCookie, "", "", "127.0.0.1:18100")
+	if snap.Code != 200 {
+		t.Fatalf("snapshot status %d", snap.Code)
+	}
+	if strings.Contains(snap.Body.String(), "secret-key") || strings.Contains(snap.Body.String(), "secret-node") {
+		t.Fatal("snapshot leaked node credentials")
+	}
+	var parsed snapshot
+	if err := json.Unmarshal(snap.Body.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if len(parsed.Nodes) != 1 || len(parsed.Nodes[0].Routes) != 3 || len(parsed.Nodes[0].AvailableRoutes) != 4 {
+		t.Fatalf("unexpected route projection: approved=%v available=%v", parsed.Nodes[0].Routes, parsed.Nodes[0].AvailableRoutes)
+	}
+	if w := call(ro, "POST", "/api/machines/4/routes", `{"routes":["10.20.0.0/16"]}`, roCookie, roCSRF, ro.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("read-only route write status %d, want 403", w.Code)
+	}
+
+	// Writable mode validates CIDRs and advertised set, then forwards to Headscale approve_routes.
+	rw := testApp(t, u.URL, true)
+	cookie, csrf := authorized(t, rw)
+	for _, bad := range []struct {
+		name, body string
+		status     int
+	}{
+		{"missing routes", `{}`, 400},
+		{"unknown field", `{"routes":[],"extra":true}`, 400},
+		{"malformed cidr", `{"routes":["not-a-cidr"]}`, 400},
+		{"non-canonical host bits", `{"routes":["10.20.0.1/16"]}`, 400},
+		{"unadvertised cidr", `{"routes":["192.168.99.0/24"]}`, 400},
+	} {
+		w := call(rw, "POST", "/api/machines/4/routes", bad.body, cookie, csrf, rw.o.origin, "127.0.0.1:18100")
+		if w.Code != bad.status {
+			t.Fatalf("%s: status %d, want %d", bad.name, w.Code, bad.status)
+		}
+	}
+	if w := call(rw, "POST", "/api/machines/4/routes", `{"routes":["10.20.0.0/16"]}`, cookie, "bad-csrf", rw.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("bad csrf status %d, want 403", w.Code)
+	}
+	if len(paths) != 0 {
+		t.Fatalf("invalid requests reached upstream: %v", paths)
+	}
+
+	// Approve exit node + both subnets (with duplicate deduplicated) and then clear all routes.
+	if w := call(rw, "POST", "/api/machines/4/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16","10.30.0.0/16","10.20.0.0/16"]}`, cookie, csrf, rw.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("valid route approval status %d: %s", w.Code, w.Body.String())
+	}
+	if w := call(rw, "POST", "/api/machines/4/routes", `{"routes":[]}`, cookie, csrf, rw.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("clear routes status %d: %s", w.Code, w.Body.String())
+	}
+	if len(paths) != 2 || paths[0] != "POST /api/v1/node/4/approve_routes" || paths[1] != "POST /api/v1/node/4/approve_routes" {
+		t.Fatalf("unexpected upstream calls: %v", paths)
+	}
+	if strings.Join(approvedPayloads[0], ",") != "0.0.0.0/0,::/0,10.20.0.0/16,10.30.0.0/16" {
+		t.Fatalf("unexpected approved routes payload: %v", approvedPayloads[0])
+	}
+	if approvedPayloads[1] == nil || len(approvedPayloads[1]) != 0 {
+		t.Fatalf("expected empty slice for cleared routes, got %#v", approvedPayloads[1])
+	}
+}
+
+func TestDemoModeRouteToggleAndValidation(t *testing.T) {
+	a, err := newApp(options{listen: "127.0.0.1:18100", origin: "http://127.0.0.1:18100", demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := call(a, "POST", "/api/machines/4/routes", `{"routes":["192.168.1.0/24"]}`, "", "local-demo", a.o.origin, "127.0.0.1:18100"); w.Code != 400 {
+		t.Fatalf("unadvertised demo route status %d, want 400", w.Code)
+	}
+	if w := call(a, "POST", "/api/machines/4/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16","10.30.0.0/16"]}`, "", "local-demo", a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("demo route update status %d: %s", w.Code, w.Body.String())
+	}
+	snap := call(a, "GET", "/api/snapshot", "", "", "", "", "127.0.0.1:18100")
+	var parsed snapshot
+	if err := json.Unmarshal(snap.Body.Bytes(), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	var exitNode node
+	for _, n := range parsed.Nodes {
+		if n.ID == "4" {
+			exitNode = n
+		}
+	}
+	if strings.Join(exitNode.Routes, ",") != "0.0.0.0/0,::/0,10.20.0.0/16,10.30.0.0/16" {
+		t.Fatalf("demo snapshot routes not updated: %v", exitNode.Routes)
+	}
+}
