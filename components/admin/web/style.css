@@ -1130,4 +1130,113 @@ dialog.drawer {
 .drawer-offboard .danger { margin-top: 12px; width: 100%; }
 .reviewed-toolbar { margin-top: 18px; }
 .reviewed-toggle-row { margin-top: 16px; }
+.refresh-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 11px 16px;
+  margin-bottom: 20px;
+  border: 1px solid #ecc6c3;
+  border-radius: 8px;
+  background: #fff5f4;
+  color: #8f352c;
+  font-size: 13px;
+}
+.refresh-banner p {
+  margin: 0;
+  color: inherit;
+}
+.refresh-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.refresh-banner .secondary {
+  min-height: 31px;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+.refresh-banner .quiet {
+  color: #8f352c;
+  font-size: 12px;
+  font-weight: 550;
+  padding: 5px 8px;
+  border-radius: 6px;
+}
+.refresh-banner .quiet:hover {
+  background: #fbe6e4;
+}
+.toast-error {
+  background: #8f2d25;
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+}
+.toast-dismiss {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 5px;
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.toast-dismiss:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+.modal-error {
+  border: 1px solid #ecc6c3;
+  background: #fff5f4;
+  color: #8f352c;
+  border-radius: 7px;
+  padding: 10px 13px;
+  margin-top: 16px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.drift-detail {
+  background: #f6f7f4;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 12px 14px;
+  margin: 14px 0;
+  color: #242622;
+  overflow-wrap: anywhere;
+}
+.recovery-checklist {
+  margin: 16px 0;
+}
+.recovery-title {
+  font-weight: 600;
+  color: #242622;
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+.recovery-steps {
+  margin: 0;
+  padding-left: 20px;
+  color: #5e635a;
+  font-size: 13px;
+}
+.recovery-steps li {
+  margin: 4px 0;
+}
+.blocked-actions,
+.plan-draft-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 16px;
+}
+@media (max-width: 600px) {
+  .refresh-banner {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
 

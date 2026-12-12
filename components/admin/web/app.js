@@ -71,6 +71,7 @@ const expired = (n) => !noExpiry(n) && new Date(n.expiry) < new Date();
 const isExit = (n) =>
   (n.approvedRoutes || []).some((r) => r === "0.0.0.0/0" || r === "::/0");
 function hideToast() {
+  clearTimeout(timer);
   const t = document.querySelector("#toast");
   if (!t) return;
   if (typeof t.hidePopover === "function") {
@@ -78,11 +79,32 @@ function hideToast() {
       if (t.matches?.(":popover-open")) t.hidePopover();
     } catch {}
   }
+  t.className = "toast";
+  t.setAttribute("role", "status");
   t.hidden = true;
 }
-const toast = (message) => {
+const toast = (message, { error = false } = {}) => {
   const t = document.querySelector("#toast");
-  t.textContent = message;
+  clearTimeout(timer);
+  t.className = error ? "toast toast-error" : "toast";
+  t.setAttribute("role", error ? "alert" : "status");
+  if (error) {
+    t.replaceChildren(
+      el("span", {}, message),
+      el(
+        "button",
+        {
+          class: "toast-dismiss",
+          type: "button",
+          "aria-label": "Dismiss notification",
+          onclick: hideToast,
+        },
+        "Dismiss",
+      ),
+    );
+  } else {
+    t.textContent = message;
+  }
   t.hidden = false;
   if (typeof t.showPopover === "function") {
     try {
@@ -90,11 +112,40 @@ const toast = (message) => {
       t.showPopover();
     } catch {}
   }
-  clearTimeout(timer);
-  timer = setTimeout(() => {
-    hideToast();
-  }, 3000);
+  if (!error) {
+    timer = setTimeout(() => {
+      hideToast();
+    }, 3000);
+  }
 };
+function clearRefreshBanner() {
+  const existing = document.querySelector("#refresh-banner");
+  if (existing) existing.remove();
+}
+function showRefreshBanner(message) {
+  clearRefreshBanner();
+  const updatedTime = data?.updatedAt
+    ? new Date(data.updatedAt).toLocaleTimeString(undefined, {
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "";
+  const summary = updatedTime
+    ? `Could not refresh latest network state (${message}). Showing last loaded view from ${updatedTime}.`
+    : `Could not refresh latest network state: ${message}`;
+  const banner = el(
+    "div",
+    { class: "refresh-banner", id: "refresh-banner", role: "alert" },
+    el("p", {}, summary),
+    el(
+      "div",
+      { class: "refresh-banner-actions" },
+      button("Retry", "secondary", refresh),
+      button("Dismiss", "quiet", clearRefreshBanner),
+    ),
+  );
+  main.prepend(banner);
+}
 class StaleRequest extends Error {}
 function setConsoleVisible(visible) {
   const skip = document.querySelector("#skip-link");
@@ -121,6 +172,7 @@ function clearProtectedState() {
   drawer.replaceChildren();
   closeModal({ restoreFocus: false });
   modal.replaceChildren();
+  clearRefreshBanner();
   clearTimeout(timer);
   const notice = document.querySelector("#toast");
   hideToast();
@@ -941,8 +993,13 @@ function access() {
     ),
   );
 }
-async function workflowAction(action, payload) {
+async function workflowAction(action, payload, { errorEl, submitBtn } = {}) {
   const epoch = authEpoch;
+  if (submitBtn) submitBtn.disabled = true;
+  if (errorEl) {
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+  }
   try {
     await request("/api/workflow/" + action, payload);
     if (epoch !== authEpoch) return;
@@ -951,17 +1008,25 @@ async function workflowAction(action, payload) {
     if (epoch === authEpoch) toast("Access workflow updated");
   } catch (e) {
     if (epoch !== authEpoch || e instanceof StaleRequest) return;
-    toast(e.message);
+    if (errorEl) {
+      errorEl.textContent = e.message;
+      errorEl.hidden = false;
+    } else {
+      toast(e.message, { error: true });
+    }
     await refresh();
+    if (epoch === authEpoch && submitBtn) submitBtn.disabled = false;
   }
 }
 function planEditor() {
   const w = data.workflow;
   const selected = new Set(w.plan.device_ids || []);
   const sources = new Set(), destinations = new Set();
-  const picker = (set) => el("div", {class: "card approval-picker"}, ...w.devices.filter(n => n.eligible).map(n => {
+  const selectedInputs = [];
+  const picker = (set, trackInputs = false) => el("div", {class: "card approval-picker"}, ...w.devices.filter(n => n.eligible).map(n => {
     const input = el("input", {type: "checkbox", value: n.id, onchange: () => input.checked ? set.add(n.id) : set.delete(n.id)});
     input.checked = set.has(n.id);
+    if (trackInputs) selectedInputs.push(input);
     return el("label", {}, input, " " + n.name + " · " + (n.email || "No owner") + " (#" + n.id + ")");
   }));
   const name = el("input", {type: "text", placeholder: "developers", "aria-label": "Team name", maxlength: "32"});
@@ -969,6 +1034,12 @@ function planEditor() {
   const draft = el("textarea", {rows: "18", cols: "75", "aria-label": "Complete proposed access plan"});
   draft.value = JSON.stringify(w.plan, null, 2);
   const comment = el("input", {type: "text", placeholder: "Reason for this change", maxlength: "512", "aria-label": "Change reason"});
+  const error = el("div", {class: "modal-error", role: "alert"});
+  error.hidden = true;
+  const setError = (msg) => {
+    error.textContent = msg;
+    error.hidden = !msg;
+  };
   const build = () => {
     try {
       const plan = JSON.parse(draft.value);
@@ -981,22 +1052,43 @@ function planEditor() {
         if (destinations.size) plan.grants.push({team, destination_ids: Array.from(destinations), ports: ports.value.split(",").map(p => p.trim()).filter(Boolean)});
       }
       draft.value = JSON.stringify(plan, null, 2);
-    } catch { toast("The draft must be valid JSON"); }
+      setError("");
+    } catch { setError("The draft must be valid JSON"); }
   };
+  const loadLastPlan = w.last_plan
+    ? button("Load last approved plan", "secondary", () => {
+        draft.value = JSON.stringify(w.last_plan, null, 2);
+        selected.clear();
+        for (const id of w.last_plan.device_ids || []) selected.add(id);
+        for (const input of selectedInputs) input.checked = selected.has(input.value);
+        setError("");
+      })
+    : null;
+  const submit = button("Submit for review", "primary", () => {
+    let plan;
+    try { plan = JSON.parse(draft.value); }
+    catch { setError("The draft must be valid JSON"); return; }
+    const current = data.workflow || w;
+    return workflowAction(
+      "propose",
+      {revision: current.revision, inventory: current.inventory, plan, comment: comment.value},
+      {errorEl: error, submitBtn: submit},
+    );
+  });
   showDialog("Propose access changes",
     el("p", {}, "Choose exact devices. Enrollment alone grants no access. Each approved device receives a unique protected tag and retains its original Google owner in Tailgate's approval ledger."),
-    el("h3", {}, "Approved device set"), picker(selected),
+    el("h3", {}, "Approved device set"), picker(selected, true),
     el("h3", {}, "Add or replace a team"), name,
     el("p", {}, "Select that team's source devices, then the destination devices and concrete TCP/UDP ports."),
     el("h4", {}, "Team source devices"), picker(sources),
     el("h4", {}, "Destination devices"), picker(destinations), ports,
-    button("Update draft from selections", "secondary", build),
+    el("div", {class: "plan-draft-tools"}, button("Update draft from selections", "secondary", build), loadLastPlan),
     el("h3", {}, "Complete desired plan"),
-    el("p", {}, "Review this entire plan. Removing a device, team or grant withdraws that access. Advanced edits may be made directly below; wildcards, IP selectors and port ranges are rejected."), draft, comment,
-    button("Submit for review", "primary", () => {
-      try { const plan = JSON.parse(draft.value); workflowAction("propose", {revision: w.revision, inventory: w.inventory, plan, comment: comment.value}); }
-      catch { toast("The draft must be valid JSON"); }
-    }));
+    el("p", {}, "Review this entire plan. Removing a device, team or grant withdraws that access. Advanced edits may be made directly below; wildcards, IP selectors and port ranges are rejected."),
+    draft,
+    el("label", {}, "Reason for this change", comment),
+    error,
+    el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), submit));
 }
 function sshAccessCard(title, rows, names) {
   const label = id => (names[id] || "device") + " (#" + id + ")";
@@ -1009,7 +1101,45 @@ function approvals() {
   const w = data.workflow;
   const section = el("section", {}, heading("Access approvals", "Approve devices, select team members and grant exact services. Revision " + w.revision,
     w.writes && !w.blocked ? button("Propose changes", "primary", planEditor) : null));
-  if (w.blocked) section.append(card("Access changes blocked", el("p", {class: "error"}, w.blocked), el("p", {}, "Reconciliation installs and verifies deny-all. Recreate and review a fresh plan before restoring access."), w.writes ? button("Reconcile to deny-all", "danger", () => showDialog("Reconcile access", el("p", {}, "This withdraws all network grants. It does not restore personal ownership of tagged devices."), button("Verify deny-all and reconcile", "danger", () => workflowAction("reconcile", {})))) : null));
+  if (w.blocked) {
+    const blockedActions = [];
+    if (w.writes) {
+      blockedActions.push(
+        button("Reconcile to deny-all", "danger", () => {
+          const error = el("div", {class: "modal-error", role: "alert"});
+          error.hidden = true;
+          const confirm = button("Verify deny-all and reconcile", "danger", () =>
+            workflowAction("reconcile", {}, {errorEl: error, submitBtn: confirm}));
+          showDialog("Reconcile access",
+            el("p", {}, "This withdraws all network grants. It does not restore personal ownership of tagged devices."),
+            error,
+            el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), confirm));
+        }),
+      );
+    }
+    if (w.last_plan) {
+      blockedActions.push(
+        button("Preview last approved plan", "secondary", () =>
+          showDialog("Last approved plan",
+            el("p", {}, "Saved before access was withdrawn. Reconcile to deny-all first, then open Propose changes to load and review this plan."),
+            el("pre", {class: "code"}, JSON.stringify(w.last_plan, null, 2)),
+            el("div", {class: "dialog-actions"}, button("Close", "secondary", () => modal.close())))),
+      );
+    }
+    section.append(card("Access changes blocked",
+      el("p", {class: "error"}, w.blocked),
+      w.blocked_detail
+        ? el("div", {class: "drift-detail"}, el("code", {class: "mono"}, "Drift cause: " + w.blocked_detail))
+        : null,
+      el("div", {class: "recovery-checklist"},
+        el("p", {class: "recovery-title"}, "Recovery checklist"),
+        el("ol", {class: "recovery-steps"},
+          el("li", {}, "Verify deny-all and reconcile to clear the block."),
+          el("li", {}, w.last_plan
+            ? "Open Propose changes and load the last approved plan to review and re-apply."
+            : "Open Propose changes to recreate and review a fresh plan before restoring access."))),
+      blockedActions.length ? el("div", {class: "blocked-actions"}, ...blockedActions) : null));
+  }
   const company = w.requests || [];
   const reviewed = company.filter(r => r.status !== "pending").slice().reverse();
   const companyCard = card("Company access requests", el("p", {}, "Review new users before they begin device setup."),
@@ -1059,13 +1189,33 @@ function approvals() {
   section.append(card("Devices", el("p", {}, "Devices of approved company members are admitted after their verified Google identity is matched. Existing tagged servers still need a separate administrator enrollment process."), ...w.devices.map(n => el("div", {class:"rule-line"},
     el("span", {}, n.name + " · " + (n.email || "No original owner") + " (#" + n.id + ")"),
     el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
-    n.approved && w.writes ? button("Revoke access", "secondary", () => showDialog("Revoke " + n.name, el("p", {}, "Remove this device from every source team and destination grant. Its protected tag and original identity receipt are retained. Delete and re-enroll to restore personal-device ownership."), button("Revoke access", "danger", () => workflowAction("revoke", {id:n.id})))) : null))));
+    n.approved && w.writes ? button("Revoke access", "secondary", () => {
+      const error = el("div", {class: "modal-error", role: "alert"});
+      error.hidden = true;
+      const confirm = button("Revoke access", "danger", () =>
+        workflowAction("revoke", {id: n.id}, {errorEl: error, submitBtn: confirm}));
+      showDialog("Revoke " + n.name,
+        el("p", {}, "Remove this device from every source team and destination grant. Its protected tag and original identity receipt are retained. Delete and re-enroll to restore personal-device ownership."),
+        error,
+        el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), confirm));
+    }) : null))));
   const deviceNames = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
   section.append(card("Pending proposals", ...(w.proposals || []).filter(p => p.status === "pending").map(p => el("div", {class:"card"},
     el("p", {}, p.comment || "Access change"), el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
     el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
     sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
-    w.writes && !w.blocked ? button("Review and approve", "primary", () => showDialog("Approve complete access plan", el("p", {}, "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."), el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)), sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames), button("Approve and apply", "primary", () => workflowAction("approve", {id:p.id})))) : null,
+    w.writes && !w.blocked ? button("Review and approve", "primary", () => {
+      const error = el("div", {class: "modal-error", role: "alert"});
+      error.hidden = true;
+      const approve = button("Approve and apply", "primary", () =>
+        workflowAction("approve", {id: p.id}, {errorEl: error, submitBtn: approve}));
+      showDialog("Approve complete access plan",
+        el("p", {}, "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."),
+        el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
+        sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
+        error,
+        el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), approve));
+    }) : null,
     w.writes ? button("Reject", "secondary", () => workflowAction("reject", {id:p.id})) : null))));
   section.append(card("Applied plan", el("pre", {class:"code"}, JSON.stringify(w.plan, null, 2)), el("p", {}, "Only enrolled destination devices and concrete ports are supported. Subnet, exit-node and server-key provisioning remain separate administrator operations.")));
   section.append(sshAccessCard("SSH logins (applied plan)", w.ssh_access, deviceNames));
@@ -1087,9 +1237,20 @@ function editService(existing) {
   const protocol = el("select", {"aria-label":"Protocol"}, el("option", {value:"tcp"}, "TCP"), el("option", {value:"udp"}, "UDP"));
   const port = el("input", {type:"number", min:1, max:65535, "aria-label":"Port", value:existing?.port.split(":")[1] || "443"});
   if (existing) {destination.value=existing.destination_id; protocol.value=existing.port.split(":")[0]; destination.disabled=true; protocol.disabled=true; port.disabled=true;}
+  const error = el("div", {class:"modal-error", role:"alert"});
+  error.hidden = true;
+  const save = button("Save service", "primary", () => {
+    const current = data.workflow || w;
+    return workflowAction(
+      "service-save",
+      {revision:current.revision, inventory:current.inventory, service:{name:name.value, destination_id:destination.value, port:protocol.value+":"+port.value}},
+      {errorEl:error, submitBtn:save},
+    );
+  });
   showDialog(existing ? "Name service" : "Add service", el("p", {}, "Choose an approved destination and one port. Saving a service does not grant access."),
     el("label", {}, "Name", name), el("label", {}, "Destination", destination), el("label", {}, "Protocol", protocol), el("label", {}, "Port", port),
-    button("Save service", "primary", () => workflowAction("service-save", {revision:w.revision, inventory:w.inventory, service:{name:name.value, destination_id:destination.value, port:protocol.value+":"+port.value}})));
+    error,
+    el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), save));
 }
 function manageService(service) {
   const w = data.workflow, before = serviceRecipients(service), selected = new Set(before);
@@ -1118,16 +1279,21 @@ function manageService(service) {
     review.disabled = true; error.textContent = "";
     const label = id => { const u = candidates.find(u => u.id === id); return u ? `${personName(u)} · ${u.email}` : "Unavailable user"; };
     try {
-      const result = await request("/api/workflow/service-propose", {destination_id:service.destination_id, port:service.port, user_ids:desired, revision:w.revision, inventory:w.inventory, comment:`Service access: ${service.name} (${service.port})`});
+      const current = data.workflow || w;
+      const result = await request("/api/workflow/service-propose", {destination_id:service.destination_id, port:service.port, user_ids:desired, revision:current.revision, inventory:current.inventory, comment:`Service access: ${service.name} (${service.port})`});
       if (epoch !== authEpoch) return;
       await refresh();
       if (epoch !== authEpoch || !data) return;
+      const reviewError = el("div", {class:"modal-error", role:"alert"});
+      reviewError.hidden = true;
+      const cancelProposal = button("Cancel proposal", "secondary", () => workflowAction("reject", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:cancelProposal}));
+      const applyAccess = button("Apply access", "primary", () => workflowAction("approve", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:applyAccess}));
       showDialog("Review service access", el("h3", {}, service.name), el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
         el("h4", {}, "Grant access"), ...added.map(id => el("p", {}, label(id))), !added.length ? el("p", {}, "No additions") : null,
         el("h4", {}, "Remove access"), ...removed.map(id => el("p", {}, label(id))), !removed.length ? el("p", {}, "No removals") : null,
         el("p", {}, "Changes apply to these users’ approved devices after confirmation."),
-        el("div", {class:"dialog-actions"}, button("Cancel proposal", "secondary", () => workflowAction("reject", {id:result.proposal_id})),
-          button("Apply access", "primary", () => workflowAction("approve", {id:result.proposal_id}))));
+        reviewError,
+        el("div", {class:"dialog-actions"}, cancelProposal, applyAccess));
     } catch(e) {if(epoch === authEpoch && !(e instanceof StaleRequest)) {error.textContent=e.message; review.disabled=false;}}
   });
   updateCount();
@@ -1506,11 +1672,9 @@ async function refresh() {
     if (!data) {
       await showLogin();
       document.querySelector(".login-error").textContent = e.message;
-    } else if (!document.querySelector(".login"))
-      main.replaceChildren(
-        el("div", { class: "error", role: "alert" }, e.message),
-        button("Try again", "secondary", refresh),
-      );
+    } else if (!document.querySelector(".login")) {
+      showRefreshBanner(e.message);
+    }
   }
 }
 async function showLogin() {
