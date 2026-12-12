@@ -582,9 +582,9 @@ test("company requests reach the administrator and require explicit review", asy
   await h.element("main").querySelectorAll("button").find(b=>b.textContent==="Review request").dispatch("click");
   assert.equal(h.requests.length,0);
   assert.ok(h.element("modal").textContent.includes("Devices enrolled with this verified Google account will be approved automatically"));
-  h.element("modal").querySelector("select").value = "1";
-  h.element("modal").querySelectorAll("input").find(i=>i.attributes.get("aria-label")==="Service name").value = "Work dashboard";
-  h.element("modal").querySelectorAll("input").find(i=>i.attributes.get("aria-label")==="Service port").value = "tcp:8443";
+  h.element("modal").querySelector("#review-service-destination").value = "1";
+  h.element("modal").querySelector("#review-service-name").value = "Work dashboard";
+  h.element("modal").querySelector("#review-service-port").value = "tcp:8443";
   const action = h.element("modal").querySelectorAll("button").find(b=>b.textContent==="Approve company access").dispatch("click");
   const request = h.take("/api/requests/review");
   assert.deepEqual(JSON.parse(request.options.body),{id:"company-request",decision:"approved",note:"",auto_access:{service:"Work dashboard",destination_id:"1",port:"tcp:8443"}});
@@ -1021,4 +1021,115 @@ test("skip link stays hidden on login and focuses main without changing the acti
   }
   await h.run("showLogin()");
   assertSignedOut(h);
+});
+test("planEditor renders explicit labels, hint description, and native device fieldsets", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow = ${JSON.stringify(permissionsFixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const expectedFields = [
+    ["plan-team-name", "Team name", "input"],
+    ["plan-allowed-ports", "Allowed ports", "input"],
+    ["plan-draft", "Complete proposed access plan", "textarea"],
+    ["plan-comment", "Change reason", "input"],
+  ];
+  for (const [id, labelText, tag] of expectedFields) {
+    const label = modal.querySelector(`label[for="${id}"]`);
+    const control = modal.querySelector(`#${id}`);
+    assert.ok(label, `missing visible label for ${id}`);
+    assert.equal(label.textContent, labelText);
+    assert.ok(control, `missing control #${id}`);
+    assert.equal(control.tagName, tag);
+    assert.equal(control.attributes.has("aria-label"), false, `${id} should not override visible label with aria-label`);
+  }
+  const draft = modal.querySelector("#plan-draft");
+  assert.equal(draft.attributes.get("aria-describedby"), "plan-draft-hint");
+  const hint = modal.querySelector("#plan-draft-hint");
+  assert.ok(hint && hint.textContent.includes("Review this entire plan"));
+
+  const fieldsets = modal.querySelectorAll("fieldset");
+  assert.equal(fieldsets.length, 3);
+  assert.deepEqual(
+    fieldsets.map((fs) => fs.querySelector("legend")?.textContent),
+    ["Approved device set", "Team source devices", "Destination devices"],
+  );
+  for (const fs of fieldsets) {
+    assert.ok(fs.className.split(/\s+/).includes("card"));
+    assert.ok(fs.className.split(/\s+/).includes("approval-picker"));
+    assert.equal(fs.querySelectorAll('input[type="checkbox"]').length, 2);
+  }
+});
+test("reviewCompanyRequest renders explicit labels across approve, decline, and revoke flows", async () => {
+  const h = await signedIn();
+  const w = {
+    ...workflowFixture,
+    requests: [{ id: "req-1", email: "bob@example.com", reason: "Need access", status: "pending", created_at: "2026-01-01T12:00:00Z" }],
+  };
+  h.run(`data.workflow = ${JSON.stringify(w)}; location.hash = '#access'; render();`);
+  const modal = h.element("modal");
+
+  for (const decision of ["approved", "rejected", "revoked"]) {
+    h.run(`reviewCompanyRequest(data.workflow.requests[0], ${JSON.stringify(decision)});`);
+    const noteLabel = modal.querySelector('label[for="review-request-note"]');
+    const note = modal.querySelector("#review-request-note");
+    assert.ok(noteLabel, `note label missing for ${decision}`);
+    assert.equal(noteLabel.textContent, "Note for the requester");
+    assert.ok(note && note.tagName === "textarea");
+    assert.equal(note.attributes.has("aria-label"), false);
+
+    if (decision === "approved") {
+      for (const [id, text, tag] of [
+        ["review-service-destination", "Service device (optional)", "select"],
+        ["review-service-name", "Service name", "input"],
+        ["review-service-port", "Service port", "input"],
+      ]) {
+        const lbl = modal.querySelector(`label[for="${id}"]`);
+        const ctrl = modal.querySelector(`#${id}`);
+        assert.ok(lbl, `missing label for ${id}`);
+        assert.equal(lbl.textContent, text);
+        assert.ok(ctrl && ctrl.tagName === tag);
+        assert.equal(ctrl.attributes.has("aria-label"), false);
+      }
+    } else {
+      assert.equal(modal.querySelector("#review-service-destination"), null);
+    }
+  }
+});
+test("editService renders all fields via labeledField without aria-label overrides and preserves create/rename", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow = ${JSON.stringify(permissionsFixture)}; location.hash = '#services'; render(); editService();`);
+  const modal = h.element("modal");
+  for (const [id, text, tag] of [
+    ["service-name", "Name", "input"],
+    ["service-destination", "Destination", "select"],
+    ["service-protocol", "Protocol", "select"],
+    ["service-port", "Port", "input"],
+  ]) {
+    const lbl = modal.querySelector(`label[for="${id}"]`);
+    const ctrl = modal.querySelector(`#${id}`);
+    assert.ok(lbl, `missing label for ${id}`);
+    assert.equal(lbl.textContent, text);
+    assert.ok(ctrl && ctrl.tagName === tag);
+    assert.equal(ctrl.attributes.has("aria-label"), false);
+  }
+  modal.querySelector("#service-name").value = "Internal API";
+  modal.querySelector("#service-destination").value = "3";
+  modal.querySelector("#service-protocol").value = "tcp";
+  modal.querySelector("#service-port").value = "8443";
+  const saveCreate = modal.querySelectorAll("button").find((b) => b.textContent === "Save service").dispatch("click");
+  const createReq = h.take("/api/workflow/service-save");
+  assert.deepEqual(JSON.parse(createReq.options.body), {
+    revision: 4,
+    inventory: "test-only-inventory-fingerprint",
+    service: { name: "Internal API", destination_id: "3", port: "tcp:8443" },
+  });
+  createReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: permissionsFixture });
+  await saveCreate;
+
+  h.run("editService(data.workflow.services[0]);");
+  assert.equal(modal.querySelector("#service-name").value, "Dashboard");
+  assert.equal(modal.querySelector("#service-destination").disabled, true);
+  assert.equal(modal.querySelector("#service-protocol").disabled, true);
+  assert.equal(modal.querySelector("#service-port").disabled, true);
 });

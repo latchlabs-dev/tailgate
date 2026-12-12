@@ -280,6 +280,46 @@ function showDialog(title, ...content) {
   );
   if (!modal.open) modal.showModal();
 }
+function labeledField(id, labelText, control, hintText) {
+  control.setAttribute("id", id);
+  control.removeAttribute("aria-label");
+  const children = [el("label", { for: id }, labelText), control];
+  if (hintText) {
+    const hintId = `${id}-hint`;
+    const existing = control.getAttribute?.("aria-describedby");
+    control.setAttribute(
+      "aria-describedby",
+      existing ? `${existing} ${hintId}` : hintId,
+    );
+    children.push(el("p", { id: hintId, class: "field-hint" }, hintText));
+  }
+  return el("div", { class: "form-field" }, ...children);
+}
+function deviceFieldset(legendText, devices, selectedSet) {
+  const items = (devices || []).map((n) => {
+    const input = el("input", {
+      type: "checkbox",
+      value: n.id,
+      onchange: () =>
+        input.checked ? selectedSet.add(n.id) : selectedSet.delete(n.id),
+    });
+    input.checked = selectedSet.has(n.id);
+    return el(
+      "label",
+      {},
+      input,
+      " " + n.name + " · " + (n.email || "No owner") + " (#" + n.id + ")",
+    );
+  });
+  return el(
+    "fieldset",
+    { class: "card approval-picker" },
+    el("legend", {}, legendText),
+    ...(items.length
+      ? items
+      : [el("p", { class: "secondary-text" }, "No eligible devices.")]),
+  );
+}
 function informationLinks() {
   if (!publicSiteURL) return null;
   return el("nav", {class:"information-links", "aria-label":"Tailgate information"},
@@ -756,10 +796,10 @@ function canRevokeUser(u) {
 }
 function reviewCompanyRequest(entry, decision) {
   const w = data.workflow;
-  const note = el("textarea", {rows:"3", maxlength:"1000", "aria-label":"Note for the requester", placeholder:"Optional note for the requester"});
-  const destination = el("select", {"aria-label":"Service device"}, el("option", {value:""}, "No service grant"), ...(w.devices || []).filter(n => n.approved).map(n => el("option", {value:n.id}, n.name + " (#" + n.id + ")")));
-  const service = el("input", {type:"text", maxlength:"64", placeholder:"Service name (for example, Satellite)", "aria-label":"Service name"});
-  const port = el("input", {type:"text", placeholder:"tcp:8443", "aria-label":"Service port"});
+  const note = el("textarea", {rows:"3", maxlength:"1000", placeholder:"Optional note for the requester"});
+  const destination = el("select", {}, el("option", {value:""}, "No service grant"), ...(w.devices || []).filter(n => n.approved).map(n => el("option", {value:n.id}, n.name + " (#" + n.id + ")")));
+  const service = el("input", {type:"text", maxlength:"64", placeholder:"Service name (for example, Satellite)"});
+  const port = el("input", {type:"text", placeholder:"tcp:8443"});
   const error = el("p", {class:"error", role:"alert"});
   error.hidden = true;
   const submit = button(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline request", decision === "approved" ? "primary" : "danger", async () => {
@@ -779,8 +819,11 @@ function reviewCompanyRequest(entry, decision) {
     el("p", {}, entry.email),
     entry.reason ? el("p", {}, entry.reason) : null,
     el("p", {}, decision === "approved" ? "Devices enrolled with this verified Google account will be approved automatically. Choose an exact service and port if they should receive one." : decision === "revoked" ? "This stops future automatic device admission and withdraws this person's approved device and service grants. It does not disable their Google account." : "This request will be declined."),
-    decision === "approved" ? el("div", {}, el("label", {}, "Service device (optional)", destination), el("label", {}, "Service name", service), el("label", {}, "Service port", port)) : null,
-    note, error, submit);
+    decision === "approved" ? el("div", {},
+      labeledField("review-service-destination", "Service device (optional)", destination),
+      labeledField("review-service-name", "Service name", service),
+      labeledField("review-service-port", "Service port", port)) : null,
+    labeledField("review-request-note", "Note for the requester", note), error, submit);
 }
 function revokeUser(u) {
   const entry = (data.workflow?.requests || []).find(r => r.id === u.request_id) || { id: u.request_id, email: u.email || personName(u), reason: "" };
@@ -959,16 +1002,12 @@ function planEditor() {
   const w = data.workflow;
   const selected = new Set(w.plan.device_ids || []);
   const sources = new Set(), destinations = new Set();
-  const picker = (set) => el("div", {class: "card approval-picker"}, ...w.devices.filter(n => n.eligible).map(n => {
-    const input = el("input", {type: "checkbox", value: n.id, onchange: () => input.checked ? set.add(n.id) : set.delete(n.id)});
-    input.checked = set.has(n.id);
-    return el("label", {}, input, " " + n.name + " · " + (n.email || "No owner") + " (#" + n.id + ")");
-  }));
-  const name = el("input", {type: "text", placeholder: "developers", "aria-label": "Team name", maxlength: "32"});
-  const ports = el("input", {type: "text", placeholder: "tcp:443, tcp:22", "aria-label": "Allowed ports"});
-  const draft = el("textarea", {rows: "18", cols: "75", "aria-label": "Complete proposed access plan"});
+  const eligible = (w.devices || []).filter(n => n.eligible);
+  const name = el("input", {type: "text", placeholder: "developers", maxlength: "32"});
+  const ports = el("input", {type: "text", placeholder: "tcp:443, tcp:22"});
+  const draft = el("textarea", {rows: "18", cols: "75"});
   draft.value = JSON.stringify(w.plan, null, 2);
-  const comment = el("input", {type: "text", placeholder: "Reason for this change", maxlength: "512", "aria-label": "Change reason"});
+  const comment = el("input", {type: "text", placeholder: "Reason for this change", maxlength: "512"});
   const build = () => {
     try {
       const plan = JSON.parse(draft.value);
@@ -985,14 +1024,17 @@ function planEditor() {
   };
   showDialog("Propose access changes",
     el("p", {}, "Choose exact devices. Enrollment alone grants no access. Each approved device receives a unique protected tag and retains its original Google owner in Tailgate's approval ledger."),
-    el("h3", {}, "Approved device set"), picker(selected),
-    el("h3", {}, "Add or replace a team"), name,
+    deviceFieldset("Approved device set", eligible, selected),
+    el("h3", {}, "Add or replace a team"),
+    labeledField("plan-team-name", "Team name", name),
     el("p", {}, "Select that team's source devices, then the destination devices and concrete TCP/UDP ports."),
-    el("h4", {}, "Team source devices"), picker(sources),
-    el("h4", {}, "Destination devices"), picker(destinations), ports,
+    deviceFieldset("Team source devices", eligible, sources),
+    deviceFieldset("Destination devices", eligible, destinations),
+    labeledField("plan-allowed-ports", "Allowed ports", ports),
     button("Update draft from selections", "secondary", build),
     el("h3", {}, "Complete desired plan"),
-    el("p", {}, "Review this entire plan. Removing a device, team or grant withdraws that access. Advanced edits may be made directly below; wildcards, IP selectors and port ranges are rejected."), draft, comment,
+    labeledField("plan-draft", "Complete proposed access plan", draft, "Review this entire plan. Removing a device, team or grant withdraws that access. Advanced edits may be made directly below; wildcards, IP selectors and port ranges are rejected."),
+    labeledField("plan-comment", "Change reason", comment),
     button("Submit for review", "primary", () => {
       try { const plan = JSON.parse(draft.value); workflowAction("propose", {revision: w.revision, inventory: w.inventory, plan, comment: comment.value}); }
       catch { toast("The draft must be valid JSON"); }
@@ -1082,13 +1124,16 @@ function serviceDevice(id) {
 }
 function editService(existing) {
   const w = data.workflow;
-  const name = el("input", {type:"text", maxlength:80, "aria-label":"Service name", value: existing?.name || ""});
-  const destination = el("select", {"aria-label":"Service destination"}, ...w.devices.filter(n => n.approved && n.eligible).map(n => el("option", {value:n.id}, n.name)));
-  const protocol = el("select", {"aria-label":"Protocol"}, el("option", {value:"tcp"}, "TCP"), el("option", {value:"udp"}, "UDP"));
-  const port = el("input", {type:"number", min:1, max:65535, "aria-label":"Port", value:existing?.port.split(":")[1] || "443"});
+  const name = el("input", {type:"text", maxlength:80, value: existing?.name || ""});
+  const destination = el("select", {}, ...w.devices.filter(n => n.approved && n.eligible).map(n => el("option", {value:n.id}, n.name)));
+  const protocol = el("select", {}, el("option", {value:"tcp"}, "TCP"), el("option", {value:"udp"}, "UDP"));
+  const port = el("input", {type:"number", min:1, max:65535, value:existing?.port.split(":")[1] || "443"});
   if (existing) {destination.value=existing.destination_id; protocol.value=existing.port.split(":")[0]; destination.disabled=true; protocol.disabled=true; port.disabled=true;}
   showDialog(existing ? "Name service" : "Add service", el("p", {}, "Choose an approved destination and one port. Saving a service does not grant access."),
-    el("label", {}, "Name", name), el("label", {}, "Destination", destination), el("label", {}, "Protocol", protocol), el("label", {}, "Port", port),
+    labeledField("service-name", "Name", name),
+    labeledField("service-destination", "Destination", destination),
+    labeledField("service-protocol", "Protocol", protocol),
+    labeledField("service-port", "Port", port),
     button("Save service", "primary", () => workflowAction("service-save", {revision:w.revision, inventory:w.inventory, service:{name:name.value, destination_id:destination.value, port:protocol.value+":"+port.value}})));
 }
 function manageService(service) {
