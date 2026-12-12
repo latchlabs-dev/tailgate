@@ -617,51 +617,96 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		respond(w, 200, data)
 		return
 	}
-	var nodes struct {
-		Nodes []node `json:"nodes"`
-	}
-	var users struct {
-		Users []user `json:"users"`
-	}
-	if e := a.upstreamContext(r.Context(), "GET", "/api/v1/node", nil, &nodes); e != nil {
-		fail(w, 502, e.Error())
-		return
-	}
-	if e := a.upstreamContext(r.Context(), "GET", "/api/v1/user", nil, &users); e != nil {
-		fail(w, 502, e.Error())
-		return
-	}
-	applyDeviceMetadata(a.o.deviceMetadataFile, nodes.Nodes)
 	s, p, ok := a.config()
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	var (
+		wg            sync.WaitGroup
+		approvalNodes []approvalNode
+		publicNodes   []node
+		nodeErr       error
+		users         struct {
+			Users []user `json:"users"`
+		}
+		userErr error
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if a.workflow != nil {
+			approvalNodes, nodeErr = a.approvalInventory(ctx)
+		} else {
+			var v struct {
+				Nodes []node `json:"nodes"`
+			}
+			nodeErr = a.upstreamContext(ctx, "GET", "/api/v1/node", nil, &v)
+			publicNodes = v.Nodes
+		}
+		if nodeErr != nil {
+			cancel()
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		userErr = a.upstreamContext(ctx, "GET", "/api/v1/user", nil, &users)
+		if userErr != nil {
+			cancel()
+		}
+	}()
+
 	if s.PolicyMode == "database" {
-		var v struct {
-			Policy string `json:"policy"`
-		}
-		if a.upstreamContext(r.Context(), "GET", "/api/v1/policy", nil, &v) == nil {
-			p = v.Policy
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var v struct {
+				Policy string `json:"policy"`
+			}
+			if a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v) == nil {
+				p = v.Policy
+			}
+		}()
 	}
-	if nodes.Nodes == nil {
-		nodes.Nodes = []node{}
+
+	wg.Wait()
+
+	if nodeErr != nil {
+		fail(w, 502, nodeErr.Error())
+		return
 	}
-	if users.Users == nil {
-		users.Users = []user{}
+	if userErr != nil {
+		fail(w, 502, userErr.Error())
+		return
 	}
+
 	var workflowData *workflowView
 	if a.workflow != nil {
 		var err error
-		workflowData, err = a.workflowSnapshot(r.Context())
+		workflowData, err = a.workflowSnapshotFromNodes(approvalNodes)
 		if err != nil {
 			fail(w, 502, err.Error())
 			return
 		}
-		for i := range nodes.Nodes {
-			if original, ok := workflowData.Owners[nodes.Nodes[i].ID]; ok {
-				nodes.Nodes[i].User = original
+		publicNodes = projectApprovalNodes(approvalNodes)
+	}
+	if publicNodes == nil {
+		publicNodes = []node{}
+	}
+	applyDeviceMetadata(a.o.deviceMetadataFile, publicNodes)
+	if workflowData != nil {
+		for i := range publicNodes {
+			if original, ok := workflowData.Owners[publicNodes[i].ID]; ok {
+				publicNodes[i].User = original
 			}
 		}
 	}
-	respond(w, 200, snapshot{Bridge: a.bridgeSnapshot(), Nodes: nodes.Nodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
+	if users.Users == nil {
+		users.Users = []user{}
+	}
+	respond(w, 200, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
 }
 
 var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
