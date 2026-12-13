@@ -89,7 +89,8 @@ Provide a JSON configuration file that is not group/other writable. The secret f
   --headscale-url http://127.0.0.1:18090 \
   --api-key-file /etc/tailgate-admin/secrets/headscale-api-key \
   --config-file /etc/tailgate/headscale.json \
-  --google-config-file /etc/tailgate-admin/google.json
+  --google-config-file /etc/tailgate-admin/google.json \
+  --device-audit-file /var/lib/tailgate-admin/device-audit.json
 ```
 
 Register exactly `https://admin.example.com/auth/google/callback` on the Google **Web application** OAuth client. Restrict Google test users while the consent app is in Testing, then qualify the intended production audience. Tailgate authorizes only the exact lowercase email addresses in `admin_emails`, with Google's signed `email_verified: true` claim. Non-Gmail accounts additionally require a signed Workspace `hd` claim matching their exact email domain. Domain membership, a network enrollment login, aliases, wildcard addresses and an unapproved Google identity confer no console access. Changing the allowlist or provider secret requires restarting the service, which also revokes its in-memory sessions.
@@ -227,6 +228,10 @@ The [central bridge configuration service](../gateway/CONFIG-SERVICE.md) adds th
 Administrators can enable/disable bridging and update exact account whitelists
 without restarting gateways. It uses existing console authentication and is
 installed with `--config-service-file` and `--allow-config-changes`.
+
+## Audit logs and durable device audit persistence
+
+The **Audit logs** tab merges access approval (`workflow`), migration bridge (`bridge`), and device lifecycle (`rename`, `expire`, `delete`) audit events with search, filtering, pagination, and CSV/JSON export. Add `--device-audit-file /var/lib/tailgate-admin/device-audit.json` to persist device lifecycle events across restarts in an owner-only, fsynced, bounded JSON store (up to 512 entries); provision its parent directory with mode `0700` owned by the service user. Without `--device-audit-file`, device audit entries live only in memory and reset on restart.
 
 ## Device model and operating-system metadata
 
