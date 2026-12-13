@@ -290,13 +290,18 @@ func TestSnapshotWorkflowProjectionDigestAndMetadata(t *testing.T) {
 
 func TestSnapshotErrorPathsAndCancellation(t *testing.T) {
 	t.Run("node error returns 502 with precedence over user error and cancels siblings", func(t *testing.T) {
+		userStarted := make(chan struct{})
+		policyStarted := make(chan struct{})
 		userCancelled := make(chan bool, 1)
 		policyCancelled := make(chan bool, 1)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/api/v1/node":
+				<-userStarted
+				<-policyStarted
 				w.WriteHeader(503)
 			case "/api/v1/user":
+				close(userStarted)
 				select {
 				case <-r.Context().Done():
 					userCancelled <- true
@@ -305,6 +310,7 @@ func TestSnapshotErrorPathsAndCancellation(t *testing.T) {
 					w.WriteHeader(500)
 				}
 			case "/api/v1/policy":
+				close(policyStarted)
 				select {
 				case <-r.Context().Done():
 					policyCancelled <- true
@@ -338,11 +344,23 @@ func TestSnapshotErrorPathsAndCancellation(t *testing.T) {
 	})
 
 	t.Run("both node and user fail simultaneously returns node error", func(t *testing.T) {
+		nodeSent := make(chan struct{})
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/api/v1/node":
 				w.WriteHeader(503)
+				close(nodeSent)
 			case "/api/v1/user":
+				select {
+				case <-nodeSent:
+				case <-r.Context().Done():
+					return
+				}
+				select {
+				case <-time.After(15 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
 				w.WriteHeader(500)
 			}
 		}))
@@ -357,12 +375,15 @@ func TestSnapshotErrorPathsAndCancellation(t *testing.T) {
 	})
 
 	t.Run("user error returns 502 and cancels sibling node request", func(t *testing.T) {
+		nodeStarted := make(chan struct{})
 		nodeCancelled := make(chan bool, 1)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/api/v1/user":
+				<-nodeStarted
 				w.WriteHeader(500)
 			case "/api/v1/node":
+				close(nodeStarted)
 				select {
 				case <-r.Context().Done():
 					nodeCancelled <- true
