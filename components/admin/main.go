@@ -912,18 +912,17 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 		}
 		if a.workflow != nil {
 			a.workflow.mu.Lock()
-			before, _ := json.Marshal(a.workflow.state)
+			prevAudit := append([]workflowAudit{}, a.workflow.state.Audit...)
 			actionDesc := fmt.Sprintf("updated routes for device %s (%d approved)", id, len(clean))
 			if len(clean) == 0 {
 				actionDesc = fmt.Sprintf("cleared routes for device %s", id)
 			}
 			a.workflow.record(actor(s), actionDesc, "")
-			if err := a.workflow.store.write(a.workflow.state); err != nil {
-				_ = json.Unmarshal(before, &a.workflow.state)
-				a.workflow.mu.Unlock()
-				log.Printf("device_action action=routes id=%s routes=%d result=audit_error demo=false", id, len(clean))
-				fail(w, 500, "Routes updated, but durable audit entry could not be saved")
-				return
+			if a.workflow.store != nil {
+				if err := a.workflow.store.write(a.workflow.state); err != nil {
+					a.workflow.state.Audit = prevAudit
+					log.Printf("device_audit_error action=routes id=%s routes=%d err=%v", id, len(clean), err)
+				}
 			}
 			a.workflow.mu.Unlock()
 		}

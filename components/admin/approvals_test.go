@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -677,6 +678,32 @@ func TestRouteApprovalWorkflowGateAndAudit(t *testing.T) {
 	}
 	if len(f.a.workflow.state.Audit) != 2 || f.a.workflow.state.Audit[1].Action != "cleared routes for device 1" {
 		t.Fatalf("unexpected clear routes audit: %+v", f.a.workflow.state.Audit)
+	}
+}
+
+func TestRouteApprovalSucceedsWhenAuditWriteFails(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.mu.Lock()
+	f.nodes[0].AvailableRoutes = []string{"0.0.0.0/0", "::/0", "10.20.0.0/16"}
+	f.mu.Unlock()
+	f.a.o.writes = true
+	f.a.o.accessWrites = true
+
+	// Point the workflow store at a missing directory so the post-mutation audit write fails.
+	f.a.workflow.store.path = filepath.Join(t.TempDir(), "missing", "ledger.json")
+
+	w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("expected 200 when audit write fails after approve_routes succeeds, got %d %s", w.Code, w.Body.String())
+	}
+	f.mu.Lock()
+	mutations := append([]string{}, f.mutations...)
+	f.mu.Unlock()
+	if len(mutations) != 1 || mutations[0] != "routes:1" {
+		t.Fatalf("expected upstream approve_routes mutation, got %v", mutations)
+	}
+	if len(f.a.workflow.state.Audit) != 0 {
+		t.Fatalf("failed audit write should not leave unpersisted entry in memory: %+v", f.a.workflow.state.Audit)
 	}
 }
 
