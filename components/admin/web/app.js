@@ -487,7 +487,10 @@ function bulkChangeDevices(action, returnFocusTarget) {
   const targets = data.nodes.filter((n) => selectedDevices.has(n.id));
   if (!targets.length) return;
   const verb = action === "expire" ? "expire" : "remove",
-    phrase = `${verb} ${targets.length}`,
+    phrase =
+      targets.length === 1
+        ? deviceName(targets[0])
+        : `${verb} ${targets.length}`,
     noun = targets.length === 1 ? "device" : "devices",
     title =
       action === "expire"
@@ -509,7 +512,8 @@ function bulkChangeDevices(action, returnFocusTarget) {
     action === "expire" ? "Expire selected" : "Remove selected",
     "danger",
     async () => {
-      if (input.value.trim() !== phrase) {
+      const confirmation = input.value.trim();
+      if (confirmation !== phrase) {
         error.textContent = `Type "${phrase}" to confirm.`;
         return;
       }
@@ -519,6 +523,7 @@ function bulkChangeDevices(action, returnFocusTarget) {
       try {
         const result = await request("/api/machines/bulk", {
           action,
+          confirmation,
           devices: targets.map((n) => ({ id: n.id, name: deviceName(n) })),
         });
         if (epoch !== authEpoch) return;

@@ -775,7 +775,10 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]bool{"ok": true})
 }
 
-const maxBulkDevices = 50
+const (
+	maxBulkDevices     = 50
+	bulkRequestTimeout = 15 * time.Second
+)
 
 type bulkDevice struct {
 	ID   string `json:"id"`
@@ -788,14 +791,26 @@ type bulkResult struct {
 	Error string `json:"error,omitempty"`
 }
 
+func expectedBulkConfirmation(action string, devices []bulkDevice) string {
+	if len(devices) == 1 {
+		return devices[0].Name
+	}
+	verb := "expire"
+	if action == "delete" {
+		verb = "remove"
+	}
+	return fmt.Sprintf("%s %d", verb, len(devices))
+}
+
 func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request) {
 	if !a.o.demo && !a.o.writes {
 		fail(w, 403, "Device changes are disabled")
 		return
 	}
 	var in struct {
-		Action  string       `json:"action"`
-		Devices []bulkDevice `json:"devices"`
+		Action       string       `json:"action"`
+		Devices      []bulkDevice `json:"devices"`
+		Confirmation string       `json:"confirmation"`
 	}
 	if !body(w, r, &in) {
 		return
@@ -827,6 +842,10 @@ func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "Device name confirmation is required")
 			return
 		}
+	}
+	if in.Confirmation != expectedBulkConfirmation(in.Action, in.Devices) {
+		fail(w, 409, "Bulk confirmation does not match")
+		return
 	}
 	if !a.o.demo && a.workflow != nil && !a.o.accessWrites {
 		fail(w, 403, "Access changes are disabled")
@@ -874,12 +893,27 @@ func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request) {
 			log.Printf("device_action action=%s id=%s result=success demo=%t", in.Action, d.ID, a.o.demo)
 		}
 	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), bulkRequestTimeout)
+		defer cancel()
+
+		// Confirm every requested device's current name before withdrawing
+		// workflow access or mutating Headscale.
+		verified := make([]bulkDevice, 0, len(in.Devices))
 		for _, d := range in.Devices {
+			if ctx.Err() != nil {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Bulk request timed out"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
 			var v struct {
 				Node node `json:"node"`
 			}
-			if e := a.upstreamContext(r.Context(), "GET", "/api/v1/node/"+d.ID, nil, &v); e != nil {
-				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: e.Error()})
+			if e := a.upstreamContext(ctx, "GET", "/api/v1/node/"+d.ID, nil, &v); e != nil {
+				errMsg := e.Error()
+				if ctx.Err() != nil {
+					errMsg = "Bulk request timed out"
+				}
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: errMsg})
 				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
 				continue
 			}
@@ -893,12 +927,34 @@ func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request) {
 				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
 				continue
 			}
-			if a.workflow != nil {
-				if err := a.withdrawDevice(r.Context(), d.ID); err != nil {
-					failed = append(failed, bulkResult{ID: d.ID, Name: name, Error: err.Error()})
-					log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
-					continue
+			verified = append(verified, bulkDevice{ID: d.ID, Name: name})
+		}
+
+		// Withdraw workflow grants for all verified devices in a single
+		// combined policy update and revision bump.
+		if a.workflow != nil && len(verified) > 0 {
+			ids := make([]string, len(verified))
+			for i, d := range verified {
+				ids[i] = d.ID
+			}
+			if err := a.withdrawDevices(ctx, ids); err != nil {
+				errMsg := err.Error()
+				if ctx.Err() != nil {
+					errMsg = "Bulk request timed out"
 				}
+				for _, d := range verified {
+					failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: errMsg})
+					log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				}
+				verified = nil
+			}
+		}
+
+		for _, d := range verified {
+			if ctx.Err() != nil {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Bulk request timed out"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
 			}
 			path := "/api/v1/node/" + d.ID
 			method := "POST"
@@ -907,12 +963,16 @@ func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request) {
 			} else {
 				method = "DELETE"
 			}
-			if e := a.upstreamContext(r.Context(), method, path, nil, nil); e != nil {
-				failed = append(failed, bulkResult{ID: d.ID, Name: name, Error: e.Error()})
+			if e := a.upstreamContext(ctx, method, path, nil, nil); e != nil {
+				errMsg := e.Error()
+				if ctx.Err() != nil {
+					errMsg = "Bulk request timed out"
+				}
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: errMsg})
 				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
 				continue
 			}
-			succeeded = append(succeeded, bulkResult{ID: d.ID, Name: name})
+			succeeded = append(succeeded, bulkResult{ID: d.ID, Name: d.Name})
 			log.Printf("device_action action=%s id=%s result=success demo=%t", in.Action, d.ID, a.o.demo)
 		}
 	}

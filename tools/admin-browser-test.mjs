@@ -1076,6 +1076,18 @@ test("machines table selection, bulk bar, filter clearing, and partial failure r
   assert.equal(selectAll.checked, false);
   assert.equal(selectAll.indeterminate, true);
 
+  // Single-device bulk selection requires typing the exact device name.
+  const singleRemoveBtn = bulkBar().querySelectorAll("button").find((b) => b.textContent === "Remove selected");
+  await singleRemoveBtn.dispatch("click");
+  assert.equal(h.element("modal").open, true);
+  assert.match(h.element("modal").textContent, /Type alpha to confirm/);
+  const singleConfirmBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Remove selected");
+  h.document.querySelector("#bulk-device-change").value = "remove 1";
+  await singleConfirmBtn.dispatch("click");
+  assert.equal(h.requests.length, 0, "1-device bulk rejects count phrase");
+  assert.match(h.element("modal").textContent, /Type "alpha" to confirm/);
+  h.element("modal").close();
+
   // Changing filter clears stale selection.
   const search = h.element("main").querySelector('input[type="search"]');
   search.value = "alpha";
@@ -1111,6 +1123,7 @@ test("machines table selection, bulk bar, filter clearing, and partial failure r
   assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
   assert.deepEqual(JSON.parse(req.options.body), {
     action: "delete",
+    confirmation: "remove 2",
     devices: [{ id: "1", name: "alpha" }, { id: "2", name: "beta" }],
   });
   req.reply({
