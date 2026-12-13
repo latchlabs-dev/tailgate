@@ -103,6 +103,23 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 	return nil
 }
 
+func memberRequestsView(requests []companyRequest, subject string) ([]companyRequest, bool) {
+	mine := []companyRequest{}
+	approved := false
+	for _, entry := range requests {
+		if entry.Subject == subject {
+			// Reviewer identities are for the administrator audit view only.
+			entry.Subject, entry.Reviewer = "", ""
+			if entry.AutoAccess != nil {
+				entry.AutoAccess = &companyAccess{Service: entry.AutoAccess.Service}
+			}
+			mine = append(mine, entry)
+			approved = approved || entry.Status == "approved"
+		}
+	}
+	return mine, approved
+}
+
 func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session) {
 	if a.workflow == nil || a.google == nil || s.subject == "" || !a.google.memberAllowed(s.email) {
 		fail(out, 403, "Company sign-in required")
@@ -110,25 +127,21 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 	}
 	w := a.workflow
 	if r.Method == "GET" && r.URL.Path == "/api/member" {
-		w.mu.Lock()
-		mine := []companyRequest{}
-		approved := false
-		for _, entry := range w.state.Requests {
-			if entry.Subject == s.subject {
-				// Reviewer identities are for the administrator audit view only.
-				entry.Subject, entry.Reviewer = "", ""
-				if entry.AutoAccess != nil {
-					entry.AutoAccess = &companyAccess{Service: entry.AutoAccess.Service}
-				}
-				mine = append(mine, entry)
-				approved = approved || entry.Status == "approved"
-			}
+		w.mu.RLock()
+		mine, approved := memberRequestsView(w.state.Requests, s.subject)
+		w.mu.RUnlock()
+		if !approved {
+			respond(out, 200, map[string]any{"email": s.email, "requests": mine, "approved": false})
+			return
 		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		nodes, err := a.approvalInventory(ctx)
+		cancel()
+		settings, _, available := a.config()
+		w.mu.RLock()
+		mine, approved = memberRequestsView(w.state.Requests, s.subject)
 		result := map[string]any{"email": s.email, "requests": mine, "approved": approved}
 		if approved {
-			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			nodes, err := a.approvalInventory(ctx)
-			cancel()
 			if err == nil {
 				type memberDevice struct {
 					Name   string `json:"name"`
@@ -136,11 +149,11 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 				}
 				devices := []memberDevice{}
 				for _, node := range nodes {
-					mine := node.UserIdentity.Email == s.email && googleSubject(node.UserIdentity.ProviderID) == s.subject
+					isMine := node.UserIdentity.Email == s.email && googleSubject(node.UserIdentity.ProviderID) == s.subject
 					if receipt, ok := w.state.Receipts[node.ID]; ok {
-						mine = receipt.Original.Email == s.email && googleSubject(receipt.ProviderID) == s.subject && receipt.Fingerprint == nodeFingerprint(node)
+						isMine = receipt.Original.Email == s.email && googleSubject(receipt.ProviderID) == s.subject && receipt.Fingerprint == nodeFingerprint(node)
 					}
-					if !mine {
+					if !isMine {
 						continue
 					}
 					name := node.GivenName
@@ -160,12 +173,11 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			} else {
 				result["devicesAvailable"] = false
 			}
-			settings, _, available := a.config()
 			if available {
 				result["controlURL"] = settings.ControlURL
 			}
 		}
-		w.mu.Unlock()
+		w.mu.RUnlock()
 		respond(out, 200, result)
 		return
 	}
@@ -233,45 +245,64 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 		return
 	}
 	w := a.workflow
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	next := append([]companyRequest{}, w.state.Requests...)
-	for i, entry := range next {
-		if entry.ID != in.ID {
+	var entry companyRequest
+	found := false
+	for i, candidate := range next {
+		if candidate.ID != in.ID {
 			continue
 		}
-		if (in.Decision == "revoked" && entry.Status != "approved") || (in.Decision != "revoked" && entry.Status != "pending") {
+		if (in.Decision == "revoked" && candidate.Status != "approved") || (in.Decision != "revoked" && candidate.Status != "pending") {
+			w.mu.Unlock()
 			fail(out, 409, "This request has already been reviewed")
 			return
 		}
 		if in.AutoAccess != nil && (!slices.Contains(w.state.Plan.Devices, in.AutoAccess.DestinationID) || w.state.Receipts[in.AutoAccess.DestinationID].ID != in.AutoAccess.DestinationID) {
+			w.mu.Unlock()
 			fail(out, 409, "Select a currently approved service device")
 			return
 		}
 		next[i].Status, next[i].Note = in.Decision, in.Note
 		next[i].AutoAccess = in.AutoAccess
 		next[i].Reviewer, next[i].ReviewedAt = actor(s), time.Now().UTC().Format(time.RFC3339)
-		if err := w.saveCompanyRequests(next, actor(s), "company-"+in.Decision, entry.ID); err != nil {
+		if err := w.saveCompanyRequests(next, actor(s), "company-"+in.Decision, candidate.ID); err != nil {
+			w.mu.Unlock()
 			fail(out, 503, "The decision could not be saved; try again")
 			return
 		}
-		if in.Decision == "revoked" {
-			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-			defer cancel()
-			for _, id := range append([]string{}, w.state.Plan.Devices...) {
-				receipt, ok := w.state.Receipts[id]
-				if !ok || receipt.Original.Email != entry.Email || googleSubject(receipt.ProviderID) != entry.Subject {
-					continue
-				}
-				if err := a.withdrawDeviceLocked(ctx, id, actor(s)); err != nil {
-					_ = a.blockWorkflow("Company access revocation could not be completed")
-					fail(out, 503, "Company access was withdrawn; device enforcement needs administrator reconciliation")
-					return
-				}
-			}
-		}
-		respond(out, 200, map[string]bool{"ok": true})
+		entry = candidate
+		found = true
+		break
+	}
+	if !found {
+		w.mu.Unlock()
+		fail(out, 404, "Request not found")
 		return
 	}
-	fail(out, 404, "Request not found")
+	var toWithdraw []string
+	if in.Decision == "revoked" {
+		for _, id := range w.state.Plan.Devices {
+			receipt, ok := w.state.Receipts[id]
+			if !ok || receipt.Original.Email != entry.Email || googleSubject(receipt.ProviderID) != entry.Subject {
+				continue
+			}
+			toWithdraw = append(toWithdraw, id)
+		}
+	}
+	w.mu.Unlock()
+	if in.Decision == "revoked" && len(toWithdraw) > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		for _, id := range toWithdraw {
+			if err := a.withdrawDeviceLocked(ctx, id, actor(s)); err != nil {
+				_ = a.blockWorkflow("Company access revocation could not be completed")
+				fail(out, 503, "Company access was withdrawn; device enforcement needs administrator reconciliation")
+				return
+			}
+		}
+	}
+	respond(out, 200, map[string]bool{"ok": true})
 }

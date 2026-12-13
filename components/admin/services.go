@@ -63,26 +63,36 @@ func serviceInventory(state workflowState) []serviceDefinition {
 }
 func (a *app) saveService(ctx context.Context, service serviceDefinition, revision uint64, inventory, who string) error {
 	w := a.workflow
+	w.mu.RLock()
 	if w.state.Blocked != "" || w.state.Pending != "" {
+		w.mu.RUnlock()
 		return errors.New("restore network access before changing services")
 	}
+	w.mu.RUnlock()
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return err
 	}
+	w.mu.RLock()
 	if revision != w.state.Revision || inventory != inventoryDigest(nodes) {
+		w.mu.RUnlock()
 		return errors.New("inventory or revision changed; refresh before saving")
 	}
 	if !slices.Contains(w.state.Plan.Devices, service.Destination) {
+		w.mu.RUnlock()
 		return errors.New("choose an approved destination device")
 	}
 	checked := copyPlan(w.state.Plan)
-	if err = validatePlan(&checked, nodes, w); err != nil {
+	err = validatePlan(&checked, nodes, w)
+	w.mu.RUnlock()
+	if err != nil {
 		return err
 	}
 	if err = a.policyGuard(ctx); err != nil {
 		return err
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	services := append([]serviceDefinition{}, w.state.Services...)
 	found := false
 	service.Name = strings.TrimSpace(service.Name)

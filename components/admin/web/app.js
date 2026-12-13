@@ -52,12 +52,16 @@ const closeButton = (label, onClose) =>
     { class: "close", type: "button", "aria-label": label, onclick: onClose },
     el("span", { "aria-hidden": "true" }, "×"),
   );
+const humanDateFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
 const humanDate = (value) => {
   if (!value || value.startsWith("0001-")) return "Not reported";
   const d = new Date(value);
   return Number.isNaN(d.valueOf())
     ? "Not reported"
-    : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    : humanDateFormat.format(d);
 };
 const age = (value) => {
   if (!value) return "Not reported";
@@ -305,7 +309,7 @@ function heading(title, subtitle, action) {
     action || null,
   );
 }
-function badges(n) {
+function badges(n, isExpired = expired(n)) {
   const values = (n.tags || []).map((t) =>
     el("span", { class: "badge purple" }, t),
   );
@@ -313,16 +317,16 @@ function badges(n) {
   if ((n.approvedRoutes || []).some((r) => r !== "0.0.0.0/0" && r !== "::/0"))
     values.push(el("span", { class: "badge blue" }, "Subnet router"));
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
-  if (expired(n)) values.push(el("span", { class: "badge" }, "Expired"));
+  if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
   return values.length ? el("div", { class: "badges" }, values) : null;
 }
-function status(n) {
-  const online = n.online && !expired(n);
+function status(n, isExpired = expired(n)) {
+  const online = n.online && !isExpired;
   return el(
     "div",
     { class: "status" + (online ? "" : " offline") },
     el("span", { class: "dot" + (online ? "" : " offline") }),
-    online ? "Connected" : expired(n) ? "Expired" : age(n.lastSeen),
+    online ? "Connected" : isExpired ? "Expired" : age(n.lastSeen),
   );
 }
 function icon(n) {
@@ -562,7 +566,7 @@ function addDevice() {
     tabs
       .querySelectorAll("button")
       .forEach((b) =>
-        b.setAttribute("aria-pressed", String(b.textContent === platform)),
+        b.setAttribute("aria-pressed", String(b.dataset.platform === platform)),
       );
     command.textContent =
       (platform === "macOS"
@@ -576,7 +580,19 @@ function addDevice() {
         : "Install the standard Tailscale client, then run this command.";
   };
   for (const p of ["macOS", "Windows", "Linux"])
-    tabs.append(button(p, "secondary", () => select(p)));
+    tabs.append(
+      el(
+        "button",
+        {
+          class: "secondary",
+          type: "button",
+          "data-platform": p,
+          onclick: () => select(p),
+        },
+        el("span", { class: "platform-check", "aria-hidden": "true" }, "✓"),
+        p,
+      ),
+    );
   select("macOS");
   showDialog(
     "Connect a device",
@@ -649,145 +665,159 @@ function machines() {
   ownerSelect.value = owner;
   const counts = el("div", { class: "counts" }),
     list = el("div", { class: "table-scroll" });
-  const fill = () => {
-    const matching = data.nodes.filter(
-      (n) =>
-        [
-          deviceName(n),
-          n.name, n.model, n.os, n.osVersion, n.architecture, n.version,
-          ...(n.ipAddresses || []),
-          n.user?.email,
-          n.user?.name,
-          ...(n.tags || []),
-        ]
-          .join(" ")
-          .toLowerCase()
-          .includes(query.toLowerCase()) &&
-        (owner === "all" || n.user.id === owner) &&
-        (filter === "all" ||
-          (filter === "online" && n.online && !expired(n)) ||
-          (filter === "offline" && !n.online) ||
-          (filter === "expired" && expired(n))),
-    );
-    counts.replaceChildren(
-      `${matching.length} ${matching.length === 1 ? "device" : "devices"}`,
-      el(
-        "span",
-        { class: "connected" },
-        el("span", { class: "dot" }),
-        `${data.nodes.filter((n) => n.online && !expired(n)).length} connected`,
-      ),
-    );
-    list.replaceChildren();
-    if (!matching.length) {
-      list.append(
-        el(
-          "div",
-          { class: "empty" },
-          el(
-            "h2",
-            {},
-            data.nodes.length
-              ? "No matching devices"
-              : "Your network starts here",
-          ),
-          el(
-            "p",
-            {},
-            data.nodes.length
-              ? "Try another search or clear the filters."
-              : "Connect your first device to see it here.",
-          ),
-        ),
-      );
-      return;
-    }
-    const table = el(
-      "table",
+  let connectedCount = 0;
+  const items = data.nodes.map((n) => {
+    const isExpired = expired(n);
+    const isOnline = Boolean(n.online);
+    if (isOnline && !isExpired) connectedCount++;
+    const haystack = [
+      deviceName(n),
+      n.name,
+      n.model,
+      n.os,
+      n.osVersion,
+      n.architecture,
+      n.version,
+      ...(n.ipAddresses || []),
+      n.user?.email,
+      n.user?.name,
+      ...(n.tags || []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    const row = el(
+      "tr",
       {},
       el(
-        "thead",
+        "td",
         {},
         el(
-          "tr",
-          {},
-          el("th", {}, "Machine"),
-          el("th", {}, "Address"),
-          el("th", { class: "owner-col" }, "Managed by"),
-          el("th", {}, "Last seen"),
-          el("th", {}, ""),
+          "div",
+          { class: "device-cell" },
+          icon(n),
+          el(
+            "div",
+            {},
+            button(deviceName(n), "device-link", (e) =>
+              showDevice(n, e?.currentTarget || e?.target),
+            ),
+            el(
+              "div",
+              { class: "secondary-text" },
+              devicePlatform(n),
+            ),
+            badges(n, isExpired),
+          ),
         ),
       ),
-    );
-    const body = el("tbody");
-    for (const n of matching)
-      body.append(
-        el(
-          "tr",
-          {},
-          el(
-            "td",
-            {},
-            el(
-              "div",
-              { class: "device-cell" },
-              icon(n),
-              el(
-                "div",
-                {},
-                button(deviceName(n), "device-link", (e) =>
-                  showDevice(n, e?.currentTarget || e?.target),
-                ),
+      el(
+        "td",
+        {},
+        (n.ipAddresses || []).length
+          ? button(
+              [
+                el("span", { class: "mono" }, n.ipAddresses[0]),
                 el(
-                  "div",
-                  { class: "secondary-text" },
-                  devicePlatform(n),
+                  "span",
+                  { class: "copy-mark", "aria-hidden": "true" },
+                  "⧉",
                 ),
-                badges(n),
-              ),
-            ),
-          ),
-          el(
-            "td",
-            {},
-            (n.ipAddresses || []).length
-              ? button(
-                  [
-                    el("span", { class: "mono" }, n.ipAddresses[0]),
-                    el(
-                      "span",
-                      { class: "copy-mark", "aria-hidden": "true" },
-                      "⧉",
-                    ),
-                  ],
-                  "copy-ip",
-                  () => copy(n.ipAddresses[0]),
-                )
-              : "—",
-            el("div", { class: "secondary-text mono" }, n.version || ""),
-          ),
-          el(
-            "td",
-            { class: "owner-col" },
-            el(
-              "div",
-              { class: "owner" },
-              n.tags?.length
-                ? "Tagged device"
-                : n.user.displayName || n.user.name || "—",
-            ),
-            el(
-              "div",
-              { class: "owner-email" },
-              n.tags?.length ? "Managed by policy" : n.user.email || "",
-            ),
-          ),
-          el("td", {}, status(n)),
-          el("td", {}, actions(n)),
+              ],
+              "copy-ip",
+              () => copy(n.ipAddresses[0]),
+            )
+          : "—",
+        el("div", { class: "secondary-text mono" }, n.version || ""),
+      ),
+      el(
+        "td",
+        { class: "owner-col" },
+        el(
+          "div",
+          { class: "owner" },
+          n.tags?.length
+            ? "Tagged device"
+            : n.user?.displayName || n.user?.name || "—",
         ),
-      );
-    table.append(body);
-    list.append(table);
+        el(
+          "div",
+          { class: "owner-email" },
+          n.tags?.length ? "Managed by policy" : n.user?.email || "",
+        ),
+      ),
+      el("td", {}, status(n, isExpired)),
+      el("td", {}, actions(n)),
+    );
+    return {
+      ownerId: n.user?.id,
+      online: isOnline,
+      expired: isExpired,
+      haystack,
+      row,
+    };
+  });
+  const connectedBadge = el(
+    "span",
+    { class: "connected" },
+    el("span", { class: "dot" }),
+    `${connectedCount} connected`,
+  );
+  const body = el("tbody");
+  const table = el(
+    "table",
+    {},
+    el(
+      "thead",
+      {},
+      el(
+        "tr",
+        {},
+        el("th", {}, "Machine"),
+        el("th", {}, "Address"),
+        el("th", { class: "owner-col" }, "Managed by"),
+        el("th", {}, "Last seen"),
+        el("th", {}, ""),
+      ),
+    ),
+    body,
+  );
+  const emptyState = el(
+    "div",
+    { class: "empty" },
+    el("h2", {}, "No matching devices"),
+    el("p", {}, "Try another search or clear the filters."),
+  );
+  let showingTable = false;
+  const fill = () => {
+    closeActions();
+    const q = query.toLowerCase();
+    const matchedRows = [];
+    for (const item of items) {
+      if (
+        (q === "" || item.haystack.includes(q)) &&
+        (owner === "all" || item.ownerId === owner) &&
+        (filter === "all" ||
+          (filter === "online" && item.online && !item.expired) ||
+          (filter === "offline" && !item.online) ||
+          (filter === "expired" && item.expired))
+      ) {
+        matchedRows.push(item.row);
+      }
+    }
+    counts.replaceChildren(
+      `${matchedRows.length} ${matchedRows.length === 1 ? "device" : "devices"}`,
+      connectedBadge,
+    );
+    if (!matchedRows.length) {
+      list.replaceChildren(emptyState);
+      showingTable = false;
+      return;
+    }
+    body.replaceChildren(...matchedRows);
+    if (!showingTable) {
+      list.replaceChildren(table);
+      showingTable = true;
+    }
   };
   search.addEventListener("input", () => {
     query = search.value;
@@ -1125,27 +1155,59 @@ function approvals() {
       value: requestQuery,
     });
     const reviewedList = el("div", { class: "reviewed-requests" });
+    const reviewedEntries = reviewed.map((r) => ({
+      r,
+      searchText: [r.email, r.status, r.reason, r.note, r.reviewer]
+        .join(" ")
+        .toLowerCase(),
+      row: null,
+    }));
+    const emptyState = el(
+      "p",
+      { class: "secondary-text" },
+      "No matching reviewed requests.",
+    );
+    let toggleRow = null,
+      toggleButton = null;
+    const ensureRow = (entry) => {
+      if (!entry.row) {
+        const { r } = entry;
+        entry.row = el(
+          "div",
+          { class: "rule-line" },
+          el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
+          r.status === "approved" && w.writes
+            ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked"))
+            : null,
+        );
+      }
+      return entry.row;
+    };
     const fillReviewed = () => {
       const q = requestQuery.trim().toLowerCase();
-      const filtered = reviewed.filter(r => !q || [r.email, r.status, r.reason, r.note, r.reviewer].join(" ").toLowerCase().includes(q));
+      const filtered = q
+        ? reviewedEntries.filter((entry) => entry.searchText.includes(q))
+        : reviewedEntries;
       const visible = q || showAllRequests ? filtered : filtered.slice(0, 5);
-      reviewedList.replaceChildren();
       if (!visible.length) {
-        reviewedList.append(el("p", { class: "secondary-text" }, "No matching reviewed requests."));
+        reviewedList.replaceChildren(emptyState);
         return;
       }
-      for (const r of visible) {
-        reviewedList.append(el("div", { class: "rule-line" },
-          el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
-          r.status === "approved" && w.writes ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked")) : null));
-      }
+      const nodes = visible.map(ensureRow);
       if (!q && filtered.length > 5) {
-        reviewedList.append(el("div", { class: "reviewed-toggle-row" },
-          button(showAllRequests ? "Show fewer" : `Show all (${filtered.length})`, "secondary", () => {
+        if (!toggleRow) {
+          toggleButton = button("", "secondary", () => {
             showAllRequests = !showAllRequests;
             fillReviewed();
-          })));
+          });
+          toggleRow = el("div", { class: "reviewed-toggle-row" }, toggleButton);
+        }
+        toggleButton.textContent = showAllRequests
+          ? "Show fewer"
+          : `Show all (${filtered.length})`;
+        nodes.push(toggleRow);
       }
+      reviewedList.replaceChildren(...nodes);
     };
     reqSearch.addEventListener("input", () => {
       requestQuery = reqSearch.value;
