@@ -746,37 +746,55 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			err = a.putPolicy(ctx, stage)
 		}
 		if err == nil {
-			tagCtx, cancelTags := context.WithCancel(ctx)
-			defer cancelTags()
+			// Do not cancel already-dispatched tag requests on a sibling error:
+			// stop scheduling new targets and wait for every in-flight tag
+			// request to complete on Headscale before re-reading inventory and
+			// enforcing deny-all in blockWorkflow.
 			sem := make(chan struct{}, maxTagConcurrency)
 			var tagWg sync.WaitGroup
 			var errMu sync.Mutex
+			hasErr := func() bool {
+				errMu.Lock()
+				defer errMu.Unlock()
+				return err != nil
+			}
 			for _, target := range toTag {
-				if tagCtx.Err() != nil {
+				if hasErr() || ctx.Err() != nil {
 					break
 				}
 				select {
 				case sem <- struct{}{}:
-				case <-tagCtx.Done():
+				case <-ctx.Done():
 					continue
+				}
+				if hasErr() || ctx.Err() != nil {
+					<-sem
+					break
 				}
 				tagWg.Add(1)
 				go func(target tagTarget) {
 					defer tagWg.Done()
 					defer func() { <-sem }()
-					if tagErr := a.upstreamContext(tagCtx, "POST", "/api/v1/node/"+target.id+"/tags", map[string][]string{"tags": {target.tag}}, nil); tagErr != nil {
+					if tagErr := a.upstreamContext(ctx, "POST", "/api/v1/node/"+target.id+"/tags", map[string][]string{"tags": {target.tag}}, nil); tagErr != nil {
 						errMu.Lock()
 						if err == nil {
 							err = tagErr
-							cancelTags()
 						}
 						errMu.Unlock()
 					}
 				}(target)
 			}
 			tagWg.Wait()
-			if err == nil && tagCtx.Err() != nil {
-				err = tagCtx.Err()
+			if err == nil && ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			if err != nil {
+				// Re-read inventory after all in-flight tag requests settle
+				// before enforcing deny-all; never assume a failed or timed-out
+				// tag call had no effect on Headscale.
+				invCtx, cancelInv := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = a.approvalInventory(invCtx)
+				cancelInv()
 			}
 		}
 		if err == nil {

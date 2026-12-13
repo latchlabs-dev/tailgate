@@ -858,13 +858,22 @@ func TestApprovalConcurrentTagFailureEnforcesDenyAll(t *testing.T) {
 	calls := append([]recordedCall{}, f.calls...)
 	f.mu.Unlock()
 
-	// Verify no tag request ran after deny-all policy enforcement started.
+	// Verify every in-flight tag request completed before post-failure inventory
+	// re-read and before deny-all policy enforcement started.
 	var lastTagEnd time.Time
+	var postFailInv recordedCall
 	var denyCheckStart time.Time
 	policyChecks := 0
+	nodeGets := 0
 	for _, c := range calls {
 		if strings.HasSuffix(c.path, "/tags") && c.end.After(lastTagEnd) {
 			lastTagEnd = c.end
+		}
+		if c.method == "GET" && c.path == "/api/v1/node" {
+			nodeGets++
+			if nodeGets == 2 {
+				postFailInv = c
+			}
 		}
 		if c.path == "/api/v1/policy/check" {
 			policyChecks++
@@ -875,6 +884,18 @@ func TestApprovalConcurrentTagFailureEnforcesDenyAll(t *testing.T) {
 	}
 	if denyCheckStart.IsZero() {
 		t.Fatal("deny-all policy check was not executed")
+	}
+	if lastTagEnd.IsZero() {
+		t.Fatal("no tag requests were recorded")
+	}
+	if nodeGets < 2 || postFailInv.start.IsZero() {
+		t.Fatalf("expected post-failure inventory re-read before deny-all, got %d GET /api/v1/node calls", nodeGets)
+	}
+	if lastTagEnd.After(postFailInv.start) {
+		t.Fatalf("tag request finished (%v) after post-failure inventory re-read started (%v)", lastTagEnd, postFailInv.start)
+	}
+	if postFailInv.end.After(denyCheckStart) {
+		t.Fatalf("post-failure inventory re-read finished (%v) after deny-all enforcement started (%v)", postFailInv.end, denyCheckStart)
 	}
 	if lastTagEnd.After(denyCheckStart) {
 		t.Fatalf("tag request finished (%v) after deny-all enforcement started (%v)", lastTagEnd, denyCheckStart)
