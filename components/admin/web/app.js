@@ -667,8 +667,7 @@ function bulkChangeDevices(action, returnFocusTarget) {
         for (const item of succeeded) selectedDevices.delete(item.id);
         if (!failed.length) {
           selectedDevices.clear();
-          modal.close();
-          closeDrawer({ restoreFocus: false });
+          closeOverlaysForRefresh();
           await refresh();
           if (epoch !== authEpoch || !data) return;
           toast(
@@ -1042,18 +1041,8 @@ function machines() {
   const emptyState = el(
     "div",
     { class: "empty" },
-    el(
-      "h2",
-      {},
-      data.nodes.length ? "No matching devices" : "Your network starts here",
-    ),
-    el(
-      "p",
-      {},
-      data.nodes.length
-        ? "Try another search or clear the filters."
-        : "Connect your first device to see it here.",
-    ),
+    el("h2", {}, "No matching devices"),
+    el("p", {}, "Try another search or clear the filters."),
   );
   let showingTable = false;
   const fill = () => {

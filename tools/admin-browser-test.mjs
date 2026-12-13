@@ -1302,6 +1302,23 @@ test("machines table selection, bulk bar, filter clearing, and partial failure r
   assert.match(h.element("modal").textContent, /beta: Headscale rejected the request \(500\)/);
   h.element("modal").close();
 
+  // Full-success bulk action closes overlays via closeOverlaysForRefresh and falls back focus to #main.
+  const remainingCb = checkboxes()[1];
+  remainingCb.checked = true;
+  await remainingCb.dispatch("change");
+  const expireBtn = bulkBar().querySelectorAll("button").find((b) => b.textContent === "Expire selected");
+  expireBtn.focus();
+  await expireBtn.dispatch("click");
+  h.document.querySelector("#bulk-device-change").value = "beta";
+  const expireConfirm = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Expire selected");
+  const expirePending = expireConfirm.dispatch("click");
+  h.take("/api/machines/bulk").reply({ succeeded: [{ id: "2", name: "beta" }], failed: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, nodes: [multiNodes[1]] });
+  await expirePending;
+  assert.equal(h.element("modal").open, false);
+  assert.equal(h.document.activeElement, h.element("main"));
+
   // Read-only mode hides checkboxes and bulk bar completely.
   h.run('data.writes = false; render();');
   assert.equal(h.element("main").querySelector(".bulk-bar"), null);
