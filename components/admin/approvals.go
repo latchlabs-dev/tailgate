@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+const maxTagConcurrency = 4
+
 // Every selector is an administrator-owned, unclaimable node tag. Never compile
 // email/IP selectors: Headscale can reuse addresses after a node is deleted.
 type accessTeam struct {
@@ -89,6 +91,7 @@ type workflowState struct {
 	Receipts       map[string]deviceReceipt `json:"receipts"`
 	Proposals      []accessProposal         `json:"proposals"`
 	Audit          []workflowAudit          `json:"audit"`
+	MemberAudit    []workflowAudit          `json:"member_audit,omitempty"`
 	PolicyHash     string                   `json:"policy_hash"`
 	Pending        string                   `json:"pending"`
 	Blocked        string                   `json:"blocked"`
@@ -234,7 +237,7 @@ func loadWorkflow(path string) (*workflow, error) {
 			return nil, err
 		}
 	}
-	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.Requests) > 512 || len(w.state.AutoExcluded) > 512 {
+	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.AutoExcluded) > 512 {
 		w.store.close()
 		return nil, errors.New("invalid approval ledger")
 	}
@@ -721,9 +724,24 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if p.Revision != revision {
 		return errors.New("proposal revision is stale")
 	}
-	nodes, err := a.approvalInventory(ctx)
-	if err != nil {
-		return err
+	var (
+		nodes    []approvalNode
+		invErr   error
+		guardErr error
+		preWg    sync.WaitGroup
+	)
+	preWg.Add(2)
+	go func() {
+		defer preWg.Done()
+		nodes, invErr = a.approvalInventory(ctx)
+	}()
+	go func() {
+		defer preWg.Done()
+		guardErr = a.policyGuard(ctx)
+	}()
+	preWg.Wait()
+	if invErr != nil {
+		return invErr
 	}
 	if inventoryDigest(nodes) != p.Inventory {
 		return errors.New("device inventory changed; create and review a fresh proposal")
@@ -732,13 +750,13 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if p.UserAccess == nil && len(w.state.UserAccess) > 0 {
 		p.Plan = compileUserServices(p.Plan, w.state.UserAccess, nodes, w)
 	}
-	err = validatePlan(&p.Plan, nodes, w)
+	err := validatePlan(&p.Plan, nodes, w)
 	w.mu.RUnlock()
 	if err != nil {
 		return err
 	}
-	if err = a.policyGuard(ctx); err != nil {
-		return err
+	if guardErr != nil {
+		return guardErr
 	}
 	w.mu.Lock()
 	for _, n := range nodes {
@@ -775,42 +793,92 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		w.mu.Unlock()
 		return err
 	}
-	stage, err := w.compileAccess(w.state.Plan)
-	type tagUpdate struct {
-		nodeID string
-		tag    string
+	type tagTarget struct {
+		id  string
+		tag string
 	}
-	var tagUpdates []tagUpdate
-	if err == nil {
-		for _, n := range nodes {
-			if !slices.Contains(p.Plan.Devices, n.ID) {
-				continue
-			}
-			r := w.state.Receipts[n.ID]
-			if len(n.Tags) == 1 && n.Tags[0] == r.Tag {
-				continue
-			}
-			tagUpdates = append(tagUpdates, tagUpdate{nodeID: n.ID, tag: r.Tag})
+	var toTag []tagTarget
+	for _, n := range nodes {
+		if !slices.Contains(p.Plan.Devices, n.ID) {
+			continue
 		}
+		r := w.state.Receipts[n.ID]
+		if len(n.Tags) == 1 && n.Tags[0] == r.Tag {
+			continue
+		}
+		toTag = append(toTag, tagTarget{id: n.ID, tag: r.Tag})
+	}
+	var stage string
+	if len(toTag) > 0 {
+		stage, err = w.compileAccess(w.state.Plan)
 	}
 	w.mu.Unlock()
-	if err == nil {
-		err = a.putPolicy(ctx, stage)
-	}
-	if err == nil {
-		for _, u := range tagUpdates {
-			if err = a.upstreamContext(ctx, "POST", "/api/v1/node/"+u.nodeID+"/tags", map[string][]string{"tags": {u.tag}}, nil); err != nil {
-				break
+	if len(toTag) > 0 {
+		if err == nil {
+			err = a.putPolicy(ctx, stage)
+		}
+		if err == nil {
+			// Do not cancel already-dispatched tag requests on a sibling error:
+			// stop scheduling new targets and wait for every in-flight tag
+			// request to complete on Headscale before re-reading inventory and
+			// enforcing deny-all in blockWorkflow.
+			sem := make(chan struct{}, maxTagConcurrency)
+			var tagWg sync.WaitGroup
+			var errMu sync.Mutex
+			hasErr := func() bool {
+				errMu.Lock()
+				defer errMu.Unlock()
+				return err != nil
+			}
+			for _, target := range toTag {
+				if hasErr() || ctx.Err() != nil {
+					break
+				}
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					continue
+				}
+				if hasErr() || ctx.Err() != nil {
+					<-sem
+					break
+				}
+				tagWg.Add(1)
+				go func(target tagTarget) {
+					defer tagWg.Done()
+					defer func() { <-sem }()
+					if tagErr := a.upstreamContext(ctx, "POST", "/api/v1/node/"+target.id+"/tags", map[string][]string{"tags": {target.tag}}, nil); tagErr != nil {
+						errMu.Lock()
+						if err == nil {
+							err = tagErr
+						}
+						errMu.Unlock()
+					}
+				}(target)
+			}
+			tagWg.Wait()
+			if err == nil && ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			if err != nil {
+				// Re-read inventory after all in-flight tag requests settle
+				// before enforcing deny-all; never assume a failed or timed-out
+				// tag call had no effect on Headscale.
+				invCtx, cancelInv := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = a.approvalInventory(invCtx)
+				cancelInv()
 			}
 		}
-	}
-	if err == nil {
-		nodes, err = a.approvalInventory(ctx)
+		if err == nil {
+			nodes, err = a.approvalInventory(ctx)
+		}
 	}
 	final := ""
 	if err == nil {
 		w.mu.RLock()
-		err = validatePlan(&p.Plan, nodes, w)
+		if len(toTag) > 0 {
+			err = validatePlan(&p.Plan, nodes, w)
+		}
 		if err == nil {
 			final, err = w.compileAccess(p.Plan)
 		}
@@ -886,13 +954,6 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 	case "/api/workflow/service-save":
 		err = a.saveService(ctx, in.Service, in.Revision, in.Inventory, actor(s))
 	case "/api/workflow/propose", "/api/workflow/service-propose":
-		var userAccess []userServiceAccess
-		if r.URL.Path == "/api/workflow/service-propose" {
-			in.Plan, userAccess, err = a.servicePermissionPlan(ctx, in.Destination, in.Port, in.UserIDs, in.Revision, in.Inventory)
-			if err != nil {
-				break
-			}
-		}
 		w.mu.RLock()
 		blocked := w.state.Blocked != ""
 		w.mu.RUnlock()
@@ -910,6 +971,14 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			err = errors.New("inventory or revision changed; refresh before proposing")
 			w.mu.Unlock()
 			break
+		}
+		var userAccess []userServiceAccess
+		if r.URL.Path == "/api/workflow/service-propose" {
+			in.Plan, userAccess, err = a.servicePermissionPlan(nodes, in.Destination, in.Port, in.UserIDs)
+			if err != nil {
+				w.mu.Unlock()
+				break
+			}
 		}
 		if len(in.Comment) > 512 {
 			err = errors.New("comment exceeds 512 characters")
