@@ -279,6 +279,7 @@ func validateUserAccess(access []userServiceAccess) error {
 	}
 	return nil
 }
+// Caller must hold a.workflow.mu.
 func (a *app) servicePermissionPlan(nodes []approvalNode, destination, port string, ids []string) (accessPlan, []userServiceAccess, error) {
 	w := a.workflow
 	return w.withUserService(nodes, w.effectiveUserAccess(nodes), userServiceAccess{
