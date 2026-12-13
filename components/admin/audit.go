@@ -258,7 +258,7 @@ func formatDeviceDetails(e deviceAudit) string {
 
 func formatWorkflowDetails(e workflowAudit) string {
 	if e.Proposal != "" {
-		if e.Action == "proposal-approved" {
+		if e.Action == "approved" {
 			return fmt.Sprintf("Proposal %s applied · revision %d", e.Proposal, e.Revision)
 		}
 		return fmt.Sprintf("Proposal %s (%s) · revision %d", e.Proposal, e.Action, e.Revision)
@@ -717,7 +717,7 @@ func seedDemoAudit(a *app) {
 		{
 			At:       now.Add(-95 * time.Minute).Format(time.RFC3339),
 			Actor:    "alice@example.com",
-			Action:   "proposal-approved",
+			Action:   "approved",
 			Proposal: "prop-42",
 			Revision: 19,
 		},

@@ -1100,7 +1100,7 @@ test("Access controls and Migration bridge View all links navigate to pre-filter
       revision: 4, inventory: "inv", writes: false, blocked: "", denial_verified: true,
       plan: { device_ids: [], teams: [], grants: [] },
       devices: [], proposals: [], users: [], services: [], service_access: [],
-      requests: [], audit: [{ at: "2026-12-09T09:55:00Z", actor: "alice@example.com", action: "proposal-approved", revision: 4 }]
+      requests: [], audit: [{ at: "2026-12-09T09:55:00Z", actor: "alice@example.com", action: "approved", revision: 4 }]
     };
     data.bridge = {
       revision: 14, writes: false,

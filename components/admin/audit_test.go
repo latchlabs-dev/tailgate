@@ -149,7 +149,7 @@ func TestAuditUnifiedMergeBridgeDiffsFiltersAndPagination(t *testing.T) {
 			Revision: 10,
 			Audit: []workflowAudit{
 				{At: now.Add(-48 * time.Hour).Format(time.RFC3339), Actor: "bob@example.com", Action: "company-approved", Proposal: "dev@example.com", Revision: 9},
-				{At: now.Add(-2 * time.Hour).Format(time.RFC3339), Actor: "alice@example.com", Action: "proposal-approved", Proposal: "prop-42", Revision: 10},
+				{At: now.Add(-2 * time.Hour).Format(time.RFC3339), Actor: "alice@example.com", Action: "approved", Proposal: "prop-42", Revision: 10},
 			},
 		},
 	}
@@ -214,6 +214,9 @@ func TestAuditUnifiedMergeBridgeDiffsFiltersAndPagination(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &acc)
 	if acc.Total != 2 {
 		t.Fatalf("expected 2 access events, got %d", acc.Total)
+	}
+	if acc.Events[0].Action != "approved" || acc.Events[0].Details != "Proposal prop-42 applied · revision 10" {
+		t.Fatalf("unexpected formatted approved event: %+v", acc.Events[0])
 	}
 
 	// Filter by query text matching removed account email
@@ -333,3 +336,51 @@ func TestAuditExportCSVFormulaEscapingJSONAndAuth(t *testing.T) {
 		t.Fatalf("expected 400 for unsupported format, got %d", w.Code)
 	}
 }
+
+func TestMachineActionSucceedsWhenDeviceAuditWriteFails(t *testing.T) {
+	deleted := false
+	u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "GET":
+			_, _ = io.WriteString(w, `{"node":{"id":"7","givenName":"build-01"}}`)
+		case r.Method == "DELETE":
+			deleted = true
+			_, _ = io.WriteString(w, `{}`)
+		default:
+			w.WriteHeader(500)
+		}
+	}))
+	defer u.Close()
+
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(dir, "device-audit.json")
+	a, err := newApp(options{
+		listen:          "127.0.0.1:18100",
+		origin:          "http://127.0.0.1:18100",
+		upstream:        u.URL,
+		keyFile:         credential(t, "api", testKey),
+		loginFile:       credential(t, "login", testLogin),
+		deviceAuditFile: auditPath,
+		writes:          true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.deviceAudit.close()
+
+	// Point the store at a missing directory so the post-mutation audit write fails.
+	a.deviceAudit.store.path = filepath.Join(dir, "missing", "device-audit.json")
+
+	cookie, csrf := authorized(t, a)
+	w := call(a, "POST", "/api/machines/7/delete", `{"confirmation":"build-01"}`, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+	if !deleted {
+		t.Fatalf("expected upstream delete to be invoked")
+	}
+	if w.Code != 200 {
+		t.Fatalf("expected 200 when audit storage fails after Headscale delete, got %d %s", w.Code, w.Body.String())
+	}
+}
+

@@ -815,8 +815,6 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	}
 	if err := a.deviceAudit.record(entry); err != nil {
 		log.Printf("device_audit_error action=%s id=%s actor=%q err=%v", action, id, actorLabel, err)
-		fail(w, 503, "Device audit storage failed")
-		return
 	}
 	log.Printf("device_action action=%s id=%s actor=%q result=success demo=%t", action, id, actorLabel, a.o.demo)
 	respond(w, 200, map[string]bool{"ok": true})
