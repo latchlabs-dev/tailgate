@@ -303,6 +303,28 @@ func inventoryDigest(nodes []approvalNode) string {
 	}
 	return digest(sorted)
 }
+func validateApprovalInventory(nodes []approvalNode) error {
+	if len(nodes) > 512 {
+		return errors.New("approval inventory exceeds 512 devices")
+	}
+	seen := map[string]bool{}
+	for _, n := range nodes {
+		if !idPattern.MatchString(n.ID) || n.MachineKey == "" || seen[n.ID] {
+			return errors.New("authoritative device inventory is incomplete")
+		}
+		seen[n.ID] = true
+	}
+	return nil
+}
+func projectApprovalNodes(approvalNodes []approvalNode) []node {
+	nodes := make([]node, len(approvalNodes))
+	for i, an := range approvalNodes {
+		projected := an.node
+		projected.User = an.UserIdentity.user
+		nodes[i] = projected
+	}
+	return nodes
+}
 func (a *app) approvalInventory(ctx context.Context) ([]approvalNode, error) {
 	var v struct {
 		Nodes []approvalNode `json:"nodes"`
@@ -310,15 +332,8 @@ func (a *app) approvalInventory(ctx context.Context) ([]approvalNode, error) {
 	if err := a.upstreamContext(ctx, "GET", "/api/v1/node", nil, &v); err != nil {
 		return nil, err
 	}
-	if len(v.Nodes) > 512 {
-		return nil, errors.New("approval inventory exceeds 512 devices")
-	}
-	seen := map[string]bool{}
-	for _, n := range v.Nodes {
-		if !idPattern.MatchString(n.ID) || n.MachineKey == "" || seen[n.ID] {
-			return nil, errors.New("authoritative device inventory is incomplete")
-		}
-		seen[n.ID] = true
+	if err := validateApprovalInventory(v.Nodes); err != nil {
+		return nil, err
 	}
 	return v.Nodes, nil
 }
@@ -535,6 +550,9 @@ func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	if err != nil {
 		return nil, err
 	}
+	return a.workflowSnapshotFromNodes(nodes)
+}
+func (a *app) workflowSnapshotFromNodes(nodes []approvalNode) (*workflowView, error) {
 	w := a.workflow
 	w.mu.RLock()
 	services := serviceInventory(w.state)
