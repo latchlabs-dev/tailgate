@@ -47,12 +47,16 @@ const closeButton = (label, onClose) =>
     { class: "close", type: "button", "aria-label": label, onclick: onClose },
     el("span", { "aria-hidden": "true" }, "×"),
   );
+const humanDateFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
 const humanDate = (value) => {
   if (!value || value.startsWith("0001-")) return "Not reported";
   const d = new Date(value);
   return Number.isNaN(d.valueOf())
     ? "Not reported"
-    : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    : humanDateFormat.format(d);
 };
 const age = (value) => {
   if (!value) return "Not reported";
@@ -289,7 +293,7 @@ function parseMachineQuery(raw) {
   }
   return { qualifiers, terms };
 }
-function matchesMachineQualifier(n, { key, value }, approval) {
+function matchesMachineQualifier(n, { key, value }, approval, isExpired = expired(n)) {
   switch (key) {
     case "os":
       return [n.os, n.osVersion]
@@ -317,14 +321,14 @@ function matchesMachineQualifier(n, { key, value }, approval) {
         .includes(value);
     case "status":
       if (value === "online" || value === "connected")
-        return Boolean(n.online && !expired(n));
+        return Boolean(n.online && !isExpired);
       if (
         value === "offline" ||
         value === "disconnected" ||
         value === "not-connected"
       )
         return !n.online;
-      if (value === "expired") return expired(n);
+      if (value === "expired") return isExpired;
       return false;
     case "property": {
       const prop = value.replace(/\s+/g, "-");
@@ -343,7 +347,7 @@ function matchesMachineQualifier(n, { key, value }, approval) {
         prop === "expiry-disabled"
       )
         return noExpiry(n);
-      if (prop === "expired") return expired(n);
+      if (prop === "expired") return isExpired;
       if (prop === "tagged" || prop === "tag")
         return (n.tags || []).length > 0;
       return false;
@@ -365,12 +369,8 @@ function matchesMachineQualifier(n, { key, value }, approval) {
       return false;
   }
 }
-function matchesMachineQuery(n, parsed, approval) {
-  for (const q of parsed.qualifiers) {
-    if (!matchesMachineQualifier(n, q, approval)) return false;
-  }
-  if (!parsed.terms.length) return true;
-  const haystack = [
+function machineHaystack(n, approval) {
+  return [
     deviceName(n),
     n.name,
     n.model,
@@ -388,7 +388,14 @@ function matchesMachineQuery(n, parsed, approval) {
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
-  return parsed.terms.every((term) => haystack.includes(term));
+}
+function matchesMachineQuery(n, parsed, approval, haystack, isExpired = expired(n)) {
+  for (const q of parsed.qualifiers) {
+    if (!matchesMachineQualifier(n, q, approval, isExpired)) return false;
+  }
+  if (!parsed.terms.length) return true;
+  const text = haystack ?? machineHaystack(n, approval);
+  return parsed.terms.every((term) => text.includes(term));
 }
 function parseIPSortKey(n) {
   const ip = (n.ipAddresses || [])[0];
@@ -408,8 +415,8 @@ function parseIPSortKey(n) {
   }
   return { family: 6, value: ip.toLowerCase() };
 }
-function lastSeenSortKey(n) {
-  if (n.online && !expired(n)) return Number.MAX_SAFE_INTEGER;
+function lastSeenSortKey(n, isExpired = expired(n)) {
+  if (n.online && !isExpired) return Number.MAX_SAFE_INTEGER;
   if (!n.lastSeen || n.lastSeen.startsWith("0001-")) return null;
   const ts = Date.parse(n.lastSeen);
   if (Number.isNaN(ts) || new Date(ts).getFullYear() < 2000) return null;
@@ -419,18 +426,18 @@ function machineOwnerLabel(n) {
   if (n.tags?.length) return "Tagged device";
   return n.user?.displayName || n.user?.name || n.user?.email || "";
 }
-function sortMachines(nodes) {
+function sortMachineItems(items) {
   const dir = sortDir === "desc" ? -1 : 1;
   const compareNames = (a, b) =>
-    deviceName(a).localeCompare(deviceName(b), undefined, {
+    a.name.localeCompare(b.name, undefined, {
       numeric: true,
       sensitivity: "base",
-    }) || String(a.id || "").localeCompare(String(b.id || ""));
-  return [...nodes].sort((a, b) => {
+    }) || a.id.localeCompare(b.id);
+  return [...items].sort((a, b) => {
     if (sortBy === "name") return dir * compareNames(a, b);
     if (sortBy === "address") {
-      const ka = parseIPSortKey(a),
-        kb = parseIPSortKey(b);
+      const ka = a.ipKey,
+        kb = b.ipKey;
       if (!ka && !kb) return compareNames(a, b);
       if (!ka) return 1;
       if (!kb) return -1;
@@ -442,8 +449,8 @@ function sortMachines(nodes) {
       return cmp !== 0 ? dir * cmp : compareNames(a, b);
     }
     if (sortBy === "owner") {
-      const oa = machineOwnerLabel(a),
-        ob = machineOwnerLabel(b);
+      const oa = a.ownerLabel,
+        ob = b.ownerLabel;
       if (!oa && !ob) return compareNames(a, b);
       if (!oa) return 1;
       if (!ob) return -1;
@@ -454,8 +461,8 @@ function sortMachines(nodes) {
       return cmp !== 0 ? dir * cmp : compareNames(a, b);
     }
     if (sortBy === "lastSeen") {
-      const ta = lastSeenSortKey(a),
-        tb = lastSeenSortKey(b);
+      const ta = a.lastSeenKey,
+        tb = b.lastSeenKey;
       if (ta === null && tb === null) return compareNames(a, b);
       if (ta === null) return 1;
       if (tb === null) return -1;
@@ -465,7 +472,7 @@ function sortMachines(nodes) {
     return compareNames(a, b);
   });
 }
-function badges(n, approvalById) {
+function badges(n, approvalById, isExpired = expired(n)) {
   const values = (n.tags || []).map((t) =>
     el("span", { class: "badge purple" }, t),
   );
@@ -485,16 +492,16 @@ function badges(n, approvalById) {
       ),
     );
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
-  if (expired(n)) values.push(el("span", { class: "badge" }, "Expired"));
+  if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
   return values.length ? el("div", { class: "badges" }, values) : null;
 }
-function status(n) {
-  const online = n.online && !expired(n);
+function status(n, isExpired = expired(n)) {
+  const online = n.online && !isExpired;
   return el(
     "div",
     { class: "status" + (online ? "" : " offline") },
     el("span", { class: "dot" + (online ? "" : " offline") }),
-    online ? "Connected" : expired(n) ? "Expired" : age(n.lastSeen),
+    online ? "Connected" : isExpired ? "Expired" : age(n.lastSeen),
   );
 }
 function icon(n) {
@@ -886,178 +893,210 @@ function machines() {
     { key: "owner", label: "Managed by", cls: "owner-col" },
     { key: "lastSeen", label: "Last seen" },
   ];
-  const fill = (focusSortKey = null) => {
-    const parsed = parseMachineQuery(query);
-    const matching = sortMachines(
-      data.nodes.filter((n) => {
-        const approval = deviceApproval(n, approvalById);
-        return (
-          matchesMachineQuery(n, parsed, approval) &&
-          (owner === "all" || n.user?.id === owner) &&
-          (osFilter === "all" || (n.os || "") === osFilter) &&
-          (!data.workflow ||
-            approvalFilter === "all" ||
-            approval?.status === approvalFilter) &&
-          (filter === "all" ||
-            (filter === "online" && n.online && !expired(n)) ||
-            (filter === "offline" && !n.online) ||
-            (filter === "expired" && expired(n)))
-        );
-      }),
-    );
-    clearBtn.hidden = !hasActiveFilters();
-    counts.replaceChildren(
-      `${matching.length} ${matching.length === 1 ? "device" : "devices"}`,
-      el(
-        "span",
-        { class: "connected" },
-        el("span", { class: "dot" }),
-        `${data.nodes.filter((n) => n.online && !expired(n)).length} connected`,
-      ),
-    );
-    list.replaceChildren();
-    if (!matching.length) {
-      list.append(
-        el(
-          "div",
-          { class: "empty" },
-          el(
-            "h2",
-            {},
-            data.nodes.length
-              ? "No matching devices"
-              : "Your network starts here",
-          ),
-          el(
-            "p",
-            {},
-            data.nodes.length
-              ? "Try another search or clear the filters."
-              : "Connect your first device to see it here.",
-          ),
-          data.nodes.length && hasActiveFilters()
-            ? button("Clear filters", "secondary empty-reset", resetFilters)
-            : null,
-        ),
-      );
-      return;
-    }
-    const headerCells = columns.map((col) => {
-      const active = sortBy === col.key;
-      const ariaSort = active
-        ? sortDir === "asc"
-          ? "ascending"
-          : "descending"
-        : "none";
-      const arrow = active ? (sortDir === "asc" ? "↑" : "↓") : "⇅";
-      const sortBtn = el(
-        "button",
-        {
-          type: "button",
-          class: "sort-btn" + (active ? " active" : ""),
-          "data-sort": col.key,
-          onclick: () => {
-            if (sortBy === col.key) sortDir = sortDir === "asc" ? "desc" : "asc";
-            else {
-              sortBy = col.key;
-              sortDir = "asc";
-            }
-            fill(col.key);
-          },
-        },
-        col.label,
-        el("span", { class: "sort-indicator", "aria-hidden": "true" }, arrow),
-      );
-      return el(
-        "th",
-        {
-          scope: "col",
-          "aria-sort": ariaSort,
-          ...(col.cls ? { class: col.cls } : {}),
-        },
-        sortBtn,
-      );
-    });
-    const table = el(
-      "table",
+  let connectedCount = 0;
+  const items = data.nodes.map((n) => {
+    const isExpired = expired(n);
+    const isOnline = Boolean(n.online);
+    if (isOnline && !isExpired) connectedCount++;
+    const approval = deviceApproval(n, approvalById);
+    const haystack = machineHaystack(n, approval);
+    const row = el(
+      "tr",
       {},
       el(
-        "thead",
+        "td",
         {},
-        el("tr", {}, ...headerCells, el("th", { scope: "col" }, "")),
-      ),
-    );
-    const body = el("tbody");
-    for (const n of matching)
-      body.append(
         el(
-          "tr",
-          {},
+          "div",
+          { class: "device-cell" },
+          icon(n),
           el(
-            "td",
+            "div",
             {},
-            el(
-              "div",
-              { class: "device-cell" },
-              icon(n),
-              el(
-                "div",
-                {},
-                button(deviceName(n), "device-link", (e) =>
-                  showDevice(n, e?.currentTarget || e?.target),
-                ),
-                el(
-                  "div",
-                  { class: "secondary-text" },
-                  devicePlatform(n),
-                ),
-                badges(n, approvalById),
-              ),
-            ),
-          ),
-          el(
-            "td",
-            {},
-            (n.ipAddresses || []).length
-              ? button(
-                  [
-                    el("span", { class: "mono" }, n.ipAddresses[0]),
-                    el(
-                      "span",
-                      { class: "copy-mark", "aria-hidden": "true" },
-                      "⧉",
-                    ),
-                  ],
-                  "copy-ip",
-                  () => copy(n.ipAddresses[0]),
-                )
-              : "—",
-            el("div", { class: "secondary-text mono" }, n.version || ""),
-          ),
-          el(
-            "td",
-            { class: "owner-col" },
-            el(
-              "div",
-              { class: "owner" },
-              n.tags?.length
-                ? "Tagged device"
-                : n.user.displayName || n.user.name || "—",
+            button(deviceName(n), "device-link", (e) =>
+              showDevice(n, e?.currentTarget || e?.target),
             ),
             el(
               "div",
-              { class: "owner-email" },
-              n.tags?.length ? "Managed by policy" : n.user.email || "",
+              { class: "secondary-text" },
+              devicePlatform(n),
             ),
+            badges(n, approvalById, isExpired),
           ),
-          el("td", {}, status(n)),
-          el("td", {}, actions(n)),
         ),
+      ),
+      el(
+        "td",
+        {},
+        (n.ipAddresses || []).length
+          ? button(
+              [
+                el("span", { class: "mono" }, n.ipAddresses[0]),
+                el(
+                  "span",
+                  { class: "copy-mark", "aria-hidden": "true" },
+                  "⧉",
+                ),
+              ],
+              "copy-ip",
+              () => copy(n.ipAddresses[0]),
+            )
+          : "—",
+        el("div", { class: "secondary-text mono" }, n.version || ""),
+      ),
+      el(
+        "td",
+        { class: "owner-col" },
+        el(
+          "div",
+          { class: "owner" },
+          n.tags?.length
+            ? "Tagged device"
+            : n.user?.displayName || n.user?.name || "—",
+        ),
+        el(
+          "div",
+          { class: "owner-email" },
+          n.tags?.length ? "Managed by policy" : n.user?.email || "",
+        ),
+      ),
+      el("td", {}, status(n, isExpired)),
+      el("td", {}, actions(n)),
+    );
+    return {
+      node: n,
+      id: String(n.id || ""),
+      name: deviceName(n),
+      ownerId: n.user?.id,
+      ownerLabel: machineOwnerLabel(n),
+      os: n.os || "",
+      ipKey: parseIPSortKey(n),
+      lastSeenKey: lastSeenSortKey(n, isExpired),
+      online: isOnline,
+      expired: isExpired,
+      approval,
+      haystack,
+      row,
+    };
+  });
+  const connectedBadge = el(
+    "span",
+    { class: "connected" },
+    el("span", { class: "dot" }),
+    `${connectedCount} connected`,
+  );
+  const headerControls = new Map();
+  const headerCells = columns.map((col) => {
+    const indicator = el("span", {
+      class: "sort-indicator",
+      "aria-hidden": "true",
+    });
+    const sortBtn = el(
+      "button",
+      {
+        type: "button",
+        class: "sort-btn",
+        "data-sort": col.key,
+        onclick: () => {
+          if (sortBy === col.key) sortDir = sortDir === "asc" ? "desc" : "asc";
+          else {
+            sortBy = col.key;
+            sortDir = "asc";
+          }
+          fill(col.key);
+        },
+      },
+      col.label,
+      indicator,
+    );
+    const th = el(
+      "th",
+      {
+        scope: "col",
+        ...(col.cls ? { class: col.cls } : {}),
+      },
+      sortBtn,
+    );
+    headerControls.set(col.key, { th, sortBtn, indicator });
+    return th;
+  });
+  const updateSortHeaders = () => {
+    for (const [key, ctrl] of headerControls) {
+      const active = sortBy === key;
+      ctrl.th.setAttribute(
+        "aria-sort",
+        active ? (sortDir === "asc" ? "ascending" : "descending") : "none",
       );
-    table.append(body);
-    list.append(table);
-    if (focusSortKey)
-      table.querySelector(`.sort-btn[data-sort="${focusSortKey}"]`)?.focus();
+      ctrl.sortBtn.className = "sort-btn" + (active ? " active" : "");
+      ctrl.indicator.textContent = active
+        ? sortDir === "asc"
+          ? "↑"
+          : "↓"
+        : "⇅";
+    }
+  };
+  const body = el("tbody");
+  const table = el(
+    "table",
+    {},
+    el("thead", {}, el("tr", {}, ...headerCells, el("th", { scope: "col" }, ""))),
+    body,
+  );
+  const emptyTitle = el("h2", {}, "No matching devices");
+  const emptyText = el("p", {}, "Try another search or clear the filters.");
+  const emptyResetBtn = button("Clear filters", "secondary empty-reset", resetFilters);
+  const emptyState = el("div", { class: "empty" }, emptyTitle, emptyText);
+  let showingTable = false;
+  const fill = (focusSortKey = null) => {
+    closeActions();
+    const parsed = parseMachineQuery(query);
+    const matched = [];
+    for (const item of items) {
+      if (
+        matchesMachineQuery(
+          item.node,
+          parsed,
+          item.approval,
+          item.haystack,
+          item.expired,
+        ) &&
+        (owner === "all" || item.ownerId === owner) &&
+        (osFilter === "all" || item.os === osFilter) &&
+        (!data.workflow ||
+          approvalFilter === "all" ||
+          item.approval?.status === approvalFilter) &&
+        (filter === "all" ||
+          (filter === "online" && item.online && !item.expired) ||
+          (filter === "offline" && !item.online) ||
+          (filter === "expired" && item.expired))
+      ) {
+        matched.push(item);
+      }
+    }
+    const activeFilters = hasActiveFilters();
+    clearBtn.hidden = !activeFilters;
+    counts.replaceChildren(
+      `${matched.length} ${matched.length === 1 ? "device" : "devices"}`,
+      connectedBadge,
+    );
+    if (!matched.length) {
+      emptyState.replaceChildren(
+        emptyTitle,
+        emptyText,
+        ...(activeFilters ? [emptyResetBtn] : []),
+      );
+      list.replaceChildren(emptyState);
+      showingTable = false;
+      return;
+    }
+    updateSortHeaders();
+    const sortedRows = sortMachineItems(matched).map((item) => item.row);
+    body.replaceChildren(...sortedRows);
+    if (!showingTable) {
+      list.replaceChildren(table);
+      showingTable = true;
+    }
+    if (focusSortKey) headerControls.get(focusSortKey)?.sortBtn.focus();
   };
   search.addEventListener("input", () => {
     query = search.value;
@@ -1409,27 +1448,59 @@ function approvals() {
       value: requestQuery,
     });
     const reviewedList = el("div", { class: "reviewed-requests" });
+    const reviewedEntries = reviewed.map((r) => ({
+      r,
+      searchText: [r.email, r.status, r.reason, r.note, r.reviewer]
+        .join(" ")
+        .toLowerCase(),
+      row: null,
+    }));
+    const emptyState = el(
+      "p",
+      { class: "secondary-text" },
+      "No matching reviewed requests.",
+    );
+    let toggleRow = null,
+      toggleButton = null;
+    const ensureRow = (entry) => {
+      if (!entry.row) {
+        const { r } = entry;
+        entry.row = el(
+          "div",
+          { class: "rule-line" },
+          el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
+          r.status === "approved" && w.writes
+            ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked"))
+            : null,
+        );
+      }
+      return entry.row;
+    };
     const fillReviewed = () => {
       const q = requestQuery.trim().toLowerCase();
-      const filtered = reviewed.filter(r => !q || [r.email, r.status, r.reason, r.note, r.reviewer].join(" ").toLowerCase().includes(q));
+      const filtered = q
+        ? reviewedEntries.filter((entry) => entry.searchText.includes(q))
+        : reviewedEntries;
       const visible = q || showAllRequests ? filtered : filtered.slice(0, 5);
-      reviewedList.replaceChildren();
       if (!visible.length) {
-        reviewedList.append(el("p", { class: "secondary-text" }, "No matching reviewed requests."));
+        reviewedList.replaceChildren(emptyState);
         return;
       }
-      for (const r of visible) {
-        reviewedList.append(el("div", { class: "rule-line" },
-          el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
-          r.status === "approved" && w.writes ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked")) : null));
-      }
+      const nodes = visible.map(ensureRow);
       if (!q && filtered.length > 5) {
-        reviewedList.append(el("div", { class: "reviewed-toggle-row" },
-          button(showAllRequests ? "Show fewer" : `Show all (${filtered.length})`, "secondary", () => {
+        if (!toggleRow) {
+          toggleButton = button("", "secondary", () => {
             showAllRequests = !showAllRequests;
             fillReviewed();
-          })));
+          });
+          toggleRow = el("div", { class: "reviewed-toggle-row" }, toggleButton);
+        }
+        toggleButton.textContent = showAllRequests
+          ? "Show fewer"
+          : `Show all (${filtered.length})`;
+        nodes.push(toggleRow);
       }
+      reviewedList.replaceChildren(...nodes);
     };
     reqSearch.addEventListener("input", () => {
       requestQuery = reqSearch.value;
