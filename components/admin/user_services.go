@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -333,17 +332,9 @@ func validateUserAccess(access []userServiceAccess) error {
 	}
 	return nil
 }
-func (a *app) servicePermissionPlan(ctx context.Context, destination, port string, ids []string, revision uint64, inventory string) (accessPlan, []userServiceAccess, error) {
+// Caller must hold a.workflow.mu.
+func (a *app) servicePermissionPlan(nodes []approvalNode, destination, port string, ids []string) (accessPlan, []userServiceAccess, error) {
 	w := a.workflow
-	nodes, err := a.approvalInventory(ctx)
-	if err != nil {
-		return accessPlan{}, nil, err
-	}
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	if revision != w.state.Revision || inventory != inventoryDigest(nodes) {
-		return accessPlan{}, nil, errors.New("inventory or revision changed; refresh before proposing")
-	}
 	return w.withUserService(nodes, w.effectiveUserAccess(nodes), userServiceAccess{
 		Destination: destination, Port: port, Users: ids,
 	})

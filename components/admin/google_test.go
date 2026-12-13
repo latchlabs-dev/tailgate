@@ -28,7 +28,7 @@ import (
 const googleTestID = "12345-test.apps.googleusercontent.com"
 const googleTestSecret = "test-only-google-client-secret"
 
-func privateFilename(t *testing.T, name string) string {
+func privateFilename(t testing.TB, name string) string {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
