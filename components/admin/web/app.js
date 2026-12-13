@@ -20,7 +20,10 @@ let data = null,
   drawerRestoreFocus = true,
   modalReturnFocus = null,
   modalRestoreFocus = true,
+  pendingFocusRestore = null,
   pointerDownRowAction = null;
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 const pendingRequests = new Set();
 const liveStatusTimers = new Set();
 function clearLiveStatusTimers() {
@@ -40,8 +43,8 @@ const el = (tag, attrs = {}, ...children) => {
   }
   return n;
 };
-const button = (label, cls, fn) =>
-  el("button", { class: cls, type: "button", onclick: fn }, label);
+const button = (label, cls, fn, attrs = {}) =>
+  el("button", { class: cls, type: "button", onclick: fn, ...attrs }, label);
 const closeButton = (label, onClose) =>
   el(
     "button",
@@ -206,6 +209,7 @@ function clearProtectedState() {
   userStatus = "all";
   requestQuery = "";
   showAllRequests = false;
+  pendingFocusRestore = null;
   closeDrawer({ restoreFocus: false });
   drawer.replaceChildren();
   closeModal({ restoreFocus: false });
@@ -295,7 +299,7 @@ function heading(title, subtitle, action) {
     action || null,
   );
 }
-function badges(n) {
+function badges(n, isExpired = expired(n)) {
   const values = (n.tags || []).map((t) =>
     el("span", { class: "badge purple" }, t),
   );
@@ -303,16 +307,16 @@ function badges(n) {
   if ((n.approvedRoutes || []).some((r) => r !== "0.0.0.0/0" && r !== "::/0"))
     values.push(el("span", { class: "badge blue" }, "Subnet router"));
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
-  if (expired(n)) values.push(el("span", { class: "badge" }, "Expired"));
+  if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
   return values.length ? el("div", { class: "badges" }, values) : null;
 }
-function status(n) {
-  const online = n.online && !expired(n);
+function status(n, isExpired = expired(n)) {
+  const online = n.online && !isExpired;
   return el(
     "div",
     { class: "status" + (online ? "" : " offline") },
     el("span", { class: "dot" + (online ? "" : " offline") }),
-    online ? "Connected" : expired(n) ? "Expired" : age(n.lastSeen),
+    online ? "Connected" : isExpired ? "Expired" : age(n.lastSeen),
   );
 }
 function icon(n) {
@@ -321,6 +325,22 @@ function icon(n) {
     "▣";
   return el("span", { class: "os-icon", "aria-hidden": "true" }, symbol);
 }
+function focusKeyOf(node) {
+  return node?.getAttribute?.("data-focus-key") || null;
+}
+function findFocusTarget(key, root = document) {
+  if (!key || !root?.querySelectorAll) return null;
+  for (const node of root.querySelectorAll("[data-focus-key]")) {
+    if (node.getAttribute?.("data-focus-key") === key) return node;
+  }
+  return null;
+}
+function firstFocusable(container) {
+  if (!container?.querySelectorAll) return null;
+  return [...container.querySelectorAll(FOCUSABLE_SELECTOR)].find(
+    (node) => !node.hidden && !node.disabled && node.offsetParent !== null,
+  ) || null;
+}
 function activeFocusTarget(explicitTarget) {
   if (explicitTarget) return explicitTarget;
   const active = document.activeElement;
@@ -328,9 +348,73 @@ function activeFocusTarget(explicitTarget) {
   const rowAction = active.closest?.(".row-action");
   return rowAction ? rowAction.querySelector("summary") : active;
 }
+function captureFocusTarget(explicitTarget) {
+  const element = activeFocusTarget(explicitTarget);
+  if (!element) return null;
+  return { element, focusKey: focusKeyOf(element) };
+}
+function replacePreservingFocus(
+  container,
+  renderChildren,
+  { fallback = null, pending = null } = {},
+) {
+  const active = document.activeElement;
+  const activeInContainer = !!(active && container.contains?.(active));
+  const activeInClosedOverlay = !!(
+    active &&
+    ((!modal.open && modal.contains?.(active)) ||
+      (!drawer.open && drawer.contains?.(active)))
+  );
+  const activeOutsideContainer = !!(
+    active &&
+    active !== document.body &&
+    !activeInContainer &&
+    !activeInClosedOverlay
+  );
+  const focusKey = activeInContainer
+    ? focusKeyOf(activeFocusTarget(active))
+    : null;
+  renderChildren();
+  if (modal.open || drawer.open) return;
+  if (pending && !activeOutsideContainer) {
+    restoreFocusIfConnected(pending.target, {
+      fallback: pending.fallback ?? fallback,
+    });
+    return;
+  }
+  if (!activeInContainer) return;
+  if (focusKey) {
+    const target = findFocusTarget(focusKey, container);
+    if (
+      target?.isConnected &&
+      !target.disabled &&
+      !target.hidden &&
+      typeof target.focus === "function"
+    ) {
+      target.focus();
+      return;
+    }
+  }
+  if (fallback?.isConnected && typeof fallback.focus === "function") {
+    fallback.focus();
+  }
+}
+function closeOverlaysForRefresh() {
+  let target = modalReturnFocus;
+  if (
+    drawer.open &&
+    drawerReturnFocus &&
+    (!target || (target.element && drawer.contains?.(target.element)))
+  ) {
+    target = drawerReturnFocus;
+  }
+  if (target) pendingFocusRestore = { target, fallback: main };
+  closeModal({ restoreFocus: false });
+  closeDrawer({ restoreFocus: false });
+}
 function openDrawer(nodes, returnFocusTarget) {
-  if (returnFocusTarget) drawerReturnFocus = returnFocusTarget;
-  else if (!drawer.open) drawerReturnFocus = activeFocusTarget();
+  if (returnFocusTarget) drawerReturnFocus = captureFocusTarget(returnFocusTarget);
+  else if (!drawer.open) drawerReturnFocus = captureFocusTarget();
   drawerRestoreFocus = true;
   drawer.replaceChildren(
     ...nodes.filter((node) => node !== null && node !== undefined),
@@ -359,8 +443,8 @@ function showDialog(title, ...content) {
   ) {
     returnFocusTarget = content.pop().returnFocusTarget;
   }
-  if (returnFocusTarget) modalReturnFocus = returnFocusTarget;
-  else if (!modal.open) modalReturnFocus = activeFocusTarget();
+  if (returnFocusTarget) modalReturnFocus = captureFocusTarget(returnFocusTarget);
+  else if (!modal.open) modalReturnFocus = captureFocusTarget();
   modalRestoreFocus = true;
   modal.replaceChildren(
     closeButton("Close dialog", () => modal.close()),
@@ -368,6 +452,47 @@ function showDialog(title, ...content) {
     ...content.filter((node) => node !== null && node !== undefined),
   );
   if (!modal.open) modal.showModal();
+  firstFocusable(modal)?.focus();
+}
+function labeledField(id, labelText, control, hintText) {
+  control.setAttribute("id", id);
+  control.removeAttribute("aria-label");
+  const children = [el("label", { for: id }, labelText), control];
+  if (hintText) {
+    const hintId = `${id}-hint`;
+    const existing = control.getAttribute?.("aria-describedby");
+    control.setAttribute(
+      "aria-describedby",
+      existing ? `${existing} ${hintId}` : hintId,
+    );
+    children.push(el("p", { id: hintId, class: "field-hint" }, hintText));
+  }
+  return el("div", { class: "form-field" }, ...children);
+}
+function deviceFieldset(legendText, devices, selectedSet) {
+  const items = (devices || []).map((n) => {
+    const input = el("input", {
+      type: "checkbox",
+      value: n.id,
+      onchange: () =>
+        input.checked ? selectedSet.add(n.id) : selectedSet.delete(n.id),
+    });
+    input.checked = selectedSet.has(n.id);
+    return el(
+      "label",
+      {},
+      input,
+      " " + n.name + " · " + (n.email || "No owner") + " (#" + n.id + ")",
+    );
+  });
+  return el(
+    "fieldset",
+    { class: "card approval-picker" },
+    el("legend", {}, legendText),
+    ...(items.length
+      ? items
+      : [el("p", { class: "secondary-text" }, "No eligible devices.")]),
+  );
 }
 function informationLinks() {
   if (!publicSiteURL) return null;
@@ -394,7 +519,14 @@ function closeActions(details) {
   });
 }
 function actions(n) {
-  const summary = el("summary", { "aria-label": "Actions for " + deviceName(n) }, "⋯");
+  const summary = el(
+    "summary",
+    {
+      "aria-label": "Actions for " + deviceName(n),
+      "data-focus-key": `device-actions:${n.id}`,
+    },
+    "⋯",
+  );
   const details = el("details", { class: "row-action" }, summary);
   details.addEventListener("toggle", () => {
     if (details.open) {
@@ -505,8 +637,7 @@ function changeDevice(n, action, returnFocusTarget) {
             : { confirmation: input.value },
         );
         if (epoch !== authEpoch) return;
-        modal.close();
-        closeDrawer({ restoreFocus: false });
+        closeOverlaysForRefresh();
         await refresh();
         if (epoch !== authEpoch || !data) return;
         toast(data.demo ? "Sample device updated" : "Device updated");
@@ -555,7 +686,7 @@ function addDevice() {
     tabs
       .querySelectorAll("button")
       .forEach((b) =>
-        b.setAttribute("aria-pressed", String(b.textContent === platform)),
+        b.setAttribute("aria-pressed", String(b.dataset.platform === platform)),
       );
     command.textContent =
       (platform === "macOS"
@@ -571,7 +702,19 @@ function addDevice() {
     if (announce) platformStatus.announce(`${platform} selected. ${hintText}`);
   };
   for (const p of ["macOS", "Windows", "Linux"])
-    tabs.append(button(p, "secondary", () => select(p, true)));
+    tabs.append(
+      el(
+        "button",
+        {
+          class: "secondary",
+          type: "button",
+          "data-platform": p,
+          onclick: () => select(p, true),
+        },
+        el("span", { class: "platform-check", "aria-hidden": "true" }, "✓"),
+        p,
+      ),
+    );
   select("macOS", false);
   showDialog(
     "Connect a device",
@@ -605,7 +748,9 @@ function machines() {
     heading(
       "Machines",
       "Manage the devices connected to your network.",
-      button("Add device", "primary", addDevice),
+      button("Add device", "primary", addDevice, {
+        "data-focus-key": "machines-add-device",
+      }),
     ),
   );
   if (!data.nodes.length) {
@@ -613,7 +758,9 @@ function machines() {
       el("div", {class: "empty-icon", "aria-hidden": "true"}, el("img", {src: "/favicon.svg", alt: "", width: "32", height: "32"})),
       el("h2", {}, "Connect your first device"),
       el("p", {}, data.workflow ? "Connect with the standard Tailscale client, then review and approve its access." : "Connect with the standard Tailscale client to start using your private network."),
-      button("Add device", "primary", addDevice),
+      button("Add device", "primary", addDevice, {
+        "data-focus-key": "machines-empty-add-device",
+      }),
       el("p", {class: "empty-note"}, data.workflow?.blocked && !data.workflow.denial_verified ? "Access enforcement is unverified. Review access before relying on this network." : data.workflow ? "Devices of approved company members receive their assigned access after enrollment." : "Access is governed by your network policy.")));
     return section;
   }
@@ -645,140 +792,155 @@ function machines() {
   ownerSelect.value = owner;
   const counts = liveStatus({ className: "counts" }),
     list = el("div", { class: "table-scroll" });
-  const fill = ({ announce = false, debounce = false } = {}) => {
-    const matching = data.nodes.filter(
-      (n) =>
-        [
-          deviceName(n),
-          n.name, n.model, n.os, n.osVersion, n.architecture, n.version,
-          ...(n.ipAddresses || []),
-          n.user?.email,
-          n.user?.name,
-          ...(n.tags || []),
-        ]
-          .join(" ")
-          .toLowerCase()
-          .includes(query.toLowerCase()) &&
-        (owner === "all" || n.user.id === owner) &&
-        (filter === "all" ||
-          (filter === "online" && n.online && !expired(n)) ||
-          (filter === "offline" && !n.online) ||
-          (filter === "expired" && expired(n))),
-    );
-    const deviceCount = `${matching.length} ${matching.length === 1 ? "device" : "devices"}`;
-    const connectedCount = `${data.nodes.filter((n) => n.online && !expired(n)).length} connected`;
-    counts.update(
-      [
-        deviceCount,
-        el(
-          "span",
-          { class: "connected" },
-          el("span", { class: "dot" }),
-          connectedCount,
-        ),
-      ],
-      `${deviceCount}, ${connectedCount}`,
-      { announce, debounce },
-    );
-    list.replaceChildren();
-    if (!matching.length) {
-      list.append(
+  let connectedCount = 0;
+  const items = data.nodes.map((n) => {
+    const isExpired = expired(n);
+    const isOnline = Boolean(n.online);
+    if (isOnline && !isExpired) connectedCount++;
+    const haystack = [
+      deviceName(n),
+      n.name,
+      n.model,
+      n.os,
+      n.osVersion,
+      n.architecture,
+      n.version,
+      ...(n.ipAddresses || []),
+      n.user?.email,
+      n.user?.name,
+      ...(n.tags || []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    const row = el(
+      "tr",
+      {},
+      el(
+        "td",
+        {},
         el(
           "div",
-          { class: "empty" },
+          { class: "device-cell" },
+          icon(n),
           el(
-            "h2",
+            "div",
             {},
-            data.nodes.length
-              ? "No matching devices"
-              : "Your network starts here",
-          ),
-          el(
-            "p",
-            {},
-            data.nodes.length
-              ? "Try another search or clear the filters."
-              : "Connect your first device to see it here.",
-          ),
-        ),
-      );
-      return;
-    }
-    const table = dataTable(
-      [
-        "Machine",
-        "Address",
-        { label: "Managed by", class: "owner-col" },
-        "Last seen",
-        { label: "Actions", srOnly: true },
-      ],
-      matching.map((n) =>
-        el(
-          "tr",
-          {},
-          el(
-            "td",
-            {},
-            el(
-              "div",
-              { class: "device-cell" },
-              icon(n),
-              el(
-                "div",
-                {},
-                button(deviceName(n), "device-link", (e) =>
-                  showDevice(n, e?.currentTarget || e?.target),
-                ),
-                el(
-                  "div",
-                  { class: "secondary-text" },
-                  devicePlatform(n),
-                ),
-                badges(n),
-              ),
-            ),
-          ),
-          el(
-            "td",
-            {},
-            (n.ipAddresses || []).length
-              ? button(
-                  [
-                    el("span", { class: "mono" }, n.ipAddresses[0]),
-                    el(
-                      "span",
-                      { class: "copy-mark", "aria-hidden": "true" },
-                      "⧉",
-                    ),
-                  ],
-                  "copy-ip",
-                  () => copy(n.ipAddresses[0]),
-                )
-              : "—",
-            el("div", { class: "secondary-text mono" }, n.version || ""),
-          ),
-          el(
-            "td",
-            { class: "owner-col" },
-            el(
-              "div",
-              { class: "owner" },
-              n.tags?.length
-                ? "Tagged device"
-                : n.user.displayName || n.user.name || "—",
+            button(
+              deviceName(n),
+              "device-link",
+              (e) => showDevice(n, e?.currentTarget || e?.target),
+              { "data-focus-key": `device-open:${n.id}` },
             ),
             el(
               "div",
-              { class: "owner-email" },
-              n.tags?.length ? "Managed by policy" : n.user.email || "",
+              { class: "secondary-text" },
+              devicePlatform(n),
             ),
+            badges(n, isExpired),
           ),
-          el("td", {}, status(n)),
-          el("td", {}, actions(n)),
         ),
       ),
+      el(
+        "td",
+        {},
+        (n.ipAddresses || []).length
+          ? button(
+              [
+                el("span", { class: "mono" }, n.ipAddresses[0]),
+                el(
+                  "span",
+                  { class: "copy-mark", "aria-hidden": "true" },
+                  "⧉",
+                ),
+              ],
+              "copy-ip",
+              () => copy(n.ipAddresses[0]),
+              { "data-focus-key": `device-copy-ip:${n.id}` },
+            )
+          : "—",
+        el("div", { class: "secondary-text mono" }, n.version || ""),
+      ),
+      el(
+        "td",
+        { class: "owner-col" },
+        el(
+          "div",
+          { class: "owner" },
+          n.tags?.length
+            ? "Tagged device"
+            : n.user?.displayName || n.user?.name || "—",
+        ),
+        el(
+          "div",
+          { class: "owner-email" },
+          n.tags?.length ? "Managed by policy" : n.user?.email || "",
+        ),
+      ),
+      el("td", {}, status(n, isExpired)),
+      el("td", {}, actions(n)),
     );
-    list.append(table);
+    return {
+      ownerId: n.user?.id,
+      online: isOnline,
+      expired: isExpired,
+      haystack,
+      row,
+    };
+  });
+  const connectedText = `${connectedCount} connected`;
+  const connectedBadge = el(
+    "span",
+    { class: "connected" },
+    el("span", { class: "dot" }),
+    connectedText,
+  );
+  const table = dataTable([
+    "Machine",
+    "Address",
+    { label: "Managed by", class: "owner-col" },
+    "Last seen",
+    { label: "Actions", srOnly: true },
+  ]);
+  const body = table.querySelector("tbody");
+  const emptyState = el(
+    "div",
+    { class: "empty" },
+    el("h2", {}, "No matching devices"),
+    el("p", {}, "Try another search or clear the filters."),
+  );
+  let showingTable = false;
+  const fill = ({ announce = false, debounce = false } = {}) => {
+    closeActions();
+    const q = query.toLowerCase();
+    const matchedRows = [];
+    for (const item of items) {
+      if (
+        (q === "" || item.haystack.includes(q)) &&
+        (owner === "all" || item.ownerId === owner) &&
+        (filter === "all" ||
+          (filter === "online" && item.online && !item.expired) ||
+          (filter === "offline" && !item.online) ||
+          (filter === "expired" && item.expired))
+      ) {
+        matchedRows.push(item.row);
+      }
+    }
+    const deviceCount = `${matchedRows.length} ${matchedRows.length === 1 ? "device" : "devices"}`;
+    counts.update(
+      [deviceCount, connectedBadge],
+      `${deviceCount}, ${connectedText}`,
+      { announce, debounce },
+    );
+    if (!matchedRows.length) {
+      list.replaceChildren(emptyState);
+      showingTable = false;
+      return;
+    }
+    body.replaceChildren(...matchedRows);
+    if (!showingTable) {
+      list.replaceChildren(table);
+      showingTable = true;
+    }
   };
   search.addEventListener("input", () => {
     query = search.value;
@@ -805,7 +967,9 @@ function machines() {
       ),
       state,
       ownerSelect,
-      button("↻ Refresh", "secondary refresh", refresh),
+      button("↻ Refresh", "secondary refresh", refresh, {
+        "data-focus-key": "machines-refresh",
+      }),
     ),
     counts.element,
     list,
@@ -822,9 +986,12 @@ function permissionUsers() {
   return data.workflow?.users || [];
 }
 const personName = u => u.name || u.displayName || u.email || "Unnamed user";
-function personButton(u) {
-  return button(personName(u), "person-link", (e) =>
-    showUser(u, e?.currentTarget || e?.target),
+function personButton(u, focusKey = `user-open:${u.id || u.email || personName(u)}`) {
+  return button(
+    personName(u),
+    "person-link",
+    (e) => showUser(u, e?.currentTarget || e?.target),
+    { "data-focus-key": focusKey },
   );
 }
 function userAdmissionStatus(u) {
@@ -848,10 +1015,10 @@ function canRevokeUser(u) {
 }
 function reviewCompanyRequest(entry, decision) {
   const w = data.workflow;
-  const note = el("textarea", {rows:"3", maxlength:"1000", "aria-label":"Note for the requester", placeholder:"Optional note for the requester"});
-  const destination = el("select", {"aria-label":"Service device"}, el("option", {value:""}, "No service grant"), ...(w.devices || []).filter(n => n.approved).map(n => el("option", {value:n.id}, n.name + " (#" + n.id + ")")));
-  const service = el("input", {type:"text", maxlength:"64", placeholder:"Service name (for example, Satellite)", "aria-label":"Service name"});
-  const port = el("input", {type:"text", placeholder:"tcp:8443", "aria-label":"Service port"});
+  const note = el("textarea", {rows:"3", maxlength:"1000", placeholder:"Optional note for the requester"});
+  const destination = el("select", {}, el("option", {value:""}, "No service grant"), ...(w.devices || []).filter(n => n.approved).map(n => el("option", {value:n.id}, n.name + " (#" + n.id + ")")));
+  const service = el("input", {type:"text", maxlength:"64", placeholder:"Service name (for example, Satellite)"});
+  const port = el("input", {type:"text", placeholder:"tcp:8443"});
   const error = el("p", {class:"error", role:"alert"});
   error.hidden = true;
   const submit = button(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline request", decision === "approved" ? "primary" : "danger", async () => {
@@ -861,8 +1028,7 @@ function reviewCompanyRequest(entry, decision) {
       const auto_access = decision === "approved" && destination.value ? {service:service.value.trim(), destination_id:destination.value, port:port.value.trim()} : undefined;
       await request("/api/requests/review", {id:entry.id, decision, note:note.value, auto_access});
       if (epoch !== authEpoch) return;
-      modal.close();
-      closeDrawer({ restoreFocus: false });
+      closeOverlaysForRefresh();
       await refresh();
       if (epoch === authEpoch) toast(decision === "revoked" ? "Company access revoked" : "Company request reviewed");
     } catch (e) { if (epoch === authEpoch && !(e instanceof StaleRequest)) { error.hidden=false; error.textContent=e.message; submit.disabled=false; } }
@@ -871,8 +1037,11 @@ function reviewCompanyRequest(entry, decision) {
     el("p", {}, entry.email),
     entry.reason ? el("p", {}, entry.reason) : null,
     el("p", {}, decision === "approved" ? "Devices enrolled with this verified Google account will be approved automatically. Choose an exact service and port if they should receive one." : decision === "revoked" ? "This stops future automatic device admission and withdraws this person's approved device and service grants. It does not disable their Google account." : "This request will be declined."),
-    decision === "approved" ? el("div", {}, el("label", {}, "Service device (optional)", destination), el("label", {}, "Service name", service), el("label", {}, "Service port", port)) : null,
-    note, error, submit);
+    decision === "approved" ? el("div", {},
+      labeledField("review-service-destination", "Service device (optional)", destination),
+      labeledField("review-service-name", "Service name", service),
+      labeledField("review-service-port", "Service port", port)) : null,
+    labeledField("review-request-note", "Note for the requester", note), error, submit);
 }
 function revokeUser(u) {
   const entry = (data.workflow?.requests || []).find(r => r.id === u.request_id) || { id: u.request_id, email: u.email || personName(u), reason: "" };
@@ -959,7 +1128,7 @@ function users() {
           workflow ? el("td", {}, userStatusBadge(st)) : null,
           el("td", {}, String((u.device_ids || []).length)),
           el("td", {}, workflow ? `${svcCount} ${svcCount === 1 ? "service" : "services"}` : "Policy managed separately"),
-          workflow ? el("td", { class: "actions-col" }, canRevokeUser(u) ? button("Revoke", "secondary", () => revokeUser(u)) : el("span", { class: "secondary-text" }, "—")) : null);
+          workflow ? el("td", { class: "actions-col" }, canRevokeUser(u) ? button("Revoke", "secondary", () => revokeUser(u), { "data-focus-key": `user-revoke:${u.id || u.request_id}` }) : el("span", { class: "secondary-text" }, "—")) : null);
       }),
     );
     list.append(table);
@@ -979,7 +1148,9 @@ function users() {
     el("div", { class: "toolbar" },
       el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), search),
       statusSelect,
-      button("↻ Refresh", "secondary refresh", refresh)),
+      button("↻ Refresh", "secondary refresh", refresh, {
+        "data-focus-key": "users-refresh",
+      })),
     counts.element,
     list);
   return section;
@@ -1016,7 +1187,9 @@ function access() {
         "div",
         { class: "policy-tools" },
         el("span", {}, "Source: " + source),
-        button("Copy policy", "secondary", () => copy(data.policy)),
+        button("Copy policy", "secondary", () => copy(data.policy), {
+          "data-focus-key": "access-copy-policy",
+        }),
       ),
       el("pre", { class: "code" }, data.policy || "Policy is not available."),
       el(
@@ -1038,7 +1211,7 @@ async function workflowAction(action, payload) {
   try {
     await request("/api/workflow/" + action, payload);
     if (epoch !== authEpoch) return;
-    modal.close();
+    closeOverlaysForRefresh();
     await refresh();
     if (epoch === authEpoch) toast("Access workflow updated");
   } catch (e) {
@@ -1051,16 +1224,12 @@ function planEditor() {
   const w = data.workflow;
   const selected = new Set(w.plan.device_ids || []);
   const sources = new Set(), destinations = new Set();
-  const picker = (set) => el("div", {class: "card approval-picker"}, ...w.devices.filter(n => n.eligible).map(n => {
-    const input = el("input", {type: "checkbox", value: n.id, onchange: () => input.checked ? set.add(n.id) : set.delete(n.id)});
-    input.checked = set.has(n.id);
-    return el("label", {}, input, " " + n.name + " · " + (n.email || "No owner") + " (#" + n.id + ")");
-  }));
-  const name = el("input", {type: "text", placeholder: "developers", "aria-label": "Team name", maxlength: "32"});
-  const ports = el("input", {type: "text", placeholder: "tcp:443, tcp:22", "aria-label": "Allowed ports"});
-  const draft = el("textarea", {rows: "18", cols: "75", "aria-label": "Complete proposed access plan"});
+  const eligible = (w.devices || []).filter(n => n.eligible);
+  const name = el("input", {type: "text", placeholder: "developers", maxlength: "32"});
+  const ports = el("input", {type: "text", placeholder: "tcp:443, tcp:22"});
+  const draft = el("textarea", {rows: "18", cols: "75"});
   draft.value = JSON.stringify(w.plan, null, 2);
-  const comment = el("input", {type: "text", placeholder: "Reason for this change", maxlength: "512", "aria-label": "Change reason"});
+  const comment = el("input", {type: "text", placeholder: "Reason for this change", maxlength: "512"});
   const build = () => {
     try {
       const plan = JSON.parse(draft.value);
@@ -1077,14 +1246,17 @@ function planEditor() {
   };
   showDialog("Propose access changes",
     el("p", {}, "Choose exact devices. Enrollment alone grants no access. Each approved device receives a unique protected tag and retains its original Google owner in Tailgate's approval ledger."),
-    el("h3", {}, "Approved device set"), picker(selected),
-    el("h3", {}, "Add or replace a team"), name,
+    deviceFieldset("Approved device set", eligible, selected),
+    el("h3", {}, "Add or replace a team"),
+    labeledField("plan-team-name", "Team name", name),
     el("p", {}, "Select that team's source devices, then the destination devices and concrete TCP/UDP ports."),
-    el("h4", {}, "Team source devices"), picker(sources),
-    el("h4", {}, "Destination devices"), picker(destinations), ports,
+    deviceFieldset("Team source devices", eligible, sources),
+    deviceFieldset("Destination devices", eligible, destinations),
+    labeledField("plan-allowed-ports", "Allowed ports", ports),
     button("Update draft from selections", "secondary", build),
     el("h3", {}, "Complete desired plan"),
-    el("p", {}, "Review this entire plan. Removing a device, team or grant withdraws that access. Advanced edits may be made directly below; wildcards, IP selectors and port ranges are rejected."), draft, comment,
+    labeledField("plan-draft", "Complete proposed access plan", draft, "Review this entire plan. Removing a device, team or grant withdraws that access. Advanced edits may be made directly below; wildcards, IP selectors and port ranges are rejected."),
+    labeledField("plan-comment", "Change reason", comment),
     button("Submit for review", "primary", () => {
       try { const plan = JSON.parse(draft.value); workflowAction("propose", {revision: w.revision, inventory: w.inventory, plan, comment: comment.value}); }
       catch { toast("The draft must be valid JSON"); }
@@ -1100,14 +1272,14 @@ function sshAccessCard(title, rows, names) {
 function approvals() {
   const w = data.workflow;
   const section = el("section", {}, heading("Access approvals", "Approve devices, select team members and grant exact services. Revision " + w.revision,
-    w.writes && !w.blocked ? button("Propose changes", "primary", planEditor) : null));
-  if (w.blocked) section.append(card("Access changes blocked", el("p", {class: "error"}, w.blocked), el("p", {}, "Reconciliation installs and verifies deny-all. Recreate and review a fresh plan before restoring access."), w.writes ? button("Reconcile to deny-all", "danger", () => showDialog("Reconcile access", el("p", {}, "This withdraws all network grants. It does not restore personal ownership of tagged devices."), button("Verify deny-all and reconcile", "danger", () => workflowAction("reconcile", {})))) : null));
+    w.writes && !w.blocked ? button("Propose changes", "primary", planEditor, { "data-focus-key": "access-propose-changes" }) : null));
+  if (w.blocked) section.append(card("Access changes blocked", el("p", {class: "error"}, w.blocked), el("p", {}, "Reconciliation installs and verifies deny-all. Recreate and review a fresh plan before restoring access."), w.writes ? button("Reconcile to deny-all", "danger", () => showDialog("Reconcile access", el("p", {}, "This withdraws all network grants. It does not restore personal ownership of tagged devices."), button("Verify deny-all and reconcile", "danger", () => workflowAction("reconcile", {}))), { "data-focus-key": "access-reconcile" }) : null));
   const company = w.requests || [];
   const reviewed = company.filter(r => r.status !== "pending").slice().reverse();
   const companyCard = card("Company access requests", el("p", {}, "Review new users before they begin device setup."),
     ...company.filter(r => r.status === "pending").map(r => el("div", {class:"card"}, el("strong", {}, r.email), el("p", {}, r.reason), el("p", {}, humanDate(r.created_at)),
-      w.writes ? button("Review request", "primary", () => reviewCompanyRequest(r, "approved")) : null,
-      w.writes ? button("Decline", "secondary", () => reviewCompanyRequest(r, "rejected")) : null)),
+      w.writes ? button("Review request", "primary", () => reviewCompanyRequest(r, "approved"), { "data-focus-key": `company-request-approve:${r.id}` }) : null,
+      w.writes ? button("Decline", "secondary", () => reviewCompanyRequest(r, "rejected"), { "data-focus-key": `company-request-decline:${r.id}` }) : null)),
     !company.some(r => r.status === "pending") ? el("p", {}, "No requests awaiting review.") : null);
   if (reviewed.length) {
     const reqSearch = el("input", {
@@ -1141,7 +1313,9 @@ function approvals() {
           { class: "rule-line" },
           el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
           r.status === "approved" && w.writes
-            ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked"))
+            ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked"), {
+                "data-focus-key": `company-request-revoke:${r.id}`,
+              })
             : null,
         );
       }
@@ -1153,31 +1327,41 @@ function approvals() {
         ? reviewedEntries.filter((entry) => entry.searchText.includes(q))
         : reviewedEntries;
       const visible = q || showAllRequests ? filtered : filtered.slice(0, 5);
-      if (!visible.length) {
-        reviewedList.replaceChildren(emptyState);
-        if (announce) reviewedStatus.announce("No matching reviewed requests.", { debounce });
-        return;
-      }
-      const nodes = visible.map(ensureRow);
-      if (!q && filtered.length > 5) {
-        if (!toggleRow) {
-          toggleButton = button("", "secondary", () => {
-            showAllRequests = !showAllRequests;
-            fillReviewed({ announce: true, debounce: false });
-          });
-          toggleRow = el("div", { class: "reviewed-toggle-row" }, toggleButton);
+      replacePreservingFocus(reviewedList, () => {
+        if (!visible.length) {
+          reviewedList.replaceChildren(emptyState);
+          return;
         }
-        toggleButton.textContent = showAllRequests
-          ? "Show fewer"
-          : `Show all (${filtered.length})`;
-        nodes.push(toggleRow);
-      }
-      reviewedList.replaceChildren(...nodes);
+        const nodes = visible.map(ensureRow);
+        if (!q && filtered.length > 5) {
+          if (!toggleRow) {
+            toggleButton = button(
+              "",
+              "secondary",
+              () => {
+                showAllRequests = !showAllRequests;
+                fillReviewed({ announce: true, debounce: false });
+              },
+              { "data-focus-key": "reviewed-requests-toggle" },
+            );
+            toggleRow = el("div", { class: "reviewed-toggle-row" }, toggleButton);
+          }
+          toggleButton.textContent = showAllRequests
+            ? "Show fewer"
+            : `Show all (${filtered.length})`;
+          nodes.push(toggleRow);
+        }
+        reviewedList.replaceChildren(...nodes);
+      });
       if (announce) {
-        const message = visible.length < filtered.length
-          ? `Showing ${visible.length} of ${filtered.length} reviewed requests.`
-          : `${filtered.length} ${filtered.length === 1 ? "reviewed request" : "reviewed requests"} shown.`;
-        reviewedStatus.announce(message, { debounce });
+        if (!visible.length) {
+          reviewedStatus.announce("No matching reviewed requests.", { debounce });
+        } else {
+          const message = visible.length < filtered.length
+            ? `Showing ${visible.length} of ${filtered.length} reviewed requests.`
+            : `${filtered.length} ${filtered.length === 1 ? "reviewed request" : "reviewed requests"} shown.`;
+          reviewedStatus.announce(message, { debounce });
+        }
       }
     };
     reqSearch.addEventListener("input", () => {
@@ -1195,14 +1379,14 @@ function approvals() {
   section.append(card("Devices", el("p", {}, "Devices of approved company members are admitted after their verified Google identity is matched. Existing tagged servers still need a separate administrator enrollment process."), ...w.devices.map(n => el("div", {class:"rule-line"},
     el("span", {}, n.name + " · " + (n.email || "No original owner") + " (#" + n.id + ")"),
     el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
-    n.approved && w.writes ? button("Revoke access", "secondary", () => showDialog("Revoke " + n.name, el("p", {}, "Remove this device from every source team and destination grant. Its protected tag and original identity receipt are retained. Delete and re-enroll to restore personal-device ownership."), button("Revoke access", "danger", () => workflowAction("revoke", {id:n.id})))) : null))));
+    n.approved && w.writes ? button("Revoke access", "secondary", () => showDialog("Revoke " + n.name, el("p", {}, "Remove this device from every source team and destination grant. Its protected tag and original identity receipt are retained. Delete and re-enroll to restore personal-device ownership."), button("Revoke access", "danger", () => workflowAction("revoke", {id:n.id}))), { "data-focus-key": `approval-device-revoke:${n.id}` }) : null))));
   const deviceNames = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
   section.append(card("Pending proposals", ...(w.proposals || []).filter(p => p.status === "pending").map(p => el("div", {class:"card"},
     el("p", {}, p.comment || "Access change"), el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
     el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
     sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
-    w.writes && !w.blocked ? button("Review and approve", "primary", () => showDialog("Approve complete access plan", el("p", {}, "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."), el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)), sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames), button("Approve and apply", "primary", () => workflowAction("approve", {id:p.id})))) : null,
-    w.writes ? button("Reject", "secondary", () => workflowAction("reject", {id:p.id})) : null))));
+    w.writes && !w.blocked ? button("Review and approve", "primary", () => showDialog("Approve complete access plan", el("p", {}, "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."), el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)), sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames), button("Approve and apply", "primary", () => workflowAction("approve", {id:p.id}))), { "data-focus-key": `proposal-approve:${p.id}` }) : null,
+    w.writes ? button("Reject", "secondary", () => workflowAction("reject", {id:p.id}), { "data-focus-key": `proposal-reject:${p.id}` }) : null))));
   section.append(card("Applied plan", el("pre", {class:"code"}, JSON.stringify(w.plan, null, 2)), el("p", {}, "Only enrolled destination devices and concrete ports are supported. Subnet, exit-node and server-key provisioning remain separate administrator operations.")));
   section.append(sshAccessCard("SSH logins (applied plan)", w.ssh_access, deviceNames));
   section.append(card("Recent approval journal", ...(w.audit || []).slice(-12).reverse().map(a => el("p", {}, humanDate(a.at) + " · " + a.actor + " · " + a.action + " · revision " + a.revision))));
@@ -1218,13 +1402,16 @@ function serviceDevice(id) {
 }
 function editService(existing) {
   const w = data.workflow;
-  const name = el("input", {type:"text", maxlength:80, "aria-label":"Service name", value: existing?.name || ""});
-  const destination = el("select", {"aria-label":"Service destination"}, ...w.devices.filter(n => n.approved && n.eligible).map(n => el("option", {value:n.id}, n.name)));
-  const protocol = el("select", {"aria-label":"Protocol"}, el("option", {value:"tcp"}, "TCP"), el("option", {value:"udp"}, "UDP"));
-  const port = el("input", {type:"number", min:1, max:65535, "aria-label":"Port", value:existing?.port.split(":")[1] || "443"});
+  const name = el("input", {type:"text", maxlength:80, value: existing?.name || ""});
+  const destination = el("select", {}, ...w.devices.filter(n => n.approved && n.eligible).map(n => el("option", {value:n.id}, n.name)));
+  const protocol = el("select", {}, el("option", {value:"tcp"}, "TCP"), el("option", {value:"udp"}, "UDP"));
+  const port = el("input", {type:"number", min:1, max:65535, value:existing?.port.split(":")[1] || "443"});
   if (existing) {destination.value=existing.destination_id; protocol.value=existing.port.split(":")[0]; destination.disabled=true; protocol.disabled=true; port.disabled=true;}
   showDialog(existing ? "Name service" : "Add service", el("p", {}, "Choose an approved destination and one port. Saving a service does not grant access."),
-    el("label", {}, "Name", name), el("label", {}, "Destination", destination), el("label", {}, "Protocol", protocol), el("label", {}, "Port", port),
+    labeledField("service-name", "Name", name),
+    labeledField("service-destination", "Destination", destination),
+    labeledField("service-protocol", "Protocol", protocol),
+    labeledField("service-port", "Port", port),
     button("Save service", "primary", () => workflowAction("service-save", {revision:w.revision, inventory:w.inventory, service:{name:name.value, destination_id:destination.value, port:protocol.value+":"+port.value}})));
 }
 function manageService(service) {
@@ -1275,7 +1462,7 @@ function manageService(service) {
 }
 function services() {
   const w = data.workflow;
-  const section = el("section", {}, heading("Services", "Choose who can reach each service on your network.", w?.writes && !w.blocked ? button("Add service", "primary", () => editService()) : null));
+  const section = el("section", {}, heading("Services", "Choose who can reach each service on your network.", w?.writes && !w.blocked ? button("Add service", "primary", () => editService(), { "data-focus-key": "services-add" }) : null));
   if (!w) {section.append(el("div", {class:"empty"}, "Service access management is not configured.")); return section;}
   const catalog = w.services || [];
   if (w.blocked) section.append(el("p", {class:"notice"}, "Access changes are paused. Resolve the issue in Access controls before changing permissions."));
@@ -1286,9 +1473,9 @@ function services() {
     const people = permissionUsers().filter(u => recipients.includes(u.id));
     grid.append(card(service.name, el("p", {class:"service-endpoint"}, serviceDevice(service.destination_id)), el("span", {class:"badge blue"}, service.port.toUpperCase().replace(":", " ")),
       el("h3", {}, `${recipients.length} ${recipients.length === 1 ? "person has" : "people have"} access`),
-      el("div", {class:"service-people"}, ...people.map(u => el("div", {class:"service-person"}, personButton(u), el("small", {}, u.email)))),
+      el("div", {class:"service-people"}, ...people.map(u => el("div", {class:"service-person"}, personButton(u, `service-person:${service.destination_id}:${service.port}:${u.id || u.email || personName(u)}`), el("small", {}, u.email)))),
       !recipients.length ? el("p", {class:"secondary-text"}, "No user permissions assigned.") : null,
-      w.writes && !w.blocked && destination?.eligible && destination.approved ? el("div", {class:"dialog-actions"}, button("Rename", "secondary", () => editService(service)), button("Manage access", "primary", () => manageService(service))) : el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable.")));
+      w.writes && !w.blocked && destination?.eligible && destination.approved ? el("div", {class:"dialog-actions"}, button("Rename", "secondary", () => editService(service), { "data-focus-key": `service-rename:${service.destination_id}:${service.port}` }), button("Manage access", "primary", () => manageService(service), { "data-focus-key": `service-manage:${service.destination_id}:${service.port}` })) : el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable.")));
   }
   section.append(grid); return section;
 }
@@ -1527,6 +1714,10 @@ function bridge() {
     const feedback = el("p", {class:"bridge-feedback", role:"status", "aria-live":"polite"});
     const save = button("Save bridge rules", "btn primary", async () => {
       const epoch = authEpoch;
+      const focusKey = focusKeyOf(save);
+      if (document.activeElement === save && focusKey) {
+        pendingFocusRestore = { target: { element: save, focusKey }, fallback: main };
+      }
       save.disabled = true;
       try {
         await request("/api/bridge-config", {
@@ -1538,9 +1729,14 @@ function bridge() {
         if (epoch !== authEpoch) return;
         toast("Bridge rules saved. Gateways will fetch the update.");
       } catch (e) {
-        if (epoch === authEpoch && !(e instanceof StaleRequest)) feedback.textContent = e.message;
+        pendingFocusRestore = null;
+        if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+          feedback.textContent = e.message;
+          save.disabled = !config.writes;
+          if (!save.disabled && document.activeElement === document.body) save.focus();
+        }
       } finally { save.disabled = !config.writes; }
-    });
+    }, { "data-focus-key": `bridge-save:${id}` });
     save.disabled = !config.writes;
     rules.append(el("section", {class:"bridge-config", "aria-labelledby":`bridge-title-${id}`},
       el("div", {class:"bridge-card-head"},
@@ -1613,7 +1809,18 @@ function render() {
       minute: "2-digit",
     });
   const alerts = operationalAlerts();
-  main.replaceChildren(...(alerts ? [alerts] : []), { machines, users, services, access, bridge, dns, settings }[page]());
+  const pending = pendingFocusRestore;
+  pendingFocusRestore = null;
+  replacePreservingFocus(
+    main,
+    () => {
+      main.replaceChildren(
+        ...(alerts ? [alerts] : []),
+        { machines, users, services, access, bridge, dns, settings }[page](),
+      );
+    },
+    { fallback: main, pending },
+  );
   setConsoleVisible(true);
 }
 async function refresh() {
@@ -1628,11 +1835,17 @@ async function refresh() {
     if (!data) {
       await showLogin();
       document.querySelector(".login-error").textContent = e.message;
-    } else if (!document.querySelector(".login"))
+    } else if (!document.querySelector(".login")) {
+      pendingFocusRestore = null;
+      const retry = button("Try again", "secondary", refresh, {
+        "data-focus-key": "refresh-retry",
+      });
       main.replaceChildren(
         el("div", { class: "error", role: "alert" }, e.message),
-        button("Try again", "secondary", refresh),
+        retry,
       );
+      if (!modal.open && !drawer.open) retry.focus();
+    }
   }
 }
 async function showLogin() {
@@ -1747,8 +1960,36 @@ document.querySelector("#skip-link")?.addEventListener("click", (e) => {
   main.focus();
 });
 window.addEventListener("hashchange", render);
-function restoreFocusIfConnected(target) {
-  if (target?.isConnected && typeof target.focus === "function") target.focus();
+function restoreFocusIfConnected(target, { fallback = null } = {}) {
+  if (!target) return false;
+  const element = target instanceof Node ? target : target.element;
+  const focusKey = target instanceof Node ? focusKeyOf(target) : target.focusKey;
+  if (
+    element?.isConnected &&
+    !element.disabled &&
+    !element.hidden &&
+    typeof element.focus === "function"
+  ) {
+    element.focus();
+    return true;
+  }
+  if (focusKey) {
+    const live = findFocusTarget(focusKey);
+    if (
+      live?.isConnected &&
+      !live.disabled &&
+      !live.hidden &&
+      typeof live.focus === "function"
+    ) {
+      live.focus();
+      return true;
+    }
+  }
+  if (fallback?.isConnected && typeof fallback.focus === "function") {
+    fallback.focus();
+    return true;
+  }
+  return false;
 }
 function dismissOnBackdropClick(dialogEl, onClose) {
   dialogEl.addEventListener("click", (e) => {
@@ -1768,10 +2009,8 @@ function trapTabInDialog(dialogEl) {
   dialogEl.addEventListener("keydown", (e) => {
     if (e.key !== "Tab" || !dialogEl.open) return;
     const focusable = [
-      ...dialogEl.querySelectorAll(
-        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
-      ),
-    ].filter((el) => !el.hidden && el.offsetParent !== null);
+      ...dialogEl.querySelectorAll(FOCUSABLE_SELECTOR),
+    ].filter((el) => !el.hidden && !el.disabled && el.offsetParent !== null);
     if (!focusable.length) return;
     const first = focusable[0],
       last = focusable[focusable.length - 1];
@@ -1792,13 +2031,13 @@ drawer.addEventListener("close", () => {
   const target = drawerRestoreFocus ? drawerReturnFocus : null;
   drawerReturnFocus = null;
   drawerRestoreFocus = true;
-  restoreFocusIfConnected(target);
+  restoreFocusIfConnected(target, { fallback: main });
 });
 modal.addEventListener("close", () => {
   const target = modalRestoreFocus ? modalReturnFocus : null;
   modalReturnFocus = null;
   modalRestoreFocus = true;
-  restoreFocusIfConnected(target);
+  restoreFocusIfConnected(target, { fallback: main });
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
