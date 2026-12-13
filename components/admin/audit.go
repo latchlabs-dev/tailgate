@@ -287,9 +287,9 @@ func (a *app) collectAuditEvents() []auditEvent {
 	seq := 0
 
 	if a.workflow != nil {
-		a.workflow.mu.Lock()
+		a.workflow.mu.RLock()
 		wfAudit := append([]workflowAudit{}, a.workflow.state.Audit...)
-		a.workflow.mu.Unlock()
+		a.workflow.mu.RUnlock()
 		for i, e := range wfAudit {
 			seq++
 			items = append(items, sortableAuditEvent{
@@ -311,9 +311,10 @@ func (a *app) collectAuditEvents() []auditEvent {
 	}
 
 	if a.bridge != nil {
-		a.bridge.mu.Lock()
-		brAudit := annotateBridgeAudit(a.bridge.state.Audit)
-		a.bridge.mu.Unlock()
+		a.bridge.mu.RLock()
+		brAuditRaw := a.bridge.state.Audit
+		a.bridge.mu.RUnlock()
+		brAudit := annotateBridgeAudit(brAuditRaw)
 		prevEnabled := map[string]bool{}
 		seenGateway := map[string]bool{}
 		for i, e := range brAudit {

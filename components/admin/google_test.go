@@ -561,9 +561,14 @@ func TestGoogleErrorPageAndCorrelation(t *testing.T) {
 		}
 	}
 	// Untrusted query text must never become page content or a redirect target.
-	w = call(f.a, "GET", "/auth/google/error?reason="+url.QueryEscape(`<script>location='https://evil.example.com'</script>`)+"&ref="+url.QueryEscape(`<img src=x onerror=alert(1)>`), "", "", "", "", "admin.example.com")
-	if strings.Contains(w.Body.String(), "evil.example.com") || strings.Contains(w.Body.String(), "onerror") || w.Header().Get("Location") != "" {
-		t.Fatal("error page reflected attacker input")
+	w = call(f.a, "GET", "/auth/google/error?reason="+url.QueryEscape(`<script>location='https://evil.example.com'</script>`)+"&ref="+url.QueryEscape(`<img src=x onerror=alert(1)>`)+"&flow="+url.QueryEscape(`"><script>alert(2)</script>`), "", "", "", "", "admin.example.com")
+	if strings.Contains(w.Body.String(), "evil.example.com") || strings.Contains(w.Body.String(), "onerror") || strings.Contains(w.Body.String(), "alert(2)") || w.Header().Get("Location") != "" || !strings.Contains(w.Body.String(), `href="/auth/google/start"`) || !strings.Contains(w.Body.String(), `href="/start"`) {
+		t.Fatal("error page reflected attacker input or left default admin retry")
+	}
+	// Multiple flow values must fall back to the default admin error view.
+	w = call(f.a, "GET", "/auth/google/error?reason=expired&ref="+u.Query().Get("ref")+"&flow=member&flow=other", "", "", "", "", "admin.example.com")
+	if !strings.Contains(w.Body.String(), `href="/auth/google/start"`) || !strings.Contains(w.Body.String(), `href="/start"`) || strings.Contains(w.Body.String(), `href="/auth/google/member/start"`) {
+		t.Fatal("duplicate flow parameter did not fall back to default admin view")
 	}
 	first := f.a.google.diagnose(googleTransactionCookie)
 	second := f.a.google.diagnose(googleTransactionCookie)

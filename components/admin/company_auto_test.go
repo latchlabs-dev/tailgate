@@ -21,8 +21,8 @@ func approvedCompanyRequest(email, subject string, access *companyAccess) compan
 
 func runAutomaticAdmission(t *testing.T, f *approvalFixture) {
 	t.Helper()
-	f.a.workflow.mu.Lock()
-	defer f.a.workflow.mu.Unlock()
+	f.a.workflow.opMu.Lock()
+	defer f.a.workflow.opMu.Unlock()
 	if err := f.a.admitApprovedCompanyDevices(context.Background()); err != nil {
 		t.Fatal(err)
 	}

@@ -99,11 +99,15 @@ type workflowState struct {
 type workflow struct {
 	sshAccess         []sshAccessPin
 	sshIdentityAccess []sshIdentityAccess
-	mu                sync.Mutex
-	store             *privateState
-	domains           map[string]bool
-	workloads         map[string]workloadPin
-	state             workflowState
+	// Lock hierarchy: opMu serializes multi-step Headscale transactions and
+	// must always be acquired before mu. Never acquire opMu while holding mu,
+	// and never hold mu across outbound Headscale HTTP calls or disk config reads.
+	opMu      sync.Mutex
+	mu        sync.RWMutex
+	store     *privateState
+	domains   map[string]bool
+	workloads map[string]workloadPin
+	state     workflowState
 }
 type pendingDevice struct {
 	ID       string `json:"id"`
@@ -506,13 +510,12 @@ func actor(s session) string {
 	return "private operator"
 }
 func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
-	w := a.workflow
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return nil, err
 	}
+	w := a.workflow
+	w.mu.RLock()
 	v := &workflowView{Users: w.permissionUsers(nodes), ServiceAccess: w.effectiveUserAccess(nodes), Services: serviceInventory(w.state), Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
 	for _, n := range nodes {
 		ok, reason := w.eligible(n)
@@ -537,6 +540,7 @@ func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	// HTTP encoding happens after this lock is released. Never expose mutable
 	// ledger slices/maps to another request's concurrent state updates.
 	b, err := json.Marshal(v)
+	w.mu.RUnlock()
 	if err != nil {
 		return nil, errors.New("workflow projection failed")
 	}
@@ -583,8 +587,11 @@ func (a *app) policyGuard(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if w.state.PolicyHash != "" {
-		if h != w.state.PolicyHash {
+	w.mu.RLock()
+	policyHash := w.state.PolicyHash
+	w.mu.RUnlock()
+	if policyHash != "" {
+		if h != policyHash {
 			return errors.New("policy changed outside the approval workflow")
 		}
 		return nil
@@ -612,6 +619,7 @@ func (a *app) policyGuard(ctx context.Context) error {
 }
 func (a *app) blockWorkflow(reason string) error {
 	w := a.workflow
+	w.mu.Lock()
 	newFailure := w.state.Blocked != reason || w.state.DenialVerified || w.state.Pending != ""
 	w.state.Blocked = reason
 	w.state.DenialVerified = false
@@ -620,12 +628,14 @@ func (a *app) blockWorkflow(reason string) error {
 		w.record("system", "blocked", "")
 	}
 	persistErr := w.store.write(w.state)
+	p, _ := w.compileAccess(emptyPlan())
+	w.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p, _ := w.compileAccess(emptyPlan())
 	if err := a.putPolicy(ctx, p); err != nil {
 		return errors.New(reason + "; deny-all enforcement is unverified")
 	}
+	w.mu.Lock()
 	w.state.Plan = emptyPlan()
 	w.state.DenialVerified = true
 	w.state.PolicyHash, _ = canonicalPolicy(p)
@@ -633,13 +643,17 @@ func (a *app) blockWorkflow(reason string) error {
 	w.record("system", "deny-all verified", "")
 	if err := w.store.write(w.state); err != nil || persistErr != nil {
 		w.state.DenialVerified = false
+		w.mu.Unlock()
 		return errors.New(reason + "; deny-all verified but approval persistence requires repair")
 	}
+	w.mu.Unlock()
 	return errors.New(reason + "; deny-all verified; reconcile before further access changes")
 }
 func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	w := a.workflow
+	w.mu.RLock()
 	if w.state.Blocked != "" || w.state.Pending != "" {
+		w.mu.RUnlock()
 		return errors.New("workflow is blocked; reconcile first")
 	}
 	index := -1
@@ -650,13 +664,17 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		}
 	}
 	if index < 0 {
+		w.mu.RUnlock()
 		return errors.New("pending proposal not found")
 	}
 	p := w.state.Proposals[index]
+	p.Plan = copyPlan(p.Plan)
+	revision := w.state.Revision
+	w.mu.RUnlock()
 	if err := validateUserAccess(p.UserAccess); err != nil {
 		return err
 	}
-	if p.Revision != w.state.Revision {
+	if p.Revision != revision {
 		return errors.New("proposal revision is stale")
 	}
 	nodes, err := a.approvalInventory(ctx)
@@ -666,25 +684,31 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if inventoryDigest(nodes) != p.Inventory {
 		return errors.New("device inventory changed; create and review a fresh proposal")
 	}
+	w.mu.RLock()
 	if p.UserAccess == nil && len(w.state.UserAccess) > 0 {
 		p.Plan = compileUserServices(p.Plan, w.state.UserAccess, nodes, w)
 	}
-	if err = validatePlan(&p.Plan, nodes, w); err != nil {
+	err = validatePlan(&p.Plan, nodes, w)
+	w.mu.RUnlock()
+	if err != nil {
 		return err
 	}
 	if err = a.policyGuard(ctx); err != nil {
 		return err
 	}
+	w.mu.Lock()
 	for _, n := range nodes {
 		if !slices.Contains(p.Plan.Devices, n.ID) {
 			continue
 		}
 		if _, ok := w.state.Receipts[n.ID]; !ok {
 			if len(w.state.Receipts) >= 512 {
+				w.mu.Unlock()
 				return errors.New("approval ledger device limit reached; deliberate archival is required")
 			}
 			b := make([]byte, 16)
 			if _, err = rand.Read(b); err != nil {
+				w.mu.Unlock()
 				return err
 			}
 			expiry := n.Expiry
@@ -704,12 +728,15 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	w.state.Pending = p.ID
 	w.record(who, "application started", p.ID)
 	if err = w.store.write(w.state); err != nil {
+		w.mu.Unlock()
 		return err
 	}
 	stage, err := w.compileAccess(w.state.Plan)
-	if err == nil {
-		err = a.putPolicy(ctx, stage)
+	type tagUpdate struct {
+		nodeID string
+		tag    string
 	}
+	var tagUpdates []tagUpdate
 	if err == nil {
 		for _, n := range nodes {
 			if !slices.Contains(p.Plan.Devices, n.ID) {
@@ -719,7 +746,16 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			if len(n.Tags) == 1 && n.Tags[0] == r.Tag {
 				continue
 			}
-			if err = a.upstreamContext(ctx, "POST", "/api/v1/node/"+n.ID+"/tags", map[string][]string{"tags": {r.Tag}}, nil); err != nil {
+			tagUpdates = append(tagUpdates, tagUpdate{nodeID: n.ID, tag: r.Tag})
+		}
+	}
+	w.mu.Unlock()
+	if err == nil {
+		err = a.putPolicy(ctx, stage)
+	}
+	if err == nil {
+		for _, u := range tagUpdates {
+			if err = a.upstreamContext(ctx, "POST", "/api/v1/node/"+u.nodeID+"/tags", map[string][]string{"tags": {u.tag}}, nil); err != nil {
 				break
 			}
 		}
@@ -727,20 +763,25 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if err == nil {
 		nodes, err = a.approvalInventory(ctx)
 	}
-	if err == nil {
-		err = validatePlan(&p.Plan, nodes, w)
-	}
 	final := ""
 	if err == nil {
-		final, err = w.compileAccess(p.Plan)
+		w.mu.RLock()
+		err = validatePlan(&p.Plan, nodes, w)
+		if err == nil {
+			final, err = w.compileAccess(p.Plan)
+		}
+		w.mu.RUnlock()
 	}
 	if err == nil {
 		err = a.putPolicy(ctx, final)
 	}
 	if err != nil {
+		w.mu.Lock()
 		w.state.Proposals[index].Status = "failed"
+		w.mu.Unlock()
 		return a.blockWorkflow("Policy application failed; review reconciliation and re-enrollment requirements")
 	}
+	w.mu.Lock()
 	w.state.Plan = p.Plan
 	if p.UserAccess != nil {
 		w.state.UserAccess = p.UserAccess
@@ -751,7 +792,9 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	w.state.Proposals[index].Status = "approved"
 	w.state.Revision++
 	w.record(who, "approved", p.ID)
-	if err = w.store.write(w.state); err != nil {
+	err = w.store.write(w.state)
+	w.mu.Unlock()
+	if err != nil {
 		return a.blockWorkflow("Policy applied but durable approval receipt could not be confirmed")
 	}
 	return nil
@@ -791,8 +834,8 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	w := a.workflow
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	var err error
 	response := map[string]any{"ok": true}
 	switch r.URL.Path {
@@ -806,7 +849,10 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 				break
 			}
 		}
-		if w.state.Blocked != "" {
+		w.mu.RLock()
+		blocked := w.state.Blocked != ""
+		w.mu.RUnlock()
+		if blocked {
 			err = errors.New("workflow is blocked; reconcile first")
 			break
 		}
@@ -815,18 +861,22 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		if err != nil {
 			break
 		}
+		w.mu.Lock()
 		if in.Revision != w.state.Revision || in.Inventory != inventoryDigest(nodes) {
 			err = errors.New("inventory or revision changed; refresh before proposing")
+			w.mu.Unlock()
 			break
 		}
 		if len(in.Comment) > 512 {
 			err = errors.New("comment exceeds 512 characters")
+			w.mu.Unlock()
 			break
 		}
 		if userAccess == nil && len(w.state.UserAccess) > 0 {
 			in.Plan = compileUserServices(in.Plan, w.state.UserAccess, nodes, w)
 		}
 		if err = validatePlan(&in.Plan, nodes, w); err != nil {
+			w.mu.Unlock()
 			break
 		}
 		if len(w.state.Proposals) >= 128 {
@@ -840,16 +890,19 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		}
 		if len(w.state.Proposals) >= 128 {
 			err = errors.New("pending proposal limit reached")
+			w.mu.Unlock()
 			break
 		}
 		id := randomToken()
 		w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
 		w.record(actor(s), "proposed", id)
 		err = w.store.write(w.state)
+		w.mu.Unlock()
 		response["proposal_id"] = id
 	case "/api/workflow/approve":
 		err = a.applyProposal(ctx, in.ID, actor(s))
 	case "/api/workflow/reject":
+		w.mu.Lock()
 		found := false
 		for i, p := range w.state.Proposals {
 			if p.ID == in.ID && p.Status == "pending" {
@@ -864,6 +917,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		} else {
 			err = w.store.write(w.state)
 		}
+		w.mu.Unlock()
 	case "/api/workflow/reconcile":
 		err = a.reconcileWorkflow(ctx, true, actor(s))
 	case "/api/workflow/revoke":
@@ -901,8 +955,8 @@ func withoutDevice(p accessPlan, id string) accessPlan {
 }
 func (a *app) withdrawDevice(ctx context.Context, id string) error {
 	w := a.workflow
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	bounded, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	return a.withdrawDeviceLocked(bounded, id, "private administrator")
@@ -912,28 +966,37 @@ func (a *app) withdrawDeviceLocked(ctx context.Context, id, who string) error {
 	if !idPattern.MatchString(id) {
 		return errors.New("invalid device")
 	}
+	w.mu.RLock()
 	if !slices.Contains(w.state.Plan.Devices, id) {
+		w.mu.RUnlock()
 		return nil
 	}
 	if w.state.Blocked != "" {
+		w.mu.RUnlock()
 		return errors.New("reconcile the blocked workflow before revoking")
 	}
+	w.mu.RUnlock()
 	if err := a.policyGuard(ctx); err != nil {
 		return err
 	}
+	w.mu.Lock()
 	plan := withoutDevice(w.state.Plan, id)
 	p, err := w.compileAccess(plan)
 	if err != nil {
+		w.mu.Unlock()
 		return err
 	}
 	w.state.Pending = "revoke:" + id
 	w.record(who, "revocation started", id)
 	if err = w.store.write(w.state); err != nil {
+		w.mu.Unlock()
 		return err
 	}
+	w.mu.Unlock()
 	if err = a.putPolicy(ctx, p); err != nil {
 		return a.blockWorkflow("Device revocation was uncertain")
 	}
+	w.mu.Lock()
 	w.state.Plan = plan
 	w.state.PolicyHash, _ = canonicalPolicy(p)
 	w.state.Pending = ""
@@ -945,30 +1008,40 @@ func (a *app) withdrawDeviceLocked(ctx context.Context, id, who string) error {
 	}
 	w.state.Revision++
 	w.record(who, "revoked", id)
-	if err = w.store.write(w.state); err != nil {
+	err = w.store.write(w.state)
+	w.mu.Unlock()
+	if err != nil {
 		return a.blockWorkflow("Revocation persistence was uncertain")
 	}
 	return nil
 }
 func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) error {
 	w := a.workflow
-	if w.state.Blocked != "" || w.state.Pending != "" {
+	w.mu.RLock()
+	blocked := w.state.Blocked
+	pending := w.state.Pending
+	denialVerified := w.state.DenialVerified
+	w.mu.RUnlock()
+	if blocked != "" || pending != "" {
 		if !explicit {
-			if w.state.DenialVerified && w.state.Pending == "" {
+			if denialVerified && pending == "" {
 				if err := a.policyGuard(ctx); err == nil {
 					return nil
 				}
 			}
-			reason := w.state.Blocked
+			reason := blocked
 			if reason == "" {
 				reason = "Interrupted approval transition"
 			}
 			return a.blockWorkflow(reason)
 		}
+		w.mu.RLock()
 		p, _ := w.compileAccess(emptyPlan())
+		w.mu.RUnlock()
 		if err := a.putPolicy(ctx, p); err != nil {
 			return errors.New("deny-all reconciliation could not be verified")
 		}
+		w.mu.Lock()
 		w.state.Plan = emptyPlan()
 		w.state.Pending = ""
 		w.state.Blocked = ""
@@ -976,7 +1049,9 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 		w.state.PolicyHash, _ = canonicalPolicy(p)
 		w.state.Revision++
 		w.record(who, "reconciled deny-all", "")
-		return w.store.write(w.state)
+		err := w.store.write(w.state)
+		w.mu.Unlock()
+		return err
 	}
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
@@ -985,12 +1060,18 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 	if err = a.policyGuard(ctx); err != nil {
 		return a.blockWorkflow("Policy changed outside the approval workflow")
 	}
-	nodes, err = a.restoreReauthenticated(ctx, w.state.Plan, nodes, who)
+	w.mu.RLock()
+	currentPlan := copyPlan(w.state.Plan)
+	w.mu.RUnlock()
+	nodes, err = a.restoreReauthenticated(ctx, currentPlan, nodes, who)
 	if err != nil {
 		return a.blockWorkflow("Approved identity restoration failed; review required")
 	}
-	copyPlan := w.state.Plan
-	if err = validatePlan(&copyPlan, nodes, w); err != nil {
+	w.mu.RLock()
+	planCopy := copyPlan(w.state.Plan)
+	err = validatePlan(&planCopy, nodes, w)
+	w.mu.RUnlock()
+	if err != nil {
 		return a.blockWorkflow("Approved inventory changed or expired; access withdrawn")
 	}
 	if err = a.syncSSHAccess(ctx); err != nil {
@@ -1004,7 +1085,7 @@ func (a *app) workflowMonitor() {
 	}
 	for {
 		w := a.workflow
-		w.mu.Lock()
+		w.opMu.Lock()
 		// Time spent waiting for an administrator transaction is not evidence
 		// that Headscale is unavailable. Start the budget after owning the lock.
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
@@ -1015,7 +1096,7 @@ func (a *app) workflowMonitor() {
 				log.Printf("automatic company device admission: %v", err)
 			}
 		}
-		w.mu.Unlock()
+		w.opMu.Unlock()
 		cancel()
 		time.Sleep(30 * time.Second)
 	}
