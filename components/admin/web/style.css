@@ -1030,7 +1030,7 @@ dialog.drawer {
   color: var(--badge-neutral-text);
   font-size: 12px;
 }
-.member-panel { max-width: 560px; }
+.member-panel { max-width: 680px; }
 .member-panel textarea { display:block; width:100%; margin:10px 0 20px; border:1px solid var(--control-border); border-radius:6px; resize:vertical; }
 .member-panel .member-account { overflow-wrap:anywhere; font-size:13px; }
 .member-panel .member-steps, .member-drawer .member-steps { padding-left:22px; text-align:left; margin:16px 0; }
@@ -1107,15 +1107,41 @@ dialog.drawer {
 .member-drawer-quote p { margin:6px 0 0; }
 .member-help-note { font-size:12px; color:var(--text-muted); }
 .member-footer { margin-top:36px; padding-top:16px; border-top:1px solid #e1e3e4; }
+
+/* Shared OS-tabbed onboarding panel */
+.onboarding-panel { margin-top: 12px; border: 1px solid var(--line); border-radius: 9px; padding: 16px; background: #fff; text-align: left; }
+.onboarding-server-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+.onboarding-server-meta { min-width: 0; flex: 1; }
+.onboarding-server-label { display: block; font-size: 12px; font-weight: 550; color: var(--text-muted); margin-bottom: 2px; }
+.onboarding-server-url { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: #242622; overflow-wrap: anywhere; }
+.onboarding-copy-btn { flex-shrink: 0; padding: 6px 12px; min-height: 32px; }
+.onboarding-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.onboarding-tab { border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text-muted); padding: 6px 11px; font-size: 13px; font-weight: 550; min-height: 32px; }
+.onboarding-tab:hover { color: #242622; background: #f5f7f4; }
+.onboarding-tab[aria-selected="true"] { background: var(--pale); color: var(--accent); border-color: #d3e4d6; }
+.onboarding-guidance { font-size: 13px; color: var(--text-muted); margin: 0 0 10px; }
+.onboarding-mobile-steps { margin: 0 0 12px; padding-left: 20px; color: #363c33; font-size: 13px; display: grid; gap: 6px; }
+.onboarding-command-box { background: var(--pale); border: 1px solid #dce8de; border-radius: 8px; padding: 14px; }
+.onboarding-command { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.6; color: #1c2b22; overflow-wrap: anywhere; word-break: break-word; }
+.onboarding-command-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
+.member-panel .onboarding-command-actions .primary,
+.member-drawer .onboarding-command-actions .primary { width: auto; margin-top: 0; }
+.onboarding-policy-note { margin-top: 16px; margin-bottom: 0; }
+
 @media (max-width: 900px) {
   .member-grid { grid-template-columns:1fr; }
 }
 @media (max-width: 600px) {
+  .member-panel { padding: 22px 18px; }
   .member-topbar-inner { padding:10px 16px; }
   .member-portal-main { padding:24px 16px 40px !important; }
   .member-page-head h1 { font-size:24px; }
   .member-confirm-controls { flex-direction:column; align-items:stretch; }
   .member-confirm-buttons { justify-content:flex-start; }
+  .onboarding-server-row { flex-direction: column; align-items: flex-start; }
+  .onboarding-command-actions .primary,
+  .member-panel .onboarding-command-actions .primary,
+  .member-drawer .onboarding-command-actions .primary { width: 100%; }
 }
 .login-error {
   color: #9b463c;

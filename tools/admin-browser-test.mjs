@@ -6,6 +6,18 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createContext, runInContext } from "node:vm";
 
+const onboardingSource = readFileSync(
+  new URL("../components/admin/web/onboarding.js", import.meta.url),
+  "utf8",
+);
+const memberSource = readFileSync(
+  new URL("../components/admin/web/member.js", import.meta.url),
+  "utf8",
+);
+const memberHtml = readFileSync(
+  new URL("../components/admin/web/member.html", import.meta.url),
+  "utf8",
+);
 const source = readFileSync(
   new URL("../components/admin/web/app.js", import.meta.url),
   "utf8",
@@ -144,6 +156,12 @@ class Element extends DOMNode {
   }
   showModal() {
     this.open = true;
+  }
+  remove() {
+    if (!this.parent) return;
+    const i = this.parent.children.indexOf(this);
+    if (i !== -1) this.parent.children.splice(i, 1);
+    this.parent = null;
   }
   querySelectorAll(selector) {
     const result = [];
@@ -299,12 +317,26 @@ function harness({ fakeTimers = false } = {}) {
     : (id) => clearTimeout(id);
   const requests = [];
   const navigations = [];
+  const copied = [];
+  let clipboardFail = false;
+  let selectionCalls = 0;
+  const rangeObj = { selectNodeContents() {} };
+  const selectionObj = { removeAllRanges() {}, addRange() { selectionCalls++; } };
+  document.createRange = () => rangeObj;
   const contextGlobals = {
     document,
     Node: DOMNode,
-    window: { addEventListener() {} },
+    window: { addEventListener() {}, getSelection: () => selectionObj },
     location: { hash: "#settings", assign(path) { navigations.push(path); }, reload() {} },
-    navigator: { clipboard: { writeText: async () => {} } },
+    navigator: {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      clipboard: {
+        writeText: async (value) => {
+          if (clipboardFail) throw new Error("Denied");
+          copied.push(value);
+        },
+      },
+    },
     AbortController,
     setTimeout: timerSetTimeout,
     clearTimeout: timerClearTimeout,
@@ -326,11 +358,15 @@ function harness({ fakeTimers = false } = {}) {
   };
   if (fakeTimers) contextGlobals.Date = FakeDate;
   const context = createContext(contextGlobals);
+  runInContext(onboardingSource, context, { filename: "onboarding.js" });
   runInContext(source, context, { filename: "app.js" });
   return {
     document,
     requests,
     navigations,
+    copied,
+    setClipboardFail(v) { clipboardFail = v; },
+    getSelectionCalls: () => selectionCalls,
     element: (id) => document.querySelector(`#${id}`),
     run: (code) => runInContext(code, context),
     now: () => virtualNow,
@@ -1436,6 +1472,185 @@ test("blocked workflow renders drift detail, recovery steps, and last approved p
   assert.equal(h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Load last approved plan"), undefined);
 });
 
+test("shared onboarding module detects OS with macOS fallback and wires admin addDevice modal", async () => {
+  assert.ok(html.indexOf('/onboarding.js') < html.indexOf('/app.js'), "index.html loads onboarding.js before app.js");
+  assert.ok(memberHtml.indexOf('/onboarding.js') < memberHtml.indexOf('/member.js'), "member.html loads onboarding.js before member.js");
+
+  const h = await signedIn();
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")`), "Windows");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (X11; Linux x86_64)")`), "Linux");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)")`), "iOS");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (Linux; Android 14; Pixel 8)")`), "Android");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)")`), "macOS");
+  assert.equal(h.run(`TailgateOnboarding.detectPlatform("CustomUnknownAgent/1.0")`), "macOS");
+
+  h.run(`data.settings.controlURL = "https://control.example.com"; addDevice();`);
+  const modal = h.element("modal");
+  assert.equal(modal.open, true);
+  const tablist = modal.querySelector('[role="tablist"]');
+  assert.ok(tablist, "addDevice modal renders role=tablist");
+  const tabs = tablist.querySelectorAll('[role="tab"]');
+  assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
+  assert.equal(tabs[0].attributes.get("aria-selected"), "true");
+
+  // Copy server URL
+  await modal.querySelector(".onboarding-copy-btn").dispatch("click");
+  await settle();
+  assert.equal(h.copied.at(-1), "https://control.example.com");
+  assert.ok(h.element("toast").textContent.includes("copied to clipboard"));
+
+  // Switch to Linux via click and copy command
+  await tabs[2].dispatch("click");
+  assert.equal(tabs[2].attributes.get("aria-selected"), "true");
+  assert.equal(tabs[0].attributes.get("aria-selected"), "false");
+  assert.equal(modal.querySelector(".onboarding-command").textContent, "sudo tailscale up --login-server=https://control.example.com");
+  await modal.querySelector(".onboarding-copy-command").dispatch("click");
+  await settle();
+  assert.equal(h.copied.at(-1), "sudo tailscale up --login-server=https://control.example.com");
+
+  // Switch to iOS and verify inline steps without external docs link
+  await tabs[3].dispatch("click");
+  assert.equal(tabs[3].attributes.get("aria-selected"), "true");
+  assert.equal(modal.querySelector(".onboarding-mobile-steps").hidden, false);
+  assert.ok(!modal.textContent.includes("set-up-custom-control-server"));
+
+  // Clipboard error falls back to selecting text and announces status without throwing
+  h.setClipboardFail(true);
+  const beforeSelect = h.getSelectionCalls();
+  await modal.querySelector(".onboarding-copy-command").dispatch("click");
+  await settle();
+  assert.equal(h.getSelectionCalls(), beforeSelect + 1);
+  assert.ok(h.element("toast").textContent.includes("Clipboard unavailable"));
+});
+
+test("approved member /start view renders shared 5-OS onboarding in setup drawer and enriched device status rows", async () => {
+  const root = new Element("body");
+  const document = {
+    title: "Get started · Tailgate",
+    body: root,
+    activeElement: root,
+    querySelector: (selector) => root.querySelector(selector),
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
+    createElement: (tag) => {
+      const node = new Element(tag);
+      node._doc = document;
+      return node;
+    },
+    createTextNode: (text) => {
+      const node = new DOMNode();
+      node.textContent = text;
+      return node;
+    },
+    createRange: () => ({ selectNodeContents() {} }),
+  };
+  root._doc = document;
+  const memberHeader = document.createElement("div");
+  memberHeader.setAttribute("id", "member-header");
+  const memberMain = document.createElement("main");
+  memberMain.setAttribute("id", "member-main");
+  const toastEl = document.createElement("div");
+  toastEl.setAttribute("id", "toast");
+  toastEl.setAttribute("role", "status");
+  toastEl.hidden = true;
+  root.append(memberHeader, memberMain, toastEl);
+
+  const copied = [];
+  const requests = [];
+  const timers = new Set();
+  const context = createContext({
+    document,
+    Node: DOMNode,
+    window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+    location: { reload() {} },
+    navigator: {
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+      clipboard: { writeText: async (value) => { copied.push(value); } },
+    },
+    AbortController,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    fetch: (path, options) => new Promise((resolve, reject) => {
+      requests.push({
+        path,
+        options,
+        fail: reject,
+        reply: (value, status = 200) => resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          json: async () => value,
+        }),
+      });
+    }),
+  });
+  runInContext(onboardingSource, context, { filename: "onboarding.js" });
+  runInContext(memberSource, context, { filename: "member.js" });
+
+  const take = (path) => {
+    const idx = requests.findIndex((r) => r.path === path);
+    assert.notEqual(idx, -1, `Expected ${path}`);
+    return requests.splice(idx, 1)[0];
+  };
+  take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+  await settle();
+  take("/api/member").reply({
+    email: "alex@example.com",
+    approved: true,
+    controlURL: "https://control.example.com",
+    requests: [{ id: "req-1", status: "approved", auto_access: { service: "Grafana" } }],
+    services: [{ name: "Grafana", port: "tcp:3000" }],
+    devicesAvailable: true,
+    devices: [
+      { id: "dev-1", name: "alex-macbook-pro", status: "approved", online: true, os: "macOS", ipAddresses: ["100.64.0.10"], lastSeen: "2026-12-11T19:00:00Z" },
+      { id: "dev-2", name: "alex-iphone", status: "waiting", online: false, os: "iOS", ipAddresses: ["100.64.0.11"], lastSeen: new Date(Date.now() - 5 * 60000).toISOString() },
+    ],
+  });
+  await settle();
+
+  // Device rows render OS, online/offline status, and approval status
+  const rows = memberMain.querySelectorAll(".member-device-row");
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0].textContent.includes("alex-macbook-pro"));
+  assert.ok(rows[0].textContent.includes("macOS"));
+  assert.ok(rows[0].textContent.includes("Online"));
+  assert.ok(rows[0].textContent.includes("Approved"));
+  assert.ok(rows[1].textContent.includes("alex-iphone"));
+  assert.ok(rows[1].textContent.includes("iOS"));
+  assert.ok(rows[1].textContent.includes("Offline (5m ago)"));
+  assert.ok(rows[1].textContent.includes("Finishing setup"));
+
+  // Open Connect another device drawer and verify shared 5-OS onboarding panel
+  const connectBtn = memberMain.querySelectorAll("button").find((b) => b.textContent === "Connect another device");
+  assert.ok(connectBtn, "Connect another device button is rendered");
+  await connectBtn.dispatch("click");
+  const drawer = root.querySelector("dialog");
+  assert.ok(drawer && drawer.open, "Setup drawer opens");
+
+  // Auto-detected Windows from navigator.userAgent
+  const tabs = drawer.querySelectorAll('[role="tab"]');
+  assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
+  assert.equal(tabs[1].attributes.get("aria-selected"), "true");
+  assert.equal(drawer.querySelector(".onboarding-command").textContent, "tailscale login --login-server=https://control.example.com");
+
+  // No external custom control server docs link
+  const links = drawer.querySelectorAll("a");
+  assert.ok(links.every((a) => !String(a.attributes.get("href") || "").includes("set-up-custom-control-server")));
+
+  // Copy command updates accessible toast
+  await drawer.querySelector(".onboarding-copy-command").dispatch("click");
+  await settle();
+  assert.equal(copied.at(-1), "tailscale login --login-server=https://control.example.com");
+  assert.equal(toastEl.hidden, false);
+  assert.ok(toastEl.textContent.includes("copied to clipboard"));
+  for (const id of timers) clearTimeout(id);
+});
+
 test("Audit logs tab loads unified events, applies filters, and builds filtered CSV and JSON export URLs", async () => {
   const h = await signedIn();
   assert.ok(html.includes('<a href="#audit" data-page="audit">Audit logs</a>'));
@@ -1771,14 +1986,14 @@ test("approvals() reviewed requests announce filter and toggle changes via mount
   assert.equal(h.element("main").querySelector(".sr-only[role='status']"), status, "status element remains mounted");
 });
 
-test("addDevice() labels platform group and announces platform selection via mounted sr-only status", async () => {
+test("addDevice() labels platform tablist and announces platform selection via mounted sr-only status", async () => {
   const h = await signedIn();
   h.run(`data.settings.controlURL = "https://control.example.com"; location.hash = "#machines"; render(); addDevice();`);
 
   const modal = h.element("modal");
-  const platforms = modal.querySelector(".platforms");
-  assert.equal(platforms.attributes.get("role"), "group");
-  assert.equal(platforms.attributes.get("aria-label"), "Platform");
+  const tablist = modal.querySelector('[role="tablist"]');
+  assert.ok(tablist, "addDevice renders a role=tablist platform selector");
+  assert.equal(tablist.attributes.get("aria-label"), "Platform selector");
 
   const status = modal.querySelector(".sr-only[role='status']");
   assert.ok(status, "mounted sr-only status region exists in addDevice dialog");
@@ -1786,19 +2001,19 @@ test("addDevice() labels platform group and announces platform selection via mou
   assert.equal(status.attributes.get("aria-atomic"), "true");
   assert.equal(status.textContent, "", "silent on initial open");
 
-  const windowsBtn = platforms.querySelectorAll("button").find((b) => b.attributes.get("data-platform") === "Windows");
-  const linuxBtn = platforms.querySelectorAll("button").find((b) => b.attributes.get("data-platform") === "Linux");
+  const windowsBtn = tablist.querySelectorAll('[role="tab"]').find((b) => b.attributes.get("data-platform") === "Windows");
+  const linuxBtn = tablist.querySelectorAll('[role="tab"]').find((b) => b.attributes.get("data-platform") === "Linux");
   windowsBtn.focus();
   await windowsBtn.dispatch("click");
   assert.equal(h.document.activeElement, windowsBtn);
-  assert.equal(windowsBtn.attributes.get("aria-pressed"), "true");
-  assert.match(status.textContent, /Windows selected\..*Install the standard Tailscale client/);
+  assert.equal(windowsBtn.attributes.get("aria-selected"), "true");
+  assert.match(status.textContent, /Windows selected\..*PowerShell/);
 
   linuxBtn.focus();
   await linuxBtn.dispatch("click");
   assert.equal(h.document.activeElement, linuxBtn);
-  assert.equal(linuxBtn.attributes.get("aria-pressed"), "true");
-  assert.match(status.textContent, /Linux selected\..*Install the standard Tailscale client/);
+  assert.equal(linuxBtn.attributes.get("aria-selected"), "true");
+  assert.match(status.textContent, /Linux selected\..*terminal/);
 });
 
 const routesSnapshot = {
