@@ -739,6 +739,78 @@ test("machine metadata is visible, searchable and kept separate from its DNS nam
   assert.equal(h.element("drawer").querySelectorAll("img").length, 0);
 });
 
+test("machines search reuses row elements, hides non-matching text, and closes open row actions", async () => {
+  const h = await signedIn();
+  h.run(`data.nodes = [
+    {
+      id: "1",
+      givenName: "alpha-laptop",
+      name: "alpha-host",
+      os: "macOS",
+      ipAddresses: ["100.64.0.10"],
+      user: { id: "u1", name: "alice", displayName: "Alice Example", email: "alice@example.com" },
+      online: true,
+      lastSeen: new Date().toISOString(),
+      expiry: new Date(Date.now() + 86400000).toISOString(),
+      tags: [],
+      approvedRoutes: [],
+    },
+    {
+      id: "2",
+      givenName: "beta-workstation",
+      name: "beta-host",
+      os: "Linux",
+      ipAddresses: ["100.64.0.11"],
+      user: { id: "u2", name: "bob", displayName: "Bob Example", email: "bob@example.com" },
+      online: false,
+      lastSeen: new Date().toISOString(),
+      expiry: new Date(Date.now() - 86400000).toISOString(),
+      tags: [],
+      approvedRoutes: [],
+    },
+  ];
+  data.users = [
+    { id: "u1", name: "alice", displayName: "Alice Example", email: "alice@example.com" },
+    { id: "u2", name: "bob", displayName: "Bob Example", email: "bob@example.com" },
+  ];
+  location.hash = "#machines"; render();`);
+
+  const main = h.element("main");
+  const search = main.querySelector("input");
+  const initialRows = main.querySelectorAll("tbody tr");
+  assert.equal(initialRows.length, 2);
+  const [alphaRow, betaRow] = initialRows;
+
+  // Open alpha's row action menu before filtering.
+  const alphaMenu = alphaRow.querySelector(".row-action");
+  alphaMenu.open = true;
+
+  // Filter to alpha only: alpha row reference is reused, beta text disappears, open menu closes.
+  search.value = "ALPHA";
+  await search.dispatch("input");
+  assert.equal(alphaMenu.open, false);
+  assert.deepEqual(main.querySelectorAll("tbody tr"), [alphaRow]);
+  assert.ok(main.textContent.includes("alpha-laptop"));
+  assert.ok(!main.textContent.includes("beta-workstation"));
+  assert.match(main.textContent, /1 device/);
+
+  // Filter to no matches: table swaps to empty state and no device text remains.
+  search.value = "no-such-device";
+  await search.dispatch("input");
+  assert.equal(main.querySelector("table"), null);
+  assert.ok(main.textContent.includes("No matching devices"));
+  assert.ok(!main.textContent.includes("alpha-laptop"));
+  assert.ok(!main.textContent.includes("beta-workstation"));
+
+  // Clear search: both original row references return and previously opened menu stays closed.
+  search.value = "";
+  await search.dispatch("input");
+  assert.deepEqual(main.querySelectorAll("tbody tr"), [alphaRow, betaRow]);
+  assert.equal(alphaMenu.open, false);
+  assert.ok(main.textContent.includes("alpha-laptop"));
+  assert.ok(main.textContent.includes("beta-workstation"));
+});
+
 const permissionsFixture = {
   ...workflowFixture,
   users: [
