@@ -410,13 +410,13 @@ func TestMemberEditAndCancelPendingRequest(t *testing.T) {
 		t.Fatalf("edit failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// Member cancels own pending request.
+	// Member cancels own pending request: removed from ledger for rollback safety while audited.
 	w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+reqID+`"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
-	if w.Code != 200 || f.a.workflow.state.Requests[0].Status != "cancelled" {
-		t.Fatalf("cancel failed: %d %s", w.Code, w.Body.String())
+	if w.Code != 200 || len(f.a.workflow.state.Requests) != 0 {
+		t.Fatalf("cancel failed: %d %s (requests=%+v)", w.Code, w.Body.String(), f.a.workflow.state.Requests)
 	}
 	if err := validateCompanyRequests(f.a.workflow.state.Requests); err != nil {
-		t.Fatalf("cancelled request failed validation: %v", err)
+		t.Fatalf("ledger failed validation after cancel: %v", err)
 	}
 
 	// Verify audit entries were recorded for both edit and cancel.
@@ -433,11 +433,11 @@ func TestMemberEditAndCancelPendingRequest(t *testing.T) {
 		t.Fatalf("missing audit entries (edit=%t cancel=%t): %+v", sawEdit, sawCancel, f.a.workflow.state.Audit)
 	}
 
-	// Cannot edit or cancel a cancelled or reviewed request.
-	if w = call(f.a, "POST", "/api/member/request/edit", `{"id":"`+reqID+`","reason":"Too late"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+	// Cannot edit or cancel an already-cancelled (removed) request.
+	if w = call(f.a, "POST", "/api/member/request/edit", `{"id":"`+reqID+`","reason":"Too late"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 404 {
 		t.Fatalf("edited cancelled request: %d", w.Code)
 	}
-	if w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+reqID+`"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+	if w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+reqID+`"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 404 {
 		t.Fatalf("cancelled already cancelled request: %d", w.Code)
 	}
 
@@ -446,7 +446,7 @@ func TestMemberEditAndCancelPendingRequest(t *testing.T) {
 	if w.Code != 201 {
 		t.Fatalf("second request: %d", w.Code)
 	}
-	req2ID := f.a.workflow.state.Requests[1].ID
+	req2ID := f.a.workflow.state.Requests[0].ID
 	if w = call(f.a, "POST", "/api/requests/review", `{"id":"`+req2ID+`","decision":"approved"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
 		t.Fatalf("approve second request: %d", w.Code)
 	}
@@ -533,6 +533,19 @@ func TestMemberDeviceRemovalOwnershipWorkloadAndPolicyFirst(t *testing.T) {
 		t.Fatalf("expected 409 on blocked workflow, got %d", w.Code)
 	}
 	f.a.workflow.state.Blocked = ""
+
+	// writes=false (device changes disabled, even with accessWrites=true) -> 403 and deviceWrites=false.
+	f.a.o.writes = false
+	if w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"alice-laptop"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("expected 403 when device writes disabled, got %d", w.Code)
+	}
+	if len(f.mutations) != 0 {
+		t.Fatalf("device mutated while writes disabled: %+v", f.mutations)
+	}
+	if w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100"); w.Code != 200 || !strings.Contains(w.Body.String(), `"deviceWrites":false`) || !strings.Contains(w.Body.String(), `"writes":true`) {
+		t.Fatalf("GET /api/member did not reflect writes=false: %d %s", w.Code, w.Body.String())
+	}
+	f.a.o.writes = true
 
 	// accessWrites=false -> 403.
 	f.a.o.accessWrites = false

@@ -336,7 +336,7 @@ function renderPendingRequestCard(req, data, standalone = false) {
 
 function renderDeviceRow(device, data) {
   const isConfirming = confirmingDeviceId === device.id;
-  const writesDisabled = data.writes === false || data.blocked;
+  const writesDisabled = data.deviceWrites === false || data.writes === false || data.blocked;
   const badges = [
     el("span", {class: "member-badge member-badge-neutral"}, device.status === "approved" ? "Approved" : "Finishing setup")
   ];
@@ -508,12 +508,10 @@ function renderPortal(data) {
     nodes.push(el("div", {class: "member-narrow"}, renderPendingRequestCard(pendingReq, data, true)));
   } else {
     const cardChildren = [];
-    if (latest?.status === "rejected" || latest?.status === "revoked" || latest?.status === "cancelled") {
+    if (latest?.status === "rejected" || latest?.status === "revoked") {
       const statusCopy = latest.status === "revoked"
         ? "Your previous company access was withdrawn."
-        : latest.status === "cancelled"
-          ? "Your previous request was cancelled."
-          : "Your previous request was declined.";
+        : "Your previous request was declined.";
       cardChildren.push(el("p", {class: "member-status-note", role: "status"}, statusCopy));
       if (latest.note) cardChildren.push(el("p", {class: "member-admin-note"}, "Administrator note: " + latest.note));
     }

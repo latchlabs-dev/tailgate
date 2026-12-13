@@ -58,7 +58,7 @@ func validateCompanyRequests(requests []companyRequest) error {
 	seen := map[string]bool{}
 	for _, r := range requests {
 		_, err := time.Parse(time.RFC3339, r.CreatedAt)
-		if len(r.ID) != 43 || seen[r.ID] || !googleMemberSubject.MatchString(r.Subject) || !strings.Contains(r.Email, "@") || strings.TrimSpace(r.Reason) == "" || !requestText(r.Reason, 1000) || !requestText(r.Note, 1000) || !validCompanyAccess(r.AutoAccess) || (r.Status != "approved" && r.AutoAccess != nil) || err != nil || (r.Status != "pending" && r.Status != "approved" && r.Status != "rejected" && r.Status != "revoked" && r.Status != "cancelled") {
+		if len(r.ID) != 43 || seen[r.ID] || !googleMemberSubject.MatchString(r.Subject) || !strings.Contains(r.Email, "@") || strings.TrimSpace(r.Reason) == "" || !requestText(r.Reason, 1000) || !requestText(r.Note, 1000) || !validCompanyAccess(r.AutoAccess) || (r.Status != "approved" && r.AutoAccess != nil) || err != nil || (r.Status != "pending" && r.Status != "approved" && r.Status != "rejected" && r.Status != "revoked") {
 			return errors.New("invalid company request ledger")
 		}
 		seen[r.ID] = true
@@ -143,11 +143,12 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			}
 		}
 		result := map[string]any{
-			"email":    s.email,
-			"requests": mine,
-			"approved": approved,
-			"writes":   a.o.accessWrites,
-			"blocked":  w.state.Blocked != "",
+			"email":        s.email,
+			"requests":     mine,
+			"approved":     approved,
+			"writes":       a.o.accessWrites,
+			"deviceWrites": a.o.writes && a.o.accessWrites,
+			"blocked":      w.state.Blocked != "",
 		}
 		if approved {
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -373,20 +374,28 @@ func (a *app) memberCancelRequest(out http.ResponseWriter, r *http.Request, s se
 			fail(out, 409, "Only pending requests can be cancelled")
 			return
 		}
-		next[i].Status = "cancelled"
+		// Remove the unreviewed pending request instead of introducing a new
+		// ledger status so rolling back to an earlier binary stays compatible
+		// and reauth/revocation checks are unaffected. The cancellation is
+		// still recorded durably in the workflow audit log.
+		next = slices.Delete(next, i, i+1)
 		if err := w.saveCompanyRequests(next, s.email, "company-request-cancelled", entry.ID); err != nil {
 			fail(out, 503, "Your request could not be cancelled; try again")
 			return
 		}
-		respond(out, 200, map[string]string{"id": entry.ID, "status": next[i].Status})
+		respond(out, 200, map[string]string{"id": entry.ID, "status": "cancelled"})
 		return
 	}
 	fail(out, 404, "Request not found")
 }
 
 func (a *app) memberRemoveDevice(out http.ResponseWriter, r *http.Request, s session) {
+	if !a.o.writes {
+		fail(out, 403, "Device changes are disabled")
+		return
+	}
 	if !a.o.accessWrites {
-		fail(out, 403, "Device changes are temporarily unavailable")
+		fail(out, 403, "Access changes are disabled")
 		return
 	}
 	var in struct {
