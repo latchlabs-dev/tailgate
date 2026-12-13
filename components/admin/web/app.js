@@ -44,12 +44,16 @@ const closeButton = (label, onClose) =>
     { class: "close", type: "button", "aria-label": label, onclick: onClose },
     el("span", { "aria-hidden": "true" }, "×"),
   );
+const humanDateFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
 const humanDate = (value) => {
   if (!value || value.startsWith("0001-")) return "Not reported";
   const d = new Date(value);
   return Number.isNaN(d.valueOf())
     ? "Not reported"
-    : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    : humanDateFormat.format(d);
 };
 const age = (value) => {
   if (!value) return "Not reported";
@@ -208,7 +212,7 @@ function heading(title, subtitle, action) {
     action || null,
   );
 }
-function badges(n) {
+function badges(n, isExpired = expired(n)) {
   const values = (n.tags || []).map((t) =>
     el("span", { class: "badge purple" }, t),
   );
@@ -216,16 +220,16 @@ function badges(n) {
   if ((n.approvedRoutes || []).some((r) => r !== "0.0.0.0/0" && r !== "::/0"))
     values.push(el("span", { class: "badge blue" }, "Subnet router"));
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
-  if (expired(n)) values.push(el("span", { class: "badge" }, "Expired"));
+  if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
   return values.length ? el("div", { class: "badges" }, values) : null;
 }
-function status(n) {
-  const online = n.online && !expired(n);
+function status(n, isExpired = expired(n)) {
+  const online = n.online && !isExpired;
   return el(
     "div",
     { class: "status" + (online ? "" : " offline") },
     el("span", { class: "dot" + (online ? "" : " offline") }),
-    online ? "Connected" : expired(n) ? "Expired" : age(n.lastSeen),
+    online ? "Connected" : isExpired ? "Expired" : age(n.lastSeen),
   );
 }
 function icon(n) {
@@ -714,196 +718,226 @@ function machines() {
     ),
     list = el("div", { class: "table-scroll" });
   bulkBar.hidden = true;
-  let currentSelectAll = null,
-    currentRowChecks = [];
+  let visibleItems = [];
+  let selectAll = null;
   const syncSelection = () => {
     if (!data.writes) {
       bulkBar.hidden = true;
       return;
     }
     let checkedVisible = 0;
-    for (const [id, cb] of currentRowChecks) {
-      const isSelected = selectedDevices.has(id);
-      cb.checked = isSelected;
+    for (const item of visibleItems) {
+      const isSelected = selectedDevices.has(item.id);
+      if (item.checkbox) item.checkbox.checked = isSelected;
       if (isSelected) checkedVisible++;
     }
-    if (currentSelectAll) {
-      currentSelectAll.checked =
-        currentRowChecks.length > 0 && checkedVisible === currentRowChecks.length;
-      currentSelectAll.indeterminate =
-        checkedVisible > 0 && checkedVisible < currentRowChecks.length;
+    if (selectAll) {
+      selectAll.checked =
+        visibleItems.length > 0 && checkedVisible === visibleItems.length;
+      selectAll.indeterminate =
+        checkedVisible > 0 && checkedVisible < visibleItems.length;
     }
     bulkBar.hidden = selectedDevices.size === 0;
     bulkCount.textContent = `${selectedDevices.size} selected`;
   };
-  const fill = () => {
-    currentSelectAll = null;
-    currentRowChecks = [];
-    const matching = data.nodes.filter(
-      (n) =>
-        [
-          deviceName(n),
-          n.name, n.model, n.os, n.osVersion, n.architecture, n.version,
-          ...(n.ipAddresses || []),
-          n.user?.email,
-          n.user?.name,
-          ...(n.tags || []),
-        ]
-          .join(" ")
-          .toLowerCase()
-          .includes(query.toLowerCase()) &&
-        (owner === "all" || n.user.id === owner) &&
-        (filter === "all" ||
-          (filter === "online" && n.online && !expired(n)) ||
-          (filter === "offline" && !n.online) ||
-          (filter === "expired" && expired(n))),
-    );
-    counts.replaceChildren(
-      `${matching.length} ${matching.length === 1 ? "device" : "devices"}`,
-      el(
-        "span",
-        { class: "connected" },
-        el("span", { class: "dot" }),
-        `${data.nodes.filter((n) => n.online && !expired(n)).length} connected`,
-      ),
-    );
-    list.replaceChildren();
-    if (!matching.length) {
-      syncSelection();
-      list.append(
-        el(
-          "div",
-          { class: "empty" },
-          el(
-            "h2",
-            {},
-            data.nodes.length
-              ? "No matching devices"
-              : "Your network starts here",
-          ),
-          el(
-            "p",
-            {},
-            data.nodes.length
-              ? "Try another search or clear the filters."
-              : "Connect your first device to see it here.",
-          ),
-        ),
-      );
-      return;
-    }
+  if (data.writes) {
+    selectAll = el("input", {
+      type: "checkbox",
+      "aria-label": "Select all visible devices",
+      onchange: () => {
+        for (const item of visibleItems) {
+          if (selectAll.checked) selectedDevices.add(item.id);
+          else selectedDevices.delete(item.id);
+        }
+        syncSelection();
+      },
+    });
+  }
+  let connectedCount = 0;
+  const items = data.nodes.map((n) => {
+    const isExpired = expired(n);
+    const isOnline = Boolean(n.online);
+    if (isOnline && !isExpired) connectedCount++;
+    const haystack = [
+      deviceName(n),
+      n.name,
+      n.model,
+      n.os,
+      n.osVersion,
+      n.architecture,
+      n.version,
+      ...(n.ipAddresses || []),
+      n.user?.email,
+      n.user?.name,
+      ...(n.tags || []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    let cb = null;
+    let selectCell = null;
     if (data.writes) {
-      currentSelectAll = el("input", {
+      cb = el("input", {
         type: "checkbox",
-        "aria-label": "Select all visible devices",
+        "aria-label": "Select " + deviceName(n),
         onchange: () => {
-          for (const [id] of currentRowChecks) {
-            if (currentSelectAll.checked) selectedDevices.add(id);
-            else selectedDevices.delete(id);
-          }
+          if (cb.checked) selectedDevices.add(n.id);
+          else selectedDevices.delete(n.id);
           syncSelection();
         },
       });
+      cb.checked = selectedDevices.has(n.id);
+      selectCell = el("td", { class: "select-col" }, cb);
     }
-    const headerCells = [
-      data.writes ? el("th", { class: "select-col" }, currentSelectAll) : null,
-      el("th", {}, "Machine"),
-      el("th", {}, "Address"),
-      el("th", { class: "owner-col" }, "Managed by"),
-      el("th", {}, "Last seen"),
-      el("th", {}, ""),
-    ];
-    const table = el(
-      "table",
+    const row = el(
+      "tr",
       {},
-      el("thead", {}, el("tr", {}, ...headerCells)),
-    );
-    const body = el("tbody");
-    for (const n of matching) {
-      let selectCell = null;
-      if (data.writes) {
-        const cb = el("input", {
-          type: "checkbox",
-          "aria-label": "Select " + deviceName(n),
-          onchange: () => {
-            if (cb.checked) selectedDevices.add(n.id);
-            else selectedDevices.delete(n.id);
-            syncSelection();
-          },
-        });
-        cb.checked = selectedDevices.has(n.id);
-        currentRowChecks.push([n.id, cb]);
-        selectCell = el("td", { class: "select-col" }, cb);
-      }
-      body.append(
+      selectCell,
+      el(
+        "td",
+        {},
         el(
-          "tr",
-          {},
-          selectCell,
+          "div",
+          { class: "device-cell" },
+          icon(n),
           el(
-            "td",
+            "div",
             {},
-            el(
-              "div",
-              { class: "device-cell" },
-              icon(n),
-              el(
-                "div",
-                {},
-                button(deviceName(n), "device-link", (e) =>
-                  showDevice(n, e?.currentTarget || e?.target),
-                ),
-                el(
-                  "div",
-                  { class: "secondary-text" },
-                  devicePlatform(n),
-                ),
-                badges(n),
-              ),
-            ),
-          ),
-          el(
-            "td",
-            {},
-            (n.ipAddresses || []).length
-              ? button(
-                  [
-                    el("span", { class: "mono" }, n.ipAddresses[0]),
-                    el(
-                      "span",
-                      { class: "copy-mark", "aria-hidden": "true" },
-                      "⧉",
-                    ),
-                  ],
-                  "copy-ip",
-                  () => copy(n.ipAddresses[0]),
-                )
-              : "—",
-            el("div", { class: "secondary-text mono" }, n.version || ""),
-          ),
-          el(
-            "td",
-            { class: "owner-col" },
-            el(
-              "div",
-              { class: "owner" },
-              n.tags?.length
-                ? "Tagged device"
-                : n.user.displayName || n.user.name || "—",
+            button(deviceName(n), "device-link", (e) =>
+              showDevice(n, e?.currentTarget || e?.target),
             ),
             el(
               "div",
-              { class: "owner-email" },
-              n.tags?.length ? "Managed by policy" : n.user.email || "",
+              { class: "secondary-text" },
+              devicePlatform(n),
             ),
+            badges(n, isExpired),
           ),
-          el("td", {}, status(n)),
-          el("td", {}, actions(n)),
         ),
-      );
+      ),
+      el(
+        "td",
+        {},
+        (n.ipAddresses || []).length
+          ? button(
+              [
+                el("span", { class: "mono" }, n.ipAddresses[0]),
+                el(
+                  "span",
+                  { class: "copy-mark", "aria-hidden": "true" },
+                  "⧉",
+                ),
+              ],
+              "copy-ip",
+              () => copy(n.ipAddresses[0]),
+            )
+          : "—",
+        el("div", { class: "secondary-text mono" }, n.version || ""),
+      ),
+      el(
+        "td",
+        { class: "owner-col" },
+        el(
+          "div",
+          { class: "owner" },
+          n.tags?.length
+            ? "Tagged device"
+            : n.user?.displayName || n.user?.name || "—",
+        ),
+        el(
+          "div",
+          { class: "owner-email" },
+          n.tags?.length ? "Managed by policy" : n.user?.email || "",
+        ),
+      ),
+      el("td", {}, status(n, isExpired)),
+      el("td", {}, actions(n)),
+    );
+    return {
+      id: n.id,
+      ownerId: n.user?.id,
+      online: isOnline,
+      expired: isExpired,
+      haystack,
+      row,
+      checkbox: cb,
+    };
+  });
+  const connectedBadge = el(
+    "span",
+    { class: "connected" },
+    el("span", { class: "dot" }),
+    `${connectedCount} connected`,
+  );
+  const body = el("tbody");
+  const table = el(
+    "table",
+    {},
+    el(
+      "thead",
+      {},
+      el(
+        "tr",
+        {},
+        data.writes ? el("th", { class: "select-col" }, selectAll) : null,
+        el("th", {}, "Machine"),
+        el("th", {}, "Address"),
+        el("th", { class: "owner-col" }, "Managed by"),
+        el("th", {}, "Last seen"),
+        el("th", {}, ""),
+      ),
+    ),
+    body,
+  );
+  const emptyState = el(
+    "div",
+    { class: "empty" },
+    el(
+      "h2",
+      {},
+      data.nodes.length ? "No matching devices" : "Your network starts here",
+    ),
+    el(
+      "p",
+      {},
+      data.nodes.length
+        ? "Try another search or clear the filters."
+        : "Connect your first device to see it here.",
+    ),
+  );
+  let showingTable = false;
+  const fill = () => {
+    closeActions();
+    const q = query.toLowerCase();
+    const matchedRows = [];
+    visibleItems = [];
+    for (const item of items) {
+      if (
+        (q === "" || item.haystack.includes(q)) &&
+        (owner === "all" || item.ownerId === owner) &&
+        (filter === "all" ||
+          (filter === "online" && item.online && !item.expired) ||
+          (filter === "offline" && !item.online) ||
+          (filter === "expired" && item.expired))
+      ) {
+        matchedRows.push(item.row);
+        visibleItems.push(item);
+      }
     }
-    table.append(body);
-    list.append(table);
+    counts.replaceChildren(
+      `${matchedRows.length} ${matchedRows.length === 1 ? "device" : "devices"}`,
+      connectedBadge,
+    );
+    if (!matchedRows.length) {
+      syncSelection();
+      list.replaceChildren(emptyState);
+      showingTable = false;
+      return;
+    }
+    body.replaceChildren(...matchedRows);
+    if (!showingTable) {
+      list.replaceChildren(table);
+      showingTable = true;
+    }
     syncSelection();
   };
   search.addEventListener("input", () => {
@@ -1248,27 +1282,59 @@ function approvals() {
       value: requestQuery,
     });
     const reviewedList = el("div", { class: "reviewed-requests" });
+    const reviewedEntries = reviewed.map((r) => ({
+      r,
+      searchText: [r.email, r.status, r.reason, r.note, r.reviewer]
+        .join(" ")
+        .toLowerCase(),
+      row: null,
+    }));
+    const emptyState = el(
+      "p",
+      { class: "secondary-text" },
+      "No matching reviewed requests.",
+    );
+    let toggleRow = null,
+      toggleButton = null;
+    const ensureRow = (entry) => {
+      if (!entry.row) {
+        const { r } = entry;
+        entry.row = el(
+          "div",
+          { class: "rule-line" },
+          el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
+          r.status === "approved" && w.writes
+            ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked"))
+            : null,
+        );
+      }
+      return entry.row;
+    };
     const fillReviewed = () => {
       const q = requestQuery.trim().toLowerCase();
-      const filtered = reviewed.filter(r => !q || [r.email, r.status, r.reason, r.note, r.reviewer].join(" ").toLowerCase().includes(q));
+      const filtered = q
+        ? reviewedEntries.filter((entry) => entry.searchText.includes(q))
+        : reviewedEntries;
       const visible = q || showAllRequests ? filtered : filtered.slice(0, 5);
-      reviewedList.replaceChildren();
       if (!visible.length) {
-        reviewedList.append(el("p", { class: "secondary-text" }, "No matching reviewed requests."));
+        reviewedList.replaceChildren(emptyState);
         return;
       }
-      for (const r of visible) {
-        reviewedList.append(el("div", { class: "rule-line" },
-          el("span", {}, r.email + " · " + r.status + " · " + humanDate(r.reviewed_at)),
-          r.status === "approved" && w.writes ? button("Revoke", "secondary", () => reviewCompanyRequest(r, "revoked")) : null));
-      }
+      const nodes = visible.map(ensureRow);
       if (!q && filtered.length > 5) {
-        reviewedList.append(el("div", { class: "reviewed-toggle-row" },
-          button(showAllRequests ? "Show fewer" : `Show all (${filtered.length})`, "secondary", () => {
+        if (!toggleRow) {
+          toggleButton = button("", "secondary", () => {
             showAllRequests = !showAllRequests;
             fillReviewed();
-          })));
+          });
+          toggleRow = el("div", { class: "reviewed-toggle-row" }, toggleButton);
+        }
+        toggleButton.textContent = showAllRequests
+          ? "Show fewer"
+          : `Show all (${filtered.length})`;
+        nodes.push(toggleRow);
       }
+      reviewedList.replaceChildren(...nodes);
     };
     reqSearch.addEventListener("input", () => {
       requestQuery = reqSearch.value;
