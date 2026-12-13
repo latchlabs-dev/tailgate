@@ -1472,6 +1472,145 @@ test("blocked workflow renders drift detail, recovery steps, and last approved p
   assert.equal(h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Load last approved plan"), undefined);
 });
 
+test("device drawer renders Copy DNS name and lifecycle actions according to settings and write mode", async () => {
+  const h = await signedIn();
+  h.run('location.hash = "#machines"; render(); showDevice(data.nodes[0]);');
+  const drawerButtons = () => h.element("drawer").querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(drawerButtons().includes("Copy address"));
+  assert.ok(drawerButtons().includes("Copy DNS name"));
+  assert.ok(drawerButtons().includes("Rename…"));
+  assert.ok(drawerButtons().includes("Expire access…"));
+  assert.ok(drawerButtons().includes("Remove…"));
+
+  // Clicking Rename… in the drawer opens the changeDevice modal.
+  const renameBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Rename…");
+  await renameBtn.dispatch("click");
+  assert.equal(h.element("modal").open, true);
+  assert.match(h.element("modal").textContent, /Rename device/);
+  h.element("modal").close();
+
+  // Without deviceDomain, Copy DNS name is omitted.
+  h.run('data.settings.deviceDomain = ""; showDevice(data.nodes[0]);');
+  assert.ok(drawerButtons().includes("Copy address"));
+  assert.ok(!drawerButtons().includes("Copy DNS name"));
+
+  // In read-only mode, lifecycle buttons are hidden while copy actions remain.
+  h.run('data.writes = false; data.settings.deviceDomain = "private.mesh.example.com"; showDevice(data.nodes[0]);');
+  assert.ok(drawerButtons().includes("Copy address"));
+  assert.ok(drawerButtons().includes("Copy DNS name"));
+  assert.ok(!drawerButtons().includes("Rename…"));
+  assert.ok(!drawerButtons().includes("Expire access…"));
+  assert.ok(!drawerButtons().includes("Remove…"));
+});
+
+test("machines table selection, bulk bar, filter clearing, and partial failure reporting", async () => {
+  const h = await signedIn();
+  const multiNodes = [
+    { id: "1", name: "alpha", givenName: "alpha", ipAddresses: ["100.64.0.2"], online: true, user: { id: "1", email: "alice@example.com" }, tags: [], approvedRoutes: [] },
+    { id: "2", name: "beta", givenName: "beta", ipAddresses: ["100.64.0.3"], online: false, user: { id: "1", email: "alice@example.com" }, tags: [], approvedRoutes: [] },
+  ];
+  h.run(`data.nodes = ${JSON.stringify(multiNodes)}; location.hash = "#machines"; render();`);
+
+  const bulkBar = () => h.element("main").querySelector(".bulk-bar");
+  const checkboxes = () => h.element("main").querySelectorAll(".select-col input");
+  assert.equal(bulkBar().hidden, true);
+  assert.equal(checkboxes().length, 3, "select-all plus 2 row checkboxes");
+
+  // Select first row -> indeterminate select-all and bulk bar visible with 1 selected.
+  const [selectAll, cb1, cb2] = checkboxes();
+  cb1.checked = true;
+  await cb1.dispatch("change");
+  assert.equal(bulkBar().hidden, false);
+  assert.match(bulkBar().textContent, /1 selected/);
+  assert.equal(selectAll.checked, false);
+  assert.equal(selectAll.indeterminate, true);
+
+  // Single-device bulk selection requires typing the exact device name.
+  const singleRemoveBtn = bulkBar().querySelectorAll("button").find((b) => b.textContent === "Remove selected");
+  await singleRemoveBtn.dispatch("click");
+  assert.equal(h.element("modal").open, true);
+  assert.match(h.element("modal").textContent, /Type alpha to confirm/);
+  const singleConfirmBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Remove selected");
+  h.document.querySelector("#bulk-device-change").value = "remove 1";
+  await singleConfirmBtn.dispatch("click");
+  assert.equal(h.requests.length, 0, "1-device bulk rejects count phrase");
+  assert.match(h.element("modal").textContent, /Type "alpha" to confirm/);
+  h.element("modal").close();
+
+  // Changing filter clears stale selection.
+  const search = h.element("main").querySelector('input[type="search"]');
+  search.value = "alpha";
+  await search.dispatch("input");
+  assert.equal(bulkBar().hidden, true);
+  search.value = "";
+  await search.dispatch("input");
+
+  // Select all visible devices.
+  const allCb = checkboxes()[0];
+  allCb.checked = true;
+  await allCb.dispatch("change");
+  assert.equal(bulkBar().hidden, false);
+  assert.match(bulkBar().textContent, /2 selected/);
+
+  // Open Remove selected modal and verify typed phrase guard.
+  const removeBtn = bulkBar().querySelectorAll("button").find((b) => b.textContent === "Remove selected");
+  await removeBtn.dispatch("click");
+  assert.equal(h.element("modal").open, true);
+  assert.match(h.element("modal").textContent, /alpha/);
+  assert.match(h.element("modal").textContent, /beta/);
+
+  const confirmBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Remove selected");
+  h.document.querySelector("#bulk-device-change").value = "wrong phrase";
+  await confirmBtn.dispatch("click");
+  assert.equal(h.requests.length, 0, "mismatched phrase does not send request");
+  assert.match(h.element("modal").textContent, /Type "remove 2" to confirm/);
+
+  // Submit with exact phrase and simulate partial failure.
+  h.document.querySelector("#bulk-device-change").value = "remove 2";
+  const pending = confirmBtn.dispatch("click");
+  const req = h.take("/api/machines/bulk");
+  assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
+  assert.deepEqual(JSON.parse(req.options.body), {
+    action: "delete",
+    confirmation: "remove 2",
+    devices: [{ id: "1", name: "alpha" }, { id: "2", name: "beta" }],
+  });
+  req.reply({
+    succeeded: [{ id: "1", name: "alpha" }],
+    failed: [{ id: "2", name: "beta", error: "Headscale rejected the request (500)" }],
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, nodes: [multiNodes[1]] });
+  await pending;
+
+  assert.equal(h.element("modal").open, true, "dialog stays open on partial failure");
+  assert.match(h.element("modal").textContent, /1 of 2 devices updated/);
+  assert.match(h.element("modal").textContent, /beta: Headscale rejected the request \(500\)/);
+  h.element("modal").close();
+
+  // Full-success bulk action closes overlays via closeOverlaysForRefresh and falls back focus to #main.
+  const remainingCb = checkboxes()[1];
+  remainingCb.checked = true;
+  await remainingCb.dispatch("change");
+  const expireBtn = bulkBar().querySelectorAll("button").find((b) => b.textContent === "Expire selected");
+  expireBtn.focus();
+  await expireBtn.dispatch("click");
+  h.document.querySelector("#bulk-device-change").value = "beta";
+  const expireConfirm = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Expire selected");
+  const expirePending = expireConfirm.dispatch("click");
+  h.take("/api/machines/bulk").reply({ succeeded: [{ id: "2", name: "beta" }], failed: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, nodes: [multiNodes[1]] });
+  await expirePending;
+  assert.equal(h.element("modal").open, false);
+  assert.equal(h.document.activeElement, h.element("main"));
+
+  // Read-only mode hides checkboxes and bulk bar completely.
+  h.run('data.writes = false; render();');
+  assert.equal(h.element("main").querySelector(".bulk-bar"), null);
+  assert.equal(h.element("main").querySelectorAll(".select-col").length, 0);
+});
+
 test("shared onboarding module detects OS with macOS fallback and wires admin addDevice modal", async () => {
   assert.ok(html.indexOf('/onboarding.js') < html.indexOf('/app.js'), "index.html loads onboarding.js before app.js");
   assert.ok(memberHtml.indexOf('/onboarding.js') < memberHtml.indexOf('/member.js'), "member.html loads onboarding.js before member.js");
@@ -1829,20 +1968,30 @@ test("liveStatus() debounces input updates, announces immediately on change, and
 test("machines(), users(), and dns() tables render scope='col' and non-empty headers", async () => {
   const h = await signedIn();
 
-  // Machines table
+  // Machines table (write mode: includes leading select-col)
   h.run('location.hash = "#machines"; render();');
   const machineHeaders = h.element("main").querySelectorAll("table thead th");
-  assert.equal(machineHeaders.length, 5);
+  assert.equal(machineHeaders.length, 6);
   assert.deepEqual(
     machineHeaders.map((th) => th.textContent.replace(/[↑↓⇅]/g, "").trim()),
-    ["Machine", "Address", "Managed by", "Last seen", "Actions"],
+    ["Select", "Machine", "Address", "Managed by", "Last seen", "Actions"],
   );
   for (const th of machineHeaders) {
     assert.equal(th.attributes.get("scope"), "col");
   }
-  const actionsSr = machineHeaders[4].querySelector("span.sr-only");
+  const actionsSr = machineHeaders[5].querySelector("span.sr-only");
   assert.ok(actionsSr);
   assert.equal(actionsSr.textContent, "Actions");
+
+  // Machines table (read-only mode: 5 columns without select-col)
+  h.run('data.writes = false; render();');
+  const readOnlyMachineHeaders = h.element("main").querySelectorAll("table thead th");
+  assert.equal(readOnlyMachineHeaders.length, 5);
+  assert.deepEqual(
+    readOnlyMachineHeaders.map((th) => th.textContent.replace(/[↑↓⇅]/g, "").trim()),
+    ["Machine", "Address", "Managed by", "Last seen", "Actions"],
+  );
+  h.run('data.writes = true;');
 
   // Users table (workflow mode: 5 columns)
   h.run(`data.workflow = ${JSON.stringify(directoryFixture)}; location.hash = "#users"; render();`);

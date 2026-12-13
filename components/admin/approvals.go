@@ -1116,20 +1116,41 @@ func withoutDevice(p accessPlan, id string) accessPlan {
 	return p
 }
 func (a *app) withdrawDevice(ctx context.Context, id string) error {
+	return a.withdrawDevices(ctx, []string{id})
+}
+func (a *app) withdrawDevices(ctx context.Context, ids []string) error {
 	w := a.workflow
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
 	bounded, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	return a.withdrawDeviceLocked(bounded, id, "private administrator")
+	return a.withdrawDevicesLocked(bounded, ids, "private administrator")
 }
 func (a *app) withdrawDeviceLocked(ctx context.Context, id, who string) error {
+	return a.withdrawDevicesLocked(ctx, []string{id}, who)
+}
+func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who string) error {
 	w := a.workflow
-	if !idPattern.MatchString(id) {
-		return errors.New("invalid device")
+	var unique []string
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if !idPattern.MatchString(id) {
+			return errors.New("invalid device")
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
 	}
 	w.mu.RLock()
-	if !slices.Contains(w.state.Plan.Devices, id) {
+	var targets []string
+	for _, id := range unique {
+		if slices.Contains(w.state.Plan.Devices, id) {
+			targets = append(targets, id)
+		}
+	}
+	if len(targets) == 0 {
 		w.mu.RUnlock()
 		return nil
 	}
@@ -1142,14 +1163,18 @@ func (a *app) withdrawDeviceLocked(ctx context.Context, id, who string) error {
 		return err
 	}
 	w.mu.Lock()
-	plan := withoutDevice(w.state.Plan, id)
+	plan := w.state.Plan
+	for _, id := range targets {
+		plan = withoutDevice(plan, id)
+	}
 	p, err := w.compileAccess(plan)
 	if err != nil {
 		w.mu.Unlock()
 		return err
 	}
-	w.state.Pending = "revoke:" + id
-	w.record(who, "revocation started", id)
+	joined := strings.Join(targets, ",")
+	w.state.Pending = "revoke:" + joined
+	w.record(who, "revocation started", joined)
 	if err = w.store.write(w.state); err != nil {
 		w.mu.Unlock()
 		return err
@@ -1162,14 +1187,16 @@ func (a *app) withdrawDeviceLocked(ctx context.Context, id, who string) error {
 	w.state.Plan = plan
 	w.state.PolicyHash, _ = canonicalPolicy(p)
 	w.state.Pending = ""
-	if receipt, ok := w.state.Receipts[id]; ok {
-		if w.state.AutoExcluded == nil {
-			w.state.AutoExcluded = map[string]string{}
+	for _, id := range targets {
+		if receipt, ok := w.state.Receipts[id]; ok {
+			if w.state.AutoExcluded == nil {
+				w.state.AutoExcluded = map[string]string{}
+			}
+			w.state.AutoExcluded[id] = receipt.Fingerprint
 		}
-		w.state.AutoExcluded[id] = receipt.Fingerprint
 	}
 	w.state.Revision++
-	w.record(who, "revoked", id)
+	w.record(who, "revoked", joined)
 	err = w.store.write(w.state)
 	w.mu.Unlock()
 	if err != nil {
