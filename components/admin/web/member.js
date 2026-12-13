@@ -1,7 +1,7 @@
 "use strict";
 const headerHost = document.querySelector("#member-header");
 const main = document.querySelector("#member-main");
-let csrf = "", publicSite = "", epoch = 0, refreshID = 0, timer, signedIn = false;
+let csrf = "", publicSite = "", epoch = 0, refreshID = 0, timer, toastTimer, signedIn = false;
 let lastData = null;
 let editingRequestId = null;
 let confirmingDeviceId = null;
@@ -13,23 +13,49 @@ const el = (tag, attrs = {}, ...children) => {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
     if (value == null) continue;
-    if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
     else if (key === "disabled" || key === "required") { if (value) node.setAttribute(key, ""); }
     else node.setAttribute(key, value);
   }
-  for (const child of children.flat()) if (child != null) node.append(child instanceof Node ? child : String(child));
+  for (const child of children.flat()) if (child != null) node.append(child instanceof Node ? child : document.createTextNode(String(child)));
   return node;
 };
 const button = (label, cls, action, attrs = {}) => el("button", {type: "button", class: cls, onclick: action, ...attrs}, label);
 const brand = () => el("div", {class: "brand login-brand"}, el("img", {src: "/favicon.svg", alt: "", width: "32", height: "32"}), "tailgate");
 const info = () => publicSite ? el("nav", {class: "information-links", "aria-label": "Tailgate information"}, ...[["Home", "/"], ["Privacy", "/privacy"], ["Terms", "/terms"], ["Support", "/support"]].map(([label, path]) => el("a", {href: publicSite + path}, label))) : null;
-
 const shell = (...children) => {
   headerHost.replaceChildren();
   main.className = "wrap login-shell";
   main.replaceChildren(el("section", {class: "login member-panel"}, brand(), ...children, info()));
 };
 
+function hideToast() {
+  clearTimeout(toastTimer);
+  const notice = document.querySelector("#toast");
+  if (!notice) return;
+  if (typeof notice.hidePopover === "function") {
+    try {
+      if (notice.matches?.(":popover-open")) notice.hidePopover();
+    } catch {}
+  }
+  notice.hidden = true;
+}
+
+function showToast(message) {
+  const notice = document.querySelector("#toast");
+  if (!notice) return;
+  notice.textContent = message;
+  notice.hidden = false;
+  if (typeof notice.showPopover === "function") {
+    try {
+      if (notice.matches?.(":popover-open")) notice.hidePopover();
+      notice.showPopover();
+    } catch {}
+  }
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(hideToast, 3000);
+}
 class StaleRequest extends Error {}
 
 async function api(path, payload, logout = false) {
@@ -46,7 +72,9 @@ async function api(path, payload, logout = false) {
     const result = await response.json();
     if (!logout && generation !== epoch) throw new StaleRequest();
     if (response.status === 401) {
-      signedIn = false; csrf = ""; epoch++; clearTimeout(timer);
+      signedIn = false; csrf = ""; epoch++; clearTimeout(timer); hideToast();
+      const notice = document.querySelector("#toast");
+      if (notice) notice.textContent = "";
       editingRequestId = null; confirmingDeviceId = null; closeDrawer();
       for (const request of pending) request.abort();
       pending.clear(); showLogin(); throw new StaleRequest();
@@ -108,7 +136,9 @@ function showLogin() {
 
 async function signout() {
   const token = csrf;
-  signedIn = false; epoch++; clearTimeout(timer);
+  signedIn = false; epoch++; clearTimeout(timer); hideToast();
+  const notice = document.querySelector("#toast");
+  if (notice) notice.textContent = "";
   editingRequestId = null; confirmingDeviceId = null; closeDrawer();
   for (const request of pending) request.abort();
   pending.clear(); csrf = token;
@@ -116,20 +146,19 @@ async function signout() {
   try { await api("/api/logout", {}, true); csrf = ""; showLogin(); }
   catch { shell(el("h1", {}, "Sign-out could not be completed"), el("p", {role: "alert"}, "Try again to end your session."), button("Retry sign out", "secondary", signout)); }
 }
-
 function openSetupDrawer(data) {
   closeDrawer();
   const body = [];
   if (data.controlURL) {
+    const onboarding = TailgateOnboarding.renderOnboardingPanel({
+      controlURL: data.controlURL,
+      onStatus: showToast,
+    });
     body.push(
       el("p", {}, "Install Tailscale on your work device and connect it to the company control server. Repeat these steps on each device you want to use."),
       el("ol", {class: "member-steps"},
         el("li", {}, el("strong", {}, "Install and open Tailscale."), el("p", {}, el("a", {href: "https://tailscale.com/download", target: "_blank", rel: "noopener noreferrer"}, "Download Tailscale"), " on your work device. If it's already installed, open it and continue.")),
-        el("li", {}, el("strong", {}, "Choose the company server."), el("p", {}, "Use the custom control server option in Tailscale and enter this address:"), el("code", {class: "member-code-block"}, data.controlURL),
-          el("p", {}, "On macOS with an existing account: open Tailscale → Settings → Accounts, then the down arrow at the bottom left. Enter the address above and choose Add account."),
-          el("p", {}, "Setting up a Mac for the first time? Open Tailscale, then paste this command into Terminal and press Return:"),
-          el("code", {class: "member-code-block"}, "/Applications/Tailscale.app/Contents/MacOS/Tailscale login --login-server=" + data.controlURL),
-          el("p", {}, el("a", {href: "https://tailscale.com/docs/how-to/set-up-custom-control-server", target: "_blank", rel: "noopener noreferrer"}, "Windows, Linux, iPhone and Android setup instructions"), " — choose your device on that page and use the server address above.")),
+        el("li", {}, el("strong", {}, "Choose the company server."), onboarding),
         el("li", {}, el("strong", {}, "Sign in with your company Google account."), el("p", {}, "Follow the sign-in link opened or shown by Tailscale. In the browser, choose ", el("strong", {}, data.email), ". If Google selects a personal account, choose Use another account. Finish the browser confirmation and any device or VPN permission prompts.")),
         el("li", {}, el("strong", {}, "Check your device, then open your work tools."), el("p", {}, "Return to this page and select Check device status. Once your device shows Approved, keep Tailscale connected and open the service link provided by your administrator."))),
       el("p", {class: "member-help-note"}, "Device missing? Check that Tailscale is using the company server above and the same Google account shown on this page.")
