@@ -315,6 +315,9 @@ function closeActions(details) {
     if (d !== details) d.open = false;
   });
 }
+function canEditRoutes() {
+  return Boolean(data?.writes && (!data.workflow || data.workflow.writes));
+}
 function actions(n) {
   const summary = el("summary", { "aria-label": "Actions for " + deviceName(n) }, "⋯");
   const details = el("details", { class: "row-action" }, summary);
@@ -334,13 +337,15 @@ function actions(n) {
       showDevice(n, summary);
     }),
   );
-  if (data.writes) {
+  if (canEditRoutes()) {
     menu.append(
       button("Edit route settings…", "", () => {
         details.open = false;
         showDevice(n, summary, { focusRoutes: true });
       }),
     );
+  }
+  if (data.writes) {
     for (const [title, action] of [
       ["Rename…", "rename"],
       ["Expire access…", "expire"],
@@ -387,7 +392,7 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
   const approvedSet = new Set(approvedRoutes(n));
   const exitRoutes = ["0.0.0.0/0", "::/0"].filter((r) => allRoutes.includes(r));
   const subnets = allRoutes.filter((r) => !isDefaultRoute(r));
-  const canEdit = Boolean(data.writes);
+  const canEdit = canEditRoutes();
   let exitEnabled = exitRoutes.some((r) => approvedSet.has(r));
   const selectedSubnets = new Set(subnets.filter((r) => approvedSet.has(r)));
   const routeError = el("div", { class: "login-error", role: "alert" });

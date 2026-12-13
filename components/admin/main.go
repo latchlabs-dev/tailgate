@@ -412,7 +412,7 @@ func (a *app) handler() http.Handler {
 				return
 			}
 			if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/machines/") {
-				a.machine(w, r)
+				a.machine(w, r, s)
 				return
 			}
 			fail(w, 404, "Unknown action")
@@ -670,7 +670,7 @@ var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 var publicSiteDomain = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 var namePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
-func (a *app) machine(w http.ResponseWriter, r *http.Request) {
+func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	if !a.o.demo && !a.o.writes {
 		fail(w, 403, "Device changes are disabled")
 		return
@@ -682,7 +682,7 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request) {
 	}
 	id, action := parts[0], parts[1]
 	if action == "routes" {
-		a.machineRoutes(w, r, id)
+		a.machineRoutes(w, r, s, id)
 		return
 	}
 	if action != "rename" && action != "expire" && action != "delete" {
@@ -809,7 +809,11 @@ func validateRoutes(submitted, available, approved []string) ([]string, error) {
 	return clean, nil
 }
 
-func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, id string) {
+func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, id string) {
+	if !a.o.demo && a.workflow != nil && !a.o.accessWrites {
+		fail(w, 403, "Access changes are disabled")
+		return
+	}
 	var in struct {
 		Routes []string `json:"routes"`
 	}
@@ -860,6 +864,23 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, id string) {
 			log.Printf("device_action action=routes id=%s routes=%d result=error demo=false", id, len(clean))
 			fail(w, 502, e.Error())
 			return
+		}
+		if a.workflow != nil {
+			a.workflow.mu.Lock()
+			before, _ := json.Marshal(a.workflow.state)
+			actionDesc := fmt.Sprintf("updated routes for device %s (%d approved)", id, len(clean))
+			if len(clean) == 0 {
+				actionDesc = fmt.Sprintf("cleared routes for device %s", id)
+			}
+			a.workflow.record(actor(s), actionDesc, "")
+			if err := a.workflow.store.write(a.workflow.state); err != nil {
+				_ = json.Unmarshal(before, &a.workflow.state)
+				a.workflow.mu.Unlock()
+				log.Printf("device_action action=routes id=%s routes=%d result=audit_error demo=false", id, len(clean))
+				fail(w, 500, "Routes updated, but durable audit entry could not be saved")
+				return
+			}
+			a.workflow.mu.Unlock()
 		}
 	}
 	log.Printf("device_action action=routes id=%s routes=%d result=success demo=%t", id, len(clean), a.o.demo)

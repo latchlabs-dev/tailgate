@@ -1159,3 +1159,38 @@ test("read-only mode hides Edit route settings and disables route controls; work
   assert.equal(saveBtn, undefined);
   assert.match(h.element("drawer").textContent, /governed by Access controls/);
 });
+
+test("workflow mode requires workflow.writes to edit route settings even when device writes are enabled", async () => {
+  const h = await signedIn();
+  const workflowReadOnly = {
+    ...JSON.parse(JSON.stringify(routesSnapshot)),
+    writes: true,
+    workflow: { ...workflowFixture, writes: false },
+  };
+  h.run(`data = ${JSON.stringify(workflowReadOnly)}; location.hash = '#machines'; render();`);
+  const menuLabels = h.element("main").querySelectorAll(".menu button").map((b) => b.textContent);
+  assert.equal(menuLabels.includes("Edit route settings…"), false);
+  assert.equal(menuLabels.includes("Rename…"), true);
+
+  h.run("showDevice(data.nodes[1]);");
+  assert.equal(h.element("drawer").querySelector('[role="switch"]').disabled, true);
+  assert.equal(
+    h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Save route settings"),
+    undefined,
+  );
+
+  const workflowWritable = {
+    ...JSON.parse(JSON.stringify(routesSnapshot)),
+    writes: true,
+    workflow: { ...workflowFixture, writes: true },
+  };
+  h.run(`data = ${JSON.stringify(workflowWritable)}; location.hash = '#machines'; render();`);
+  const writableLabels = h.element("main").querySelectorAll(".menu button").map((b) => b.textContent);
+  assert.equal(writableLabels.includes("Edit route settings…"), true);
+  h.run("showDevice(data.nodes[1]);");
+  assert.equal(h.element("drawer").querySelector('[role="switch"]').disabled, false);
+  assert.ok(
+    h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Save route settings"),
+  );
+});
+

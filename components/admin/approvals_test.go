@@ -124,6 +124,21 @@ func (f *approvalFixture) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(404)
+	case strings.HasSuffix(r.URL.Path, "/approve_routes") && r.Method == "POST":
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node/"), "/approve_routes")
+		var input struct {
+			Routes []string `json:"routes"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&input)
+		for i, n := range f.nodes {
+			if n.ID == id {
+				f.nodes[i].Routes = append([]string{}, input.Routes...)
+				f.mutations = append(f.mutations, "routes:"+id)
+				respond(w, 200, map[string]any{"node": f.nodes[i]})
+				return
+			}
+		}
+		w.WriteHeader(404)
 	case strings.HasPrefix(r.URL.Path, "/api/v1/node/") && r.Method == "GET":
 		id := strings.TrimPrefix(r.URL.Path, "/api/v1/node/")
 		for _, n := range f.nodes {
@@ -564,3 +579,69 @@ func TestWorkflowSnapshotEmptyCollectionsAreArraysWithoutChangingLedger(t *testi
 		}
 	}
 }
+
+func TestAvailableRoutesIgnoredByInventoryDigest(t *testing.T) {
+	f := newApprovalFixture(t)
+	beforeDigest := inventoryDigest(f.nodes)
+	id := f.propose(t, fixturePlan())
+	if id == "" {
+		t.Fatal("expected proposal id")
+	}
+	f.mu.Lock()
+	f.nodes[0].AvailableRoutes = []string{"0.0.0.0/0", "::/0", "10.50.0.0/16"}
+	afterDigest := inventoryDigest(f.nodes)
+	f.mu.Unlock()
+	if beforeDigest != afterDigest {
+		t.Fatalf("inventoryDigest changed when AvailableRoutes changed: %s != %s", beforeDigest, afterDigest)
+	}
+	if w := f.request("approve", map[string]string{"id": id}); w.Code != 200 {
+		t.Fatalf("pending proposal should not be cancelled by newly advertised routes: status %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestRouteApprovalWorkflowGateAndAudit(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.mu.Lock()
+	f.nodes[0].AvailableRoutes = []string{"0.0.0.0/0", "::/0", "10.20.0.0/16"}
+	f.mu.Unlock()
+
+	// Workflow mode with accessWrites=false must reject route approval even when device writes=true.
+	f.a.o.writes = true
+	f.a.o.accessWrites = false
+	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 || !strings.Contains(w.Body.String(), "Access changes are disabled") {
+		t.Fatalf("route approval without accessWrites: status %d body %s", w.Code, w.Body.String())
+	}
+	if len(f.mutations) != 0 || len(f.a.workflow.state.Audit) != 0 {
+		t.Fatalf("blocked route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.workflow.state.Audit)
+	}
+
+	// Enabling accessWrites allows route approval and records a durable audit entry.
+	f.a.o.accessWrites = true
+	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("route approval with accessWrites: status %d body %s", w.Code, w.Body.String())
+	}
+	if len(f.a.workflow.state.Audit) != 1 {
+		t.Fatalf("expected 1 audit entry, got %d", len(f.a.workflow.state.Audit))
+	}
+	entry := f.a.workflow.state.Audit[0]
+	if entry.Actor != "private operator" || entry.Action != "updated routes for device 1 (3 approved)" {
+		t.Fatalf("unexpected audit entry: %+v", entry)
+	}
+	var persisted workflowState
+	raw, err := os.ReadFile(f.ledgerPath)
+	if err != nil || json.Unmarshal(raw, &persisted) != nil {
+		t.Fatalf("failed to read persisted ledger: %v", err)
+	}
+	if len(persisted.Audit) != 1 || persisted.Audit[0].Action != entry.Action {
+		t.Fatalf("audit entry not persisted durably: %+v", persisted.Audit)
+	}
+
+	// Clearing routes records a clear audit entry.
+	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":[]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("clear routes with accessWrites: status %d body %s", w.Code, w.Body.String())
+	}
+	if len(f.a.workflow.state.Audit) != 2 || f.a.workflow.state.Audit[1].Action != "cleared routes for device 1" {
+		t.Fatalf("unexpected clear routes audit: %+v", f.a.workflow.state.Audit)
+	}
+}
+
