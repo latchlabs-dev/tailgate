@@ -38,6 +38,11 @@ let data = null,
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 const pendingRequests = new Set();
+const liveStatusTimers = new Set();
+function clearLiveStatusTimers() {
+  for (const id of liveStatusTimers) clearTimeout(id);
+  liveStatusTimers.clear();
+}
 const el = (tag, attrs = {}, ...children) => {
   const n = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -59,6 +64,85 @@ const closeButton = (label, onClose) =>
     { class: "close", type: "button", "aria-label": label, onclick: onClose },
     el("span", { "aria-hidden": "true" }, "×"),
   );
+const dataTable = (columns, rows = [], attrs = {}) =>
+  el(
+    "table",
+    attrs,
+    el(
+      "thead",
+      {},
+      el(
+        "tr",
+        {},
+        ...columns.map((column) => {
+          const col = typeof column === "string" ? { label: column } : column;
+          const thAttrs = { scope: "col" };
+          const cls = col.class || col.className;
+          if (cls) thAttrs.class = cls;
+          return el(
+            "th",
+            thAttrs,
+            col.srOnly ? el("span", { class: "sr-only" }, col.label) : col.label,
+          );
+        }),
+      ),
+    ),
+    el("tbody", {}, ...rows),
+  );
+const liveStatus = ({ className = "", srOnly = false, debounceMs = 250 } = {}) => {
+  const cls = srOnly ? (className ? `${className} sr-only` : "sr-only") : className;
+  const attrs = {
+    role: "status",
+    "aria-live": "polite",
+    "aria-atomic": "true",
+  };
+  if (cls) attrs.class = cls;
+  const visual = srOnly ? null : el("span", { "aria-hidden": "true" });
+  const live = srOnly ? null : el("span", { class: "sr-only" });
+  const element = srOnly ? el("div", attrs) : el("div", attrs, visual, live);
+  const target = srOnly ? element : live;
+  let pendingTimer = null;
+  const cancel = () => {
+    if (pendingTimer !== null) {
+      clearTimeout(pendingTimer);
+      liveStatusTimers.delete(pendingTimer);
+      pendingTimer = null;
+    }
+  };
+  const announce = (text, { debounce = false } = {}) => {
+    cancel();
+    const message = String(text ?? "");
+    if (!debounce || debounceMs <= 0) {
+      target.textContent = message;
+      return;
+    }
+    const epoch = authEpoch;
+    pendingTimer = setTimeout(() => {
+      liveStatusTimers.delete(pendingTimer);
+      pendingTimer = null;
+      if (epoch !== authEpoch) return;
+      target.textContent = message;
+    }, debounceMs);
+    liveStatusTimers.add(pendingTimer);
+  };
+  const update = (
+    visualNodes,
+    liveText,
+    { announce: shouldAnnounce = true, debounce = false } = {},
+  ) => {
+    if (visual) {
+      const nodes = Array.isArray(visualNodes) ? visualNodes : [visualNodes];
+      visual.replaceChildren(...nodes);
+    }
+    if (!shouldAnnounce) {
+      cancel();
+      if (!srOnly) target.textContent = String(liveText ?? "");
+      return;
+    }
+    announce(liveText, { debounce });
+  };
+  return { element, announce, update, cancel };
+};
 const humanDateFormat = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "short",
@@ -225,6 +309,7 @@ function clearProtectedState() {
   lastRefreshFailed = false;
   for (const controller of pendingRequests) controller.abort();
   pendingRequests.clear();
+  clearLiveStatusTimers();
   data = null;
   csrf = "";
   query = "";
@@ -1176,8 +1261,13 @@ function addDevice() {
   }
   const command = el("code", { class: "code" }),
     hint = el("p", {}),
-    tabs = el("div", { class: "platforms" });
-  const select = (platform) => {
+    tabs = el("div", {
+      class: "platforms",
+      role: "group",
+      "aria-label": "Platform",
+    }),
+    platformStatus = liveStatus({ srOnly: true });
+  const select = (platform, announce = true) => {
     tabs
       .querySelectorAll("button")
       .forEach((b) =>
@@ -1189,10 +1279,12 @@ function addDevice() {
         : "tailscale") +
       " login --login-server=" +
       data.settings.controlURL;
-    hint.textContent =
+    const hintText =
       platform === "macOS"
         ? "Run this command with the standard Tailscale app open."
         : "Install the standard Tailscale client, then run this command.";
+    hint.textContent = hintText;
+    if (announce) platformStatus.announce(`${platform} selected. ${hintText}`);
   };
   for (const p of ["macOS", "Windows", "Linux"])
     tabs.append(
@@ -1202,13 +1294,13 @@ function addDevice() {
           class: "secondary",
           type: "button",
           "data-platform": p,
-          onclick: () => select(p),
+          onclick: () => select(p, true),
         },
         el("span", { class: "platform-check", "aria-hidden": "true" }, "✓"),
         p,
       ),
     );
-  select("macOS");
+  select("macOS", false);
   showDialog(
     "Connect a device",
     el(
@@ -1217,6 +1309,7 @@ function addDevice() {
       "Keep the standard Tailscale client. Sign in to this network through its configured identity provider.",
     ),
     tabs,
+    platformStatus.element,
     hint,
     command,
     el(
@@ -1329,11 +1422,11 @@ function machines() {
     ownerSelect.value = "all";
     osSelect.value = "all";
     if (approvalSelect) approvalSelect.value = "all";
-    fill();
+    fill({ announce: true, debounce: false });
     search.focus();
   };
   const clearBtn = button("Clear filters", "secondary clear-filters", resetFilters);
-  const counts = el("div", { class: "counts" }),
+  const counts = liveStatus({ className: "counts" }),
     list = el("div", { class: "table-scroll" });
   const columns = [
     { key: "name", label: "Machine" },
@@ -1433,46 +1526,46 @@ function machines() {
       row,
     };
   });
+  const connectedText = `${connectedCount} connected`;
   const connectedBadge = el(
     "span",
     { class: "connected" },
     el("span", { class: "dot" }),
-    `${connectedCount} connected`,
+    connectedText,
   );
   const headerControls = new Map();
-  const headerCells = columns.map((col) => {
-    const indicator = el("span", {
-      class: "sort-indicator",
-      "aria-hidden": "true",
-    });
-    const sortBtn = el(
-      "button",
-      {
-        type: "button",
-        class: "sort-btn",
-        "data-sort": col.key,
-        onclick: () => {
-          if (sortBy === col.key) sortDir = sortDir === "asc" ? "desc" : "asc";
-          else {
-            sortBy = col.key;
-            sortDir = "asc";
-          }
-          fill(col.key);
+  const table = dataTable([
+    ...columns.map((col) => {
+      const indicator = el("span", {
+        class: "sort-indicator",
+        "aria-hidden": "true",
+      });
+      const sortBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "sort-btn",
+          "data-sort": col.key,
+          onclick: () => {
+            if (sortBy === col.key) sortDir = sortDir === "asc" ? "desc" : "asc";
+            else {
+              sortBy = col.key;
+              sortDir = "asc";
+            }
+            fill({ focusSortKey: col.key });
+          },
         },
-      },
-      col.label,
-      indicator,
-    );
-    const th = el(
-      "th",
-      {
-        scope: "col",
-        ...(col.cls ? { class: col.cls } : {}),
-      },
-      sortBtn,
-    );
-    headerControls.set(col.key, { th, sortBtn, indicator });
-    return th;
+        col.label,
+        indicator,
+      );
+      headerControls.set(col.key, { sortBtn, indicator });
+      return { label: sortBtn, ...(col.cls ? { class: col.cls } : {}) };
+    }),
+    { label: "Actions", srOnly: true },
+  ]);
+  const headerThs = table.querySelectorAll("thead th");
+  columns.forEach((col, index) => {
+    headerControls.get(col.key).th = headerThs[index];
   });
   const updateSortHeaders = () => {
     for (const [key, ctrl] of headerControls) {
@@ -1489,19 +1582,13 @@ function machines() {
         : "⇅";
     }
   };
-  const body = el("tbody");
-  const table = el(
-    "table",
-    {},
-    el("thead", {}, el("tr", {}, ...headerCells, el("th", { scope: "col" }, ""))),
-    body,
-  );
+  const body = table.querySelector("tbody");
   const emptyTitle = el("h2", {}, "No matching devices");
   const emptyText = el("p", {}, "Try another search or clear the filters.");
   const emptyResetBtn = button("Clear filters", "secondary empty-reset", resetFilters);
   const emptyState = el("div", { class: "empty" }, emptyTitle, emptyText);
   let showingTable = false;
-  const fill = (focusSortKey = null) => {
+  const fill = ({ announce = false, debounce = false, focusSortKey = null } = {}) => {
     closeActions();
     const parsed = parseMachineQuery(query);
     const matched = [];
@@ -1530,9 +1617,11 @@ function machines() {
     }
     const activeFilters = hasActiveFilters();
     clearBtn.hidden = !activeFilters;
-    counts.replaceChildren(
-      `${matched.length} ${matched.length === 1 ? "device" : "devices"}`,
-      connectedBadge,
+    const deviceCount = `${matched.length} ${matched.length === 1 ? "device" : "devices"}`;
+    counts.update(
+      [deviceCount, connectedBadge],
+      `${deviceCount}, ${connectedText}`,
+      { announce, debounce },
     );
     if (!matched.length) {
       emptyState.replaceChildren(
@@ -1555,26 +1644,26 @@ function machines() {
   };
   search.addEventListener("input", () => {
     query = search.value;
-    fill();
+    fill({ announce: true, debounce: true });
   });
   state.addEventListener("change", () => {
     filter = state.value;
-    fill();
+    fill({ announce: true, debounce: false });
   });
   ownerSelect.addEventListener("change", () => {
     owner = ownerSelect.value;
-    fill();
+    fill({ announce: true, debounce: false });
   });
   osSelect.addEventListener("change", () => {
     osFilter = osSelect.value;
-    fill();
+    fill({ announce: true, debounce: false });
   });
   if (approvalSelect)
     approvalSelect.addEventListener("change", () => {
       approvalFilter = approvalSelect.value;
-      fill();
+      fill({ announce: true, debounce: false });
     });
-  fill();
+  fill({ announce: false });
   section.append(
     el(
       "div",
@@ -1591,7 +1680,7 @@ function machines() {
       approvalSelect,
       clearBtn,
     ),
-    counts,
+    counts.element,
     list,
     el(
       "div",
@@ -1709,9 +1798,9 @@ function users() {
       statusSelect.append(el("option", { value: v }, t));
     statusSelect.value = userStatus;
   }
-  const counts = el("div", { class: "counts" }),
+  const counts = liveStatus({ className: "counts" }),
     list = el("div", { class: "table-scroll" });
-  const fill = () => {
+  const fill = ({ announce = false, debounce = false } = {}) => {
     const q = userQuery.trim().toLowerCase();
     const matching = normalized.filter(u => {
       const hay = [personName(u), u.email, ...(u.services || []).map(s => s.name)].join(" ").toLowerCase();
@@ -1728,47 +1817,47 @@ function users() {
       if (revoked) parts.push(`${revoked} revoked`);
       if (legacy) parts.push(`${legacy} legacy`);
     }
-    counts.textContent = parts.join(" · ");
+    const summary = parts.join(" · ");
+    counts.update([summary], summary, { announce, debounce });
     list.replaceChildren();
     if (!matching.length) {
       list.append(el("div", { class: "empty" }, el("h2", {}, "No matching users"), el("p", {}, "Try another search or clear the filters.")));
       return;
     }
-    const headerRow = workflow
-      ? el("tr", {}, el("th", {}, "User"), el("th", {}, "Status"), el("th", {}, "Devices"), el("th", {}, "Service permissions"), el("th", { class: "actions-col" }, "Actions"))
-      : el("tr", {}, el("th", {}, "User"), el("th", {}, "Devices"), el("th", {}, "Service permissions"));
-    const table = el("table", {}, el("thead", {}, headerRow));
-    const body = el("tbody");
-    for (const u of matching) {
-      const st = workflow ? userAdmissionStatus(u) : null;
-      const svcCount = (u.services || []).length;
-      const row = el("tr", {},
-        el("td", {}, personButton(u), el("div", {class:"secondary-text"}, u.email || "Email not reported")),
-        workflow ? el("td", {}, userStatusBadge(st)) : null,
-        el("td", {}, String((u.device_ids || []).length)),
-        el("td", {}, workflow ? `${svcCount} ${svcCount === 1 ? "service" : "services"}` : "Policy managed separately"),
-        workflow ? el("td", { class: "actions-col" }, canRevokeUser(u) ? button("Revoke", "secondary", () => revokeUser(u), { "data-focus-key": `user-revoke:${u.id || u.request_id}` }) : el("span", { class: "secondary-text" }, "—")) : null);
-      body.append(row);
-    }
-    table.append(body);
+    const columns = workflow
+      ? ["User", "Status", "Devices", "Service permissions", { label: "Actions", class: "actions-col" }]
+      : ["User", "Devices", "Service permissions"];
+    const table = dataTable(
+      columns,
+      matching.map(u => {
+        const st = workflow ? userAdmissionStatus(u) : null;
+        const svcCount = (u.services || []).length;
+        return el("tr", {},
+          el("td", {}, personButton(u), el("div", {class:"secondary-text"}, u.email || "Email not reported")),
+          workflow ? el("td", {}, userStatusBadge(st)) : null,
+          el("td", {}, String((u.device_ids || []).length)),
+          el("td", {}, workflow ? `${svcCount} ${svcCount === 1 ? "service" : "services"}` : "Policy managed separately"),
+          workflow ? el("td", { class: "actions-col" }, canRevokeUser(u) ? button("Revoke", "secondary", () => revokeUser(u), { "data-focus-key": `user-revoke:${u.id || u.request_id}` }) : el("span", { class: "secondary-text" }, "—")) : null);
+      }),
+    );
     list.append(table);
   };
   search.addEventListener("input", () => {
     userQuery = search.value;
-    fill();
+    fill({ announce: true, debounce: true });
   });
   if (statusSelect) {
     statusSelect.addEventListener("change", () => {
       userStatus = statusSelect.value;
-      fill();
+      fill({ announce: true, debounce: false });
     });
   }
-  fill();
+  fill({ announce: false });
   section.append(
     el("div", { class: "toolbar" },
       el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), search),
       statusSelect),
-    counts,
+    counts.element,
     list);
   return section;
 }
@@ -1907,6 +1996,7 @@ function approvals() {
       value: requestQuery,
     });
     const reviewedList = el("div", { class: "reviewed-requests" });
+    const reviewedStatus = liveStatus({ srOnly: true });
     const reviewedEntries = reviewed.map((r) => ({
       r,
       searchText: [r.email, r.status, r.reason, r.note, r.reviewer]
@@ -1937,7 +2027,7 @@ function approvals() {
       }
       return entry.row;
     };
-    const fillReviewed = () => {
+    const fillReviewed = ({ announce = false, debounce = false } = {}) => {
       const q = requestQuery.trim().toLowerCase();
       const filtered = q
         ? reviewedEntries.filter((entry) => entry.searchText.includes(q))
@@ -1956,7 +2046,7 @@ function approvals() {
               "secondary",
               () => {
                 showAllRequests = !showAllRequests;
-                fillReviewed();
+                fillReviewed({ announce: true, debounce: false });
               },
               { "data-focus-key": "reviewed-requests-toggle" },
             );
@@ -1969,13 +2059,27 @@ function approvals() {
         }
         reviewedList.replaceChildren(...nodes);
       });
+      if (announce) {
+        if (!visible.length) {
+          reviewedStatus.announce("No matching reviewed requests.", { debounce });
+        } else {
+          const message = visible.length < filtered.length
+            ? `Showing ${visible.length} of ${filtered.length} reviewed requests.`
+            : `${filtered.length} ${filtered.length === 1 ? "reviewed request" : "reviewed requests"} shown.`;
+          reviewedStatus.announce(message, { debounce });
+        }
+      }
     };
     reqSearch.addEventListener("input", () => {
       requestQuery = reqSearch.value;
-      fillReviewed();
+      fillReviewed({ announce: true, debounce: true });
     });
-    fillReviewed();
-    companyCard.append(el("div", { class: "reviewed-toolbar" }, el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), reqSearch)), reviewedList);
+    fillReviewed({ announce: false });
+    companyCard.append(
+      el("div", { class: "reviewed-toolbar" }, el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), reqSearch)),
+      reviewedStatus.element,
+      reviewedList,
+    );
   }
   section.append(companyCard);
   section.append(card("Devices", el("p", {}, "Devices of approved company members are admitted after their verified Google identity is matched. Existing tagged servers still need a separate administrator enrollment process."), ...w.devices.map(n => el("div", {class:"rule-line"},
@@ -2195,24 +2299,9 @@ function dns() {
   );
   records.classList.add("full");
   if (s.records?.length) {
-    const table = el(
-        "table",
-        {},
-        el(
-          "thead",
-          {},
-          el(
-            "tr",
-            {},
-            el("th", {}, "Name"),
-            el("th", {}, "Type"),
-            el("th", {}, "Address"),
-          ),
-        ),
-      ),
-      body = el("tbody");
-    for (const r of s.records)
-      body.append(
+    const table = dataTable(
+      ["Name", "Type", "Address"],
+      s.records.map((r) =>
         el(
           "tr",
           {},
@@ -2220,8 +2309,8 @@ function dns() {
           el("td", {}, r.type),
           el("td", { class: "mono" }, r.value),
         ),
-      );
-    table.append(body);
+      ),
+    );
     records.append(el("div", { class: "table-scroll" }, table));
   } else
     records.append(
@@ -2391,6 +2480,7 @@ function bridge() {
 }
 function render() {
   if (!data) return;
+  clearLiveStatusTimers();
   closeDrawer({ restoreFocus: false });
   const page = ["machines", "users", "services", "access", "bridge", "dns", "settings"].includes(
     location.hash.slice(1),
