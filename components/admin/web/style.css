@@ -1175,7 +1175,7 @@ dialog.drawer {
   gap: 14px;
 }
 .toast-dismiss {
-  background: rgba(255, 255, 255, 0.16);
+  background: #73241d;
   color: #fff;
   border: 1px solid rgba(255, 255, 255, 0.35);
   border-radius: 5px;
@@ -1185,7 +1185,7 @@ dialog.drawer {
   white-space: nowrap;
 }
 .toast-dismiss:hover {
-  background: rgba(255, 255, 255, 0.26);
+  background: #5c1b16;
 }
 .modal-error {
   border: 1px solid #ecc6c3;
