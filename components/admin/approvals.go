@@ -334,6 +334,7 @@ func inventoryDigest(nodes []approvalNode) string {
 	for i := range sorted {
 		sorted[i].Online = false
 		sorted[i].LastSeen = ""
+		sorted[i].AvailableRoutes = nil
 	}
 	return digest(sorted)
 }
