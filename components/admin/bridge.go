@@ -22,11 +22,13 @@ type bridgeRule struct {
 	AllowedUsers []string `json:"allowed_users"`
 }
 type bridgeAudit struct {
-	At       string     `json:"at"`
-	Actor    string     `json:"actor"`
-	Gateway  string     `json:"gateway"`
-	Revision uint64     `json:"revision"`
-	Rule     bridgeRule `json:"rule"`
+	At              string     `json:"at"`
+	Actor           string     `json:"actor"`
+	Gateway         string     `json:"gateway"`
+	Revision        uint64     `json:"revision"`
+	Rule            bridgeRule `json:"rule"`
+	AddedAccounts   []string   `json:"added_accounts,omitempty"`
+	RemovedAccounts []string   `json:"removed_accounts,omitempty"`
 }
 type bridgeState struct {
 	Version  int                   `json:"version"`
@@ -198,10 +200,12 @@ func (a *app) bridgeConfig(w http.ResponseWriter, r *http.Request, s session) {
 			fail(w, 503, "Configuration storage needs operator recovery; bridge reads are closed")
 			return
 		}
+		view := state
+		view.Audit = annotateBridgeAudit(state.Audit)
 		respond(w, 200, struct {
 			bridgeState
 			Writes bool `json:"writes"`
-		}{state, writes})
+		}{view, writes})
 		return
 	}
 	svc.mu.RLock()
@@ -262,7 +266,13 @@ func (a *app) bridgeConfig(w http.ResponseWriter, r *http.Request, s session) {
 				actor = "preview-administrator"
 			}
 		}
-		next.Audit = append(next.Audit, bridgeAudit{time.Now().UTC().Format(time.RFC3339), actor, req.ID, next.Revision, req.bridgeRule})
+		next.Audit = append(next.Audit, bridgeAudit{
+			At:       time.Now().UTC().Format(time.RFC3339),
+			Actor:    actor,
+			Gateway:  req.ID,
+			Revision: next.Revision,
+			Rule:     req.bridgeRule,
+		})
 		if len(next.Audit) > 512 {
 			next.Audit = next.Audit[len(next.Audit)-512:]
 		}
@@ -307,9 +317,11 @@ func (a *app) bridgeSnapshot() json.RawMessage {
 	if blocked {
 		return json.RawMessage(`{"error":"Configuration storage needs operator recovery; bridge reads are closed"}`)
 	}
+	view := state
+	view.Audit = annotateBridgeAudit(state.Audit)
 	b, _ := json.Marshal(struct {
 		bridgeState
 		Writes bool `json:"writes"`
-	}{state, a.o.configWrites || a.o.demo})
+	}{view, a.o.configWrites || a.o.demo})
 	return b
 }
