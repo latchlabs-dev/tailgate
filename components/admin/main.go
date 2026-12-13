@@ -433,6 +433,10 @@ func (a *app) handler() http.Handler {
 				a.workflowRequest(w, r, s)
 				return
 			}
+			if r.Method == "POST" && r.URL.Path == "/api/machines/bulk" {
+				a.bulkMachines(w, r, s)
+				return
+			}
 			if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/machines/") {
 				a.machine(w, r, s)
 				return
@@ -869,6 +873,232 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	}
 	log.Printf("device_action action=%s id=%s actor=%q result=success demo=%t", action, id, actorLabel, a.o.demo)
 	respond(w, 200, map[string]bool{"ok": true})
+}
+
+const (
+	maxBulkDevices     = 50
+	bulkRequestTimeout = 15 * time.Second
+)
+
+type bulkDevice struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type bulkResult struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Error string `json:"error,omitempty"`
+}
+
+func expectedBulkConfirmation(action string, devices []bulkDevice) string {
+	if len(devices) == 1 {
+		return devices[0].Name
+	}
+	verb := "expire"
+	if action == "delete" {
+		verb = "remove"
+	}
+	return fmt.Sprintf("%s %d", verb, len(devices))
+}
+
+func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request, s session) {
+	if !a.o.demo && !a.o.writes {
+		fail(w, 403, "Device changes are disabled")
+		return
+	}
+	var in struct {
+		Action       string       `json:"action"`
+		Devices      []bulkDevice `json:"devices"`
+		Confirmation string       `json:"confirmation"`
+	}
+	if !body(w, r, &in) {
+		return
+	}
+	if in.Action != "expire" && in.Action != "delete" {
+		fail(w, 400, "Unknown action")
+		return
+	}
+	if len(in.Devices) == 0 {
+		fail(w, 400, "Select at least one device")
+		return
+	}
+	if len(in.Devices) > maxBulkDevices {
+		fail(w, 400, "Bulk actions are limited to 50 devices at a time")
+		return
+	}
+	seen := make(map[string]struct{}, len(in.Devices))
+	for _, d := range in.Devices {
+		if !idPattern.MatchString(d.ID) {
+			fail(w, 400, "Invalid device")
+			return
+		}
+		if _, dup := seen[d.ID]; dup {
+			fail(w, 400, "Duplicate device in request")
+			return
+		}
+		seen[d.ID] = struct{}{}
+		if d.Name == "" {
+			fail(w, 400, "Device name confirmation is required")
+			return
+		}
+	}
+	if in.Confirmation != expectedBulkConfirmation(in.Action, in.Devices) {
+		fail(w, 409, "Bulk confirmation does not match")
+		return
+	}
+	if !a.o.demo && a.workflow != nil && !a.o.accessWrites {
+		fail(w, 403, "Access changes are disabled")
+		return
+	}
+
+	succeeded := []bulkResult{}
+	failed := []bulkResult{}
+
+	if a.o.demo {
+		a.mu.Lock()
+		for _, d := range in.Devices {
+			index := -1
+			var n node
+			for i, v := range a.demo.Nodes {
+				if v.ID == d.ID {
+					index = i
+					n = v
+					break
+				}
+			}
+			if index < 0 {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Device not found"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			name := n.GivenName
+			if name == "" {
+				name = n.Name
+			}
+			if d.Name != name {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Device name confirmation does not match"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			switch in.Action {
+			case "expire":
+				a.demo.Nodes[index].Online = false
+				a.demo.Nodes[index].Expiry = time.Now().UTC().Format(time.RFC3339)
+			case "delete":
+				a.demo.Nodes = append(a.demo.Nodes[:index], a.demo.Nodes[index+1:]...)
+			}
+			succeeded = append(succeeded, bulkResult{ID: d.ID, Name: name})
+			log.Printf("device_action action=%s id=%s result=success demo=%t", in.Action, d.ID, a.o.demo)
+		}
+		a.mu.Unlock()
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), bulkRequestTimeout)
+		defer cancel()
+
+		// Confirm every requested device's current name before withdrawing
+		// workflow access or mutating Headscale.
+		verified := make([]bulkDevice, 0, len(in.Devices))
+		for _, d := range in.Devices {
+			if ctx.Err() != nil {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Bulk request timed out"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			var v struct {
+				Node node `json:"node"`
+			}
+			if e := a.upstreamContext(ctx, "GET", "/api/v1/node/"+d.ID, nil, &v); e != nil {
+				errMsg := e.Error()
+				if ctx.Err() != nil {
+					errMsg = "Bulk request timed out"
+				}
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: errMsg})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			n := v.Node
+			name := n.GivenName
+			if name == "" {
+				name = n.Name
+			}
+			if d.Name != name {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Device name confirmation does not match"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			verified = append(verified, bulkDevice{ID: d.ID, Name: name})
+		}
+
+		// Withdraw workflow grants for all verified devices in a single
+		// combined policy update and revision bump.
+		if a.workflow != nil && len(verified) > 0 {
+			ids := make([]string, len(verified))
+			for i, d := range verified {
+				ids[i] = d.ID
+			}
+			if err := a.withdrawDevices(ctx, ids); err != nil {
+				errMsg := err.Error()
+				if ctx.Err() != nil {
+					errMsg = "Bulk request timed out"
+				}
+				for _, d := range verified {
+					failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: errMsg})
+					log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				}
+				verified = nil
+			}
+		}
+
+		for _, d := range verified {
+			if ctx.Err() != nil {
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: "Bulk request timed out"})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			path := "/api/v1/node/" + d.ID
+			method := "POST"
+			if in.Action == "expire" {
+				path += "/expire"
+			} else {
+				method = "DELETE"
+			}
+			if e := a.upstreamContext(ctx, method, path, nil, nil); e != nil {
+				errMsg := e.Error()
+				if ctx.Err() != nil {
+					errMsg = "Bulk request timed out"
+				}
+				failed = append(failed, bulkResult{ID: d.ID, Name: d.Name, Error: errMsg})
+				log.Printf("device_action action=%s id=%s result=failed demo=%t", in.Action, d.ID, a.o.demo)
+				continue
+			}
+			succeeded = append(succeeded, bulkResult{ID: d.ID, Name: d.Name})
+			log.Printf("device_action action=%s id=%s result=success demo=%t", in.Action, d.ID, a.o.demo)
+		}
+	}
+
+	if len(succeeded) > 0 {
+		actorLabel := a.auditActor(s)
+		auditAction := "device-expired"
+		if in.Action == "delete" {
+			auditAction = "device-deleted"
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		for _, d := range succeeded {
+			entry := deviceAudit{
+				At:       now,
+				Actor:    actorLabel,
+				Action:   auditAction,
+				DeviceID: d.ID,
+				Device:   d.Name,
+			}
+			if err := a.deviceAudit.record(entry); err != nil {
+				log.Printf("device_audit_error action=%s id=%s actor=%q err=%v", in.Action, d.ID, actorLabel, err)
+			}
+		}
+	}
+
+	respond(w, 200, map[string]any{"succeeded": succeeded, "failed": failed})
 }
 
 func validateRoutes(submitted, available, approved []string) ([]string, error) {

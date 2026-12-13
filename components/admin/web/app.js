@@ -46,8 +46,9 @@ let data = null,
   pointerDownRowAction = null;
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
-const pendingRequests = new Set();
-const liveStatusTimers = new Set();
+const pendingRequests = new Set(),
+  selectedDevices = new Set(),
+  liveStatusTimers = new Set();
 function clearLiveStatusTimers() {
   for (const id of liveStatusTimers) clearTimeout(id);
   liveStatusTimers.clear();
@@ -318,6 +319,7 @@ function clearProtectedState() {
   lastRefreshFailed = false;
   for (const controller of pendingRequests) controller.abort();
   pendingRequests.clear();
+  selectedDevices.clear();
   clearLiveStatusTimers();
   data = null;
   csrf = "";
@@ -1014,6 +1016,40 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
   const detailDl = el("dl", { class: "definition" });
   for (const [k, v] of detailRows) detailDl.append(el("dt", {}, k), el("dd", {}, v));
 
+  const copyButtons = [];
+  if (n.ipAddresses?.length)
+    copyButtons.push(
+      button("Copy address", "secondary", () => copy(n.ipAddresses[0])),
+    );
+  if (data.settings.deviceDomain)
+    copyButtons.push(
+      button("Copy DNS name", "secondary", () =>
+        copy(deviceName(n) + "." + data.settings.deviceDomain),
+      ),
+    );
+  const copyRow = copyButtons.length
+    ? el("div", { class: "drawer-copy-actions" }, ...copyButtons)
+    : null;
+  const lifecycleRow = data.writes
+    ? el(
+        "div",
+        { class: "drawer-lifecycle" },
+        el(
+          "div",
+          { class: "drawer-lifecycle-group" },
+          button("Rename…", "secondary", (e) =>
+            changeDevice(n, "rename", e?.currentTarget || e?.target),
+          ),
+          button("Expire access…", "secondary", (e) =>
+            changeDevice(n, "expire", e?.currentTarget || e?.target),
+          ),
+        ),
+        button("Remove…", "danger", (e) =>
+          changeDevice(n, "delete", e?.currentTarget || e?.target),
+        ),
+      )
+    : null;
+
   const allRoutes = allDeviceRoutes(n);
   const approvedSet = new Set(approvedRoutes(n));
   const exitRoutes = ["0.0.0.0/0", "::/0"].filter((r) => allRoutes.includes(r));
@@ -1183,13 +1219,8 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       primaryDl,
       routeSection,
       el("section", { class: "drawer-details-section" }, el("h3", {}, "Device details"), detailDl),
-      n.ipAddresses?.length
-        ? el(
-            "div",
-            { class: "drawer-copy-row" },
-            button("Copy address", "secondary", () => copy(n.ipAddresses[0])),
-          )
-        : null,
+      copyRow,
+      lifecycleRow,
       routeFooter,
     ],
     returnFocusTarget,
@@ -1271,6 +1302,108 @@ function changeDevice(n, action, returnFocusTarget) {
   );
   input.focus();
 }
+function bulkChangeDevices(action, returnFocusTarget) {
+  const targets = data.nodes.filter((n) => selectedDevices.has(n.id));
+  if (!targets.length) return;
+  const verb = action === "expire" ? "expire" : "remove",
+    phrase =
+      targets.length === 1
+        ? deviceName(targets[0])
+        : `${verb} ${targets.length}`,
+    noun = targets.length === 1 ? "device" : "devices",
+    title =
+      action === "expire"
+        ? `Expire access for ${targets.length} ${noun}`
+        : `Remove ${targets.length} ${noun}`,
+    explanation =
+      action === "expire"
+        ? "Selected devices will need to authenticate again to regain access."
+        : "Remove these devices from the network. They must enroll again to reconnect.",
+    input = el("input", {
+      id: "bulk-device-change",
+      autocomplete: "off",
+      maxlength: 63,
+    }),
+    error = el("div", { class: "login-error", role: "alert" }),
+    cancel = button("Cancel", "secondary", () => modal.close());
+  let keepDisabled = false;
+  const save = button(
+    action === "expire" ? "Expire selected" : "Remove selected",
+    "danger",
+    async () => {
+      const confirmation = input.value.trim();
+      if (confirmation !== phrase) {
+        error.textContent = `Type "${phrase}" to confirm.`;
+        return;
+      }
+      const epoch = authEpoch;
+      save.disabled = true;
+      error.replaceChildren();
+      try {
+        const result = await request("/api/machines/bulk", {
+          action,
+          confirmation,
+          devices: targets.map((n) => ({ id: n.id, name: deviceName(n) })),
+        });
+        if (epoch !== authEpoch) return;
+        const succeeded = result.succeeded || [],
+          failed = result.failed || [];
+        for (const item of succeeded) selectedDevices.delete(item.id);
+        if (!failed.length) {
+          selectedDevices.clear();
+          closeOverlaysForRefresh();
+          await refresh();
+          if (epoch !== authEpoch || !data) return;
+          toast(
+            data.demo
+              ? "Sample devices updated"
+              : `${succeeded.length} ${succeeded.length === 1 ? "device" : "devices"} updated`,
+          );
+          return;
+        }
+        const summaryText = succeeded.length
+          ? `${succeeded.length} of ${targets.length} devices updated. Could not update:`
+          : `Could not update ${failed.length === 1 ? "this device" : "these devices"}:`;
+        error.replaceChildren(
+          el("div", {}, summaryText),
+          el(
+            "ul",
+            { class: "bulk-failures" },
+            ...failed.map((f) =>
+              el("li", {}, `${f.name || f.id}: ${f.error || "Request failed"}`),
+            ),
+          ),
+        );
+        cancel.textContent = "Close";
+        if (succeeded.length) {
+          keepDisabled = true;
+          closeDrawer({ restoreFocus: false });
+          await refresh();
+        }
+      } catch (e) {
+        if (epoch !== authEpoch || e instanceof StaleRequest) return;
+        error.textContent = e.message;
+      } finally {
+        if (!keepDisabled) save.disabled = false;
+      }
+    },
+  );
+  showDialog(
+    title,
+    el("p", {}, explanation),
+    el(
+      "ul",
+      { class: "bulk-device-list" },
+      ...targets.map((n) => el("li", {}, deviceName(n))),
+    ),
+    el("label", { for: "bulk-device-change" }, `Type ${phrase} to confirm`),
+    input,
+    error,
+    el("div", { class: "dialog-actions" }, cancel, save),
+    { returnFocusTarget },
+  );
+  input.focus();
+}
 function addDevice() {
   if (!data.settings.controlURL) {
     toast("Controller configuration is unavailable");
@@ -1318,6 +1451,14 @@ function machines() {
       }),
     ),
   );
+  if (!data.writes || !data.nodes.length) {
+    selectedDevices.clear();
+  } else {
+    const liveIDs = new Set(data.nodes.map((n) => n.id));
+    for (const id of [...selectedDevices]) {
+      if (!liveIDs.has(id)) selectedDevices.delete(id);
+    }
+  }
   if (!data.nodes.length) {
     section.append(el("div", {class: "empty empty-network"},
       el("div", {class: "empty-icon", "aria-hidden": "true"}, el("img", {src: "/favicon.svg", alt: "", width: "32", height: "32"})),
@@ -1402,12 +1543,69 @@ function machines() {
     ownerSelect.value = "all";
     osSelect.value = "all";
     if (approvalSelect) approvalSelect.value = "all";
+    selectedDevices.clear();
     fill({ announce: true, debounce: false });
     search.focus();
   };
   const clearBtn = button("Clear filters", "secondary clear-filters", resetFilters);
   const counts = liveStatus({ className: "counts" }),
+    bulkCount = el("span", { class: "bulk-bar-count" }),
+    bulkBar = el(
+      "div",
+      { class: "bulk-bar", role: "region", "aria-label": "Bulk device actions" },
+      bulkCount,
+      el(
+        "div",
+        { class: "bulk-bar-actions" },
+        button("Expire selected", "secondary", (e) =>
+          bulkChangeDevices("expire", e?.currentTarget || e?.target),
+        ),
+        button("Remove selected", "danger", (e) =>
+          bulkChangeDevices("delete", e?.currentTarget || e?.target),
+        ),
+        button("Clear selection", "quiet", () => {
+          selectedDevices.clear();
+          syncSelection();
+        }),
+      ),
+    ),
     list = el("div", { class: "table-scroll" });
+  bulkBar.hidden = true;
+  let visibleItems = [];
+  let selectAll = null;
+  const syncSelection = () => {
+    if (!data.writes) {
+      bulkBar.hidden = true;
+      return;
+    }
+    let checkedVisible = 0;
+    for (const item of visibleItems) {
+      const isSelected = selectedDevices.has(item.node.id);
+      if (item.checkbox) item.checkbox.checked = isSelected;
+      if (isSelected) checkedVisible++;
+    }
+    if (selectAll) {
+      selectAll.checked =
+        visibleItems.length > 0 && checkedVisible === visibleItems.length;
+      selectAll.indeterminate =
+        checkedVisible > 0 && checkedVisible < visibleItems.length;
+    }
+    bulkBar.hidden = selectedDevices.size === 0;
+    bulkCount.textContent = `${selectedDevices.size} selected`;
+  };
+  if (data.writes) {
+    selectAll = el("input", {
+      type: "checkbox",
+      "aria-label": "Select all visible devices",
+      onchange: () => {
+        for (const item of visibleItems) {
+          if (selectAll.checked) selectedDevices.add(item.node.id);
+          else selectedDevices.delete(item.node.id);
+        }
+        syncSelection();
+      },
+    });
+  }
   const columns = [
     { key: "name", label: "Machine" },
     { key: "address", label: "Address" },
@@ -1422,9 +1620,25 @@ function machines() {
     if (isOnline && !isExpired) connectedCount++;
     const approval = deviceApproval(n, approvalById);
     const haystack = machineHaystack(n, approval);
+    let cb = null;
+    let selectCell = null;
+    if (data.writes) {
+      cb = el("input", {
+        type: "checkbox",
+        "aria-label": "Select " + deviceName(n),
+        onchange: () => {
+          if (cb.checked) selectedDevices.add(n.id);
+          else selectedDevices.delete(n.id);
+          syncSelection();
+        },
+      });
+      cb.checked = selectedDevices.has(n.id);
+      selectCell = el("td", { class: "select-col" }, cb);
+    }
     const row = el(
       "tr",
       {},
+      selectCell,
       el(
         "td",
         {},
@@ -1504,6 +1718,7 @@ function machines() {
       approval,
       haystack,
       row,
+      checkbox: cb,
     };
   });
   const connectedText = `${connectedCount} connected`;
@@ -1515,6 +1730,9 @@ function machines() {
   );
   const headerControls = new Map();
   const table = dataTable([
+    ...(data.writes
+      ? [{ label: [selectAll, el("span", { class: "sr-only" }, "Select")], class: "select-col" }]
+      : []),
     ...columns.map((col) => {
       const indicator = el("span", {
         class: "sort-indicator",
@@ -1544,8 +1762,9 @@ function machines() {
     { label: "Actions", srOnly: true },
   ]);
   const headerThs = table.querySelectorAll("thead th");
+  const colOffset = data.writes ? 1 : 0;
   columns.forEach((col, index) => {
-    headerControls.get(col.key).th = headerThs[index];
+    headerControls.get(col.key).th = headerThs[index + colOffset];
   });
   const updateSortHeaders = () => {
     for (const [key, ctrl] of headerControls) {
@@ -1595,6 +1814,7 @@ function machines() {
         matched.push(item);
       }
     }
+    visibleItems = matched;
     const activeFilters = hasActiveFilters();
     clearBtn.hidden = !activeFilters;
     const deviceCount = `${matched.length} ${matched.length === 1 ? "device" : "devices"}`;
@@ -1604,6 +1824,7 @@ function machines() {
       { announce, debounce },
     );
     if (!matched.length) {
+      syncSelection();
       emptyState.replaceChildren(
         emptyTitle,
         emptyText,
@@ -1620,27 +1841,33 @@ function machines() {
       list.replaceChildren(table);
       showingTable = true;
     }
+    syncSelection();
     if (focusSortKey) headerControls.get(focusSortKey)?.sortBtn.focus();
   };
   search.addEventListener("input", () => {
     query = search.value;
+    selectedDevices.clear();
     fill({ announce: true, debounce: true });
   });
   state.addEventListener("change", () => {
     filter = state.value;
+    selectedDevices.clear();
     fill({ announce: true, debounce: false });
   });
   ownerSelect.addEventListener("change", () => {
     owner = ownerSelect.value;
+    selectedDevices.clear();
     fill({ announce: true, debounce: false });
   });
   osSelect.addEventListener("change", () => {
     osFilter = osSelect.value;
+    selectedDevices.clear();
     fill({ announce: true, debounce: false });
   });
   if (approvalSelect)
     approvalSelect.addEventListener("change", () => {
       approvalFilter = approvalSelect.value;
+      selectedDevices.clear();
       fill({ announce: true, debounce: false });
     });
   fill({ announce: false });
@@ -1661,6 +1888,7 @@ function machines() {
       clearBtn,
     ),
     counts.element,
+    data.writes ? bulkBar : null,
     list,
     el(
       "div",
