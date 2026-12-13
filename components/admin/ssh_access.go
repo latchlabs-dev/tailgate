@@ -98,8 +98,12 @@ func (w *workflow) sshAccessProjected(plan accessPlan, nodes []approvalNode) []s
 	for id, r := range w.state.Receipts {
 		receipts[id] = r
 	}
+	planDevices := make(map[string]bool, len(plan.Devices))
+	for _, id := range plan.Devices {
+		planDevices[id] = true
+	}
 	for _, n := range nodes {
-		if _, ok := receipts[n.ID]; !ok && slices.Contains(plan.Devices, n.ID) {
+		if _, ok := receipts[n.ID]; !ok && planDevices[n.ID] {
 			receipts[n.ID] = deviceReceipt{
 				ID: n.ID, Fingerprint: nodeFingerprint(n), Expiry: n.Expiry,
 				Original: n.UserIdentity.user, ProviderID: n.UserIdentity.ProviderID,
@@ -115,6 +119,37 @@ func (w *workflow) sshAccessWith(plan accessPlan, receipts map[string]deviceRece
 
 func sshAccessStatusFor(plan accessPlan, receipts map[string]deviceReceipt, pins []sshAccessPin) []sshAccessStatus {
 	out := make([]sshAccessStatus, 0, len(pins))
+	if len(pins) == 0 {
+		return out
+	}
+	planDevices := make(map[string]bool, len(plan.Devices))
+	for _, id := range plan.Devices {
+		planDevices[id] = true
+	}
+	teamDevices := make(map[string][]string, len(plan.Teams))
+	for _, team := range plan.Teams {
+		teamDevices[team.Name] = append(teamDevices[team.Name], team.Devices...)
+	}
+	tcp22SourcesByDst := make(map[string]map[string]bool)
+	for _, grant := range plan.Grants {
+		if !slices.Contains(grant.Ports, "tcp:22") {
+			continue
+		}
+		devices := teamDevices[grant.Team]
+		if len(devices) == 0 {
+			continue
+		}
+		for _, dst := range grant.Destinations {
+			sources := tcp22SourcesByDst[dst]
+			if sources == nil {
+				sources = make(map[string]bool, len(devices))
+				tcp22SourcesByDst[dst] = sources
+			}
+			for _, src := range devices {
+				sources[src] = true
+			}
+		}
+	}
 	for _, pin := range pins {
 		action, period := pin.action()
 		s := sshAccessStatus{Source: pin.Source, Destination: pin.Destination, User: pin.User, Action: action, CheckPeriod: period}
@@ -125,20 +160,12 @@ func sshAccessStatusFor(plan accessPlan, receipts map[string]deviceReceipt, pins
 			s.Reason = "source device identity does not match pin"
 		case !dstOK || dst.Fingerprint != pin.DestinationFingerprint:
 			s.Reason = "destination device identity does not match pin"
-		case !slices.Contains(plan.Devices, pin.Source) || !slices.Contains(plan.Devices, pin.Destination):
+		case !planDevices[pin.Source] || !planDevices[pin.Destination]:
 			s.Reason = "device not approved in plan"
+		case tcp22SourcesByDst[pin.Destination][pin.Source]:
+			s.Active = true
 		default:
 			s.Reason = "no tcp:22 grant from a team containing the source"
-			for _, grant := range plan.Grants {
-				if !slices.Contains(grant.Destinations, pin.Destination) || !slices.Contains(grant.Ports, "tcp:22") {
-					continue
-				}
-				for _, team := range plan.Teams {
-					if team.Name == grant.Team && slices.Contains(team.Devices, pin.Source) {
-						s.Active, s.Reason = true, ""
-					}
-				}
-			}
 		}
 		out = append(out, s)
 	}
