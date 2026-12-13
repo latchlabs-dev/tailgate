@@ -419,9 +419,12 @@ func TestMemberEditAndCancelPendingRequest(t *testing.T) {
 		t.Fatalf("ledger failed validation after cancel: %v", err)
 	}
 
-	// Verify audit entries were recorded for both edit and cancel.
-	var sawEdit, sawCancel bool
-	for _, entry := range f.a.workflow.state.Audit {
+	// Verify member request activity is recorded in MemberAudit, not workflow Audit.
+	var sawCreate, sawEdit, sawCancel bool
+	for _, entry := range f.a.workflow.state.MemberAudit {
+		if entry.Action == "company-requested" && entry.Proposal == reqID && entry.Actor == "alice@example.com" {
+			sawCreate = true
+		}
 		if entry.Action == "company-request-edited" && entry.Proposal == reqID && entry.Actor == "alice@example.com" {
 			sawEdit = true
 		}
@@ -429,8 +432,13 @@ func TestMemberEditAndCancelPendingRequest(t *testing.T) {
 			sawCancel = true
 		}
 	}
-	if !sawEdit || !sawCancel {
-		t.Fatalf("missing audit entries (edit=%t cancel=%t): %+v", sawEdit, sawCancel, f.a.workflow.state.Audit)
+	if !sawCreate || !sawEdit || !sawCancel {
+		t.Fatalf("missing member audit entries (create=%t edit=%t cancel=%t): %+v", sawCreate, sawEdit, sawCancel, f.a.workflow.state.MemberAudit)
+	}
+	for _, entry := range f.a.workflow.state.Audit {
+		if entry.Action == "company-requested" || entry.Action == "company-request-edited" || entry.Action == "company-request-cancelled" {
+			t.Fatalf("member request activity leaked into workflow Audit: %+v", entry)
+		}
 	}
 
 	// Cannot edit or cancel an already-cancelled (removed) request.
@@ -449,6 +457,15 @@ func TestMemberEditAndCancelPendingRequest(t *testing.T) {
 	req2ID := f.a.workflow.state.Requests[0].ID
 	if w = call(f.a, "POST", "/api/requests/review", `{"id":"`+req2ID+`","decision":"approved"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
 		t.Fatalf("approve second request: %d", w.Code)
+	}
+	var sawAdminApproval bool
+	for _, entry := range f.a.workflow.state.Audit {
+		if entry.Action == "company-approved" && entry.Proposal == req2ID {
+			sawAdminApproval = true
+		}
+	}
+	if !sawAdminApproval {
+		t.Fatalf("missing admin approval in workflow Audit: %+v", f.a.workflow.state.Audit)
 	}
 	if w = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+req2ID+`"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
 		t.Fatalf("cancelled approved request: %d", w.Code)
@@ -578,6 +595,141 @@ func TestMemberDeviceRemovalOwnershipWorkloadAndPolicyFirst(t *testing.T) {
 	}
 	if !sawRevoke {
 		t.Fatalf("missing member revocation audit entry: %+v", f.a.workflow.state.Audit)
+	}
+}
+
+func TestMemberRequestActivityCannotEvictWorkflowAudit(t *testing.T) {
+	f, member, csrf, _, _ := memberFixture(t)
+	w := f.a.workflow
+
+	// Seed workflow Audit with an admin entry and fill MemberAudit near its 512-entry bound.
+	adminEntry := workflowAudit{
+		At:       time.Now().UTC().Format(time.RFC3339),
+		Actor:    "admin@example.com [admin-subject]",
+		Action:   "company-approved",
+		Proposal: "admin-sentinel-proposal",
+		Revision: 1,
+	}
+	w.mu.Lock()
+	w.state.Audit = []workflowAudit{adminEntry}
+	w.state.MemberAudit = make([]workflowAudit, 510)
+	for i := range w.state.MemberAudit {
+		w.state.MemberAudit[i] = workflowAudit{
+			At:     time.Now().UTC().Format(time.RFC3339),
+			Actor:  "alice@example.com",
+			Action: "company-request-edited",
+		}
+	}
+	if err := w.store.write(w.state); err != nil {
+		w.mu.Unlock()
+		t.Fatal(err)
+	}
+	w.mu.Unlock()
+
+	// Loop create -> edit -> cancel enough times to overflow the 512-entry MemberAudit cap.
+	for i := 0; i < 6; i++ {
+		res := call(f.a, "POST", "/api/member/request", `{"reason":"Loop request"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+		if res.Code != 201 {
+			t.Fatalf("iteration %d create: %d %s", i, res.Code, res.Body.String())
+		}
+		var created struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &created); err != nil {
+			t.Fatal(err)
+		}
+		res = call(f.a, "POST", "/api/member/request/edit", `{"id":"`+created.ID+`","reason":"Edited loop request"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+		if res.Code != 200 {
+			t.Fatalf("iteration %d edit: %d %s", i, res.Code, res.Body.String())
+		}
+		res = call(f.a, "POST", "/api/member/request/cancel", `{"id":"`+created.ID+`"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+		if res.Code != 200 {
+			t.Fatalf("iteration %d cancel: %d %s", i, res.Code, res.Body.String())
+		}
+	}
+
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if len(w.state.Audit) != 1 || w.state.Audit[0].Proposal != "admin-sentinel-proposal" {
+		t.Fatalf("member request loop modified workflow Audit: %+v", w.state.Audit)
+	}
+	if len(w.state.MemberAudit) != 512 {
+		t.Fatalf("expected MemberAudit to be bounded at 512, got %d", len(w.state.MemberAudit))
+	}
+}
+
+func TestMemberRemoveDeviceLockDiscipline(t *testing.T) {
+	f := &approvalFixture{policy: `{"grants":[]}`, ledgerPath: privateFilename(t, "approvals-member-lock.json")}
+	for i, id := range []string{"1", "2"} {
+		name := []string{"alice-laptop", "bob-laptop"}[i]
+		n := approvalNode{
+			node:       node{ID: id, Name: name, GivenName: name, IPs: []string{"100.64.0." + id}, Expiry: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)},
+			MachineKey: "mkey:test-key-" + id,
+		}
+		n.UserIdentity.user = user{ID: id, Email: []string{"alice@example.com", "bob@example.com"}[i], Provider: "oidc"}
+		n.UserIdentity.ProviderID = "https://accounts.google.com/subject-" + id
+		f.nodes = append(f.nodes, n)
+	}
+
+	var (
+		checking    bool
+		checkedOps  []string
+		lockViolErr string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if checking && f.a != nil && f.a.workflow != nil {
+			wf := f.a.workflow
+			checkedOps = append(checkedOps, r.Method+" "+r.URL.Path)
+			if wf.opMu.TryLock() {
+				wf.opMu.Unlock()
+				lockViolErr = "opMu was not held during " + r.Method + " " + r.URL.Path
+			}
+			if !wf.mu.TryLock() {
+				lockViolErr = "mu was held across Headscale call " + r.Method + " " + r.URL.Path
+			} else {
+				wf.mu.Unlock()
+			}
+		}
+		f.serve(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	b, _ := json.Marshal(map[string]any{"state_path": f.ledgerPath, "allowed_domains": []string{"example.com"}})
+	config := credential(t, "workflow-member-lock.json", string(b))
+	headscale := credential(t, "headscale-member-lock.json", `{"server_url":"https://hs.example.com","policy":{"mode":"database"}}`)
+	a, err := newApp(options{
+		listen:       "127.0.0.1:18100",
+		origin:       "http://127.0.0.1:18100",
+		upstream:     server.URL,
+		keyFile:      credential(t, "api-member-lock", testKey),
+		loginFile:    credential(t, "login-member-lock", testLogin),
+		configFile:   headscale,
+		workflowFile: config,
+		accessWrites: true,
+		writes:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.a = a
+	t.Cleanup(a.workflow.store.close)
+	f.cookie, f.csrf = authorized(t, a)
+	f.approve(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	member, csrf := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+
+	checking = true
+	res := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"alice-laptop"}`, member, csrf, f.a.o.origin, "127.0.0.1:18100")
+	checking = false
+
+	if res.Code != 200 {
+		t.Fatalf("member remove device failed: %d %s", res.Code, res.Body.String())
+	}
+	if lockViolErr != "" {
+		t.Fatal(lockViolErr)
+	}
+	if len(checkedOps) < 3 {
+		t.Fatalf("expected Headscale calls for inventory, policy, and delete; got %+v", checkedOps)
 	}
 }
 

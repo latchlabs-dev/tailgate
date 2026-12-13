@@ -66,6 +66,10 @@ func validateCompanyRequests(requests []companyRequest) error {
 	return nil
 }
 
+func memberRequestAuditAction(action string) bool {
+	return action == "company-requested" || action == "company-request-edited" || action == "company-request-cancelled"
+}
+
 func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, id string) error {
 	// Work on a detached ledger; a failed durable write cannot publish an in-memory approval.
 	b, err := json.Marshal(w.state)
@@ -92,9 +96,17 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 	if digest(next.UserAccess) != digest(w.state.UserAccess) {
 		next.Revision++
 	}
-	next.Audit = append(next.Audit, workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: who, Action: action, Proposal: id, Revision: next.Revision})
-	if len(next.Audit) > 512 {
-		next.Audit = next.Audit[len(next.Audit)-512:]
+	auditEntry := workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: who, Action: action, Proposal: id, Revision: next.Revision}
+	if memberRequestAuditAction(action) {
+		next.MemberAudit = append(next.MemberAudit, auditEntry)
+		if len(next.MemberAudit) > 512 {
+			next.MemberAudit = next.MemberAudit[len(next.MemberAudit)-512:]
+		}
+	} else {
+		next.Audit = append(next.Audit, auditEntry)
+		if len(next.Audit) > 512 {
+			next.Audit = next.Audit[len(next.Audit)-512:]
+		}
 	}
 	if err := w.store.write(next); err != nil {
 		return err
@@ -400,7 +412,7 @@ func (a *app) memberCancelRequest(out http.ResponseWriter, r *http.Request, s se
 		// Remove the unreviewed pending request instead of introducing a new
 		// ledger status so rolling back to an earlier binary stays compatible
 		// and reauth/revocation checks are unaffected. The cancellation is
-		// still recorded durably in the workflow audit log.
+		// recorded durably in the separate bounded member request audit log.
 		next = slices.Delete(next, i, i+1)
 		if err := w.saveCompanyRequests(next, s.email, "company-request-cancelled", entry.ID); err != nil {
 			fail(out, 503, "Your request could not be cancelled; try again")
