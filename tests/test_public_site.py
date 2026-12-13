@@ -7,6 +7,17 @@ import tempfile
 import unittest
 import zlib
 
+try:
+    from tests.test_admin_contrast import (
+        find_focus_outline_contrast_violations,
+        parse_rules,
+    )
+except ImportError:
+    from test_admin_contrast import (
+        find_focus_outline_contrast_violations,
+        parse_rules,
+    )
+
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location('public_site',ROOT/'tools/render-public-site.py')
 site=importlib.util.module_from_spec(spec);spec.loader.exec_module(site)
@@ -153,6 +164,44 @@ class PublicSiteTest(unittest.TestCase):
                     self.assertEqual(body.count('aria-current="page"'), 2)
                 else:
                     self.assertNotIn('aria-current="page"', body)
+
+    def test_public_and_enrollment_focus_outlines_meet_wcag_non_text_contrast(self):
+        output, _ = self.render(self.config)
+        backgrounds = ('#f6f8f2', '#ffffff')
+        stylesheets = (
+            ('site.css', output / 'assets/site.css'),
+            ('enrollment.css', output / 'assets/enrollment.css'),
+        )
+        for name, css_path in stylesheets:
+            with self.subTest(stylesheet=name):
+                css = css_path.read_text(encoding='utf-8')
+                self.assertNotIn('#90aa60', css.lower())
+                violations = find_focus_outline_contrast_violations(css, backgrounds)
+                self.assertEqual(
+                    violations,
+                    [],
+                    f'{name} has focus outline declarations below 3:1 contrast:\n'
+                    + '\n'.join(
+                        f'  {sel}: outline {raw} ({fg}) on {bg} = {ratio:.2f}:1'
+                        for sel, raw, fg, bg, ratio in violations
+                    ),
+                )
+                skip_rules = [
+                    declarations
+                    for selector, declarations in parse_rules(css)
+                    if '.skip-link:focus' in selector
+                ]
+                self.assertTrue(skip_rules, f'Expected .skip-link focus rule in {name}')
+                for declarations in skip_rules:
+                    self.assertEqual(declarations.get('outline'), '3px solid var(--focus-ring)')
+                    self.assertEqual(declarations.get('outline-offset'), '3px')
+
+                bad_css = css + '\n.skip-link:focus,.skip-link:focus-visible{outline:3px solid #90aa60;}\n'
+                bad_violations = find_focus_outline_contrast_violations(bad_css, backgrounds)
+                self.assertTrue(
+                    any(fg == '#90aa60' for _, _, fg, _, _ in bad_violations),
+                    f'Expected focus outline validator to reject low-contrast #90aa60 in {name}',
+                )
 
 
 if __name__=='__main__':unittest.main()
