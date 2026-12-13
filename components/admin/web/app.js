@@ -88,8 +88,17 @@ const deviceName = (n) => n.givenName || n.name || "Unnamed device";
 const devicePlatform = (n) => [n.model, [n.os, n.osVersion].filter(Boolean).join(" ")].filter(Boolean).join(" · ") || "Device details not reported";
 const noExpiry = (n) => !n.expiry || n.expiry.startsWith("0001-");
 const expired = (n) => !noExpiry(n) && new Date(n.expiry) < new Date();
-const isExit = (n) =>
-  (n.approvedRoutes || []).some((r) => r === "0.0.0.0/0" || r === "::/0");
+const isDefaultRoute = (r) => r === "0.0.0.0/0" || r === "::/0";
+const approvedRoutes = (n) => n.approvedRoutes || [];
+const availableRoutes = (n) => n.availableRoutes || [];
+const allDeviceRoutes = (n) => [
+  ...new Set([...availableRoutes(n), ...approvedRoutes(n)]),
+];
+const hasPendingRoutes = (n) => {
+  const approved = new Set(approvedRoutes(n));
+  return availableRoutes(n).some((r) => !approved.has(r));
+};
+const isExit = (n) => approvedRoutes(n).some(isDefaultRoute);
 function hideToast() {
   const t = document.querySelector("#toast");
   if (!t) return;
@@ -486,6 +495,8 @@ function machineHaystack(n, approval) {
     n.user?.email,
     n.user?.name,
     ...(n.tags || []),
+    ...approvedRoutes(n),
+    ...availableRoutes(n),
     approval?.label,
   ]
     .filter(Boolean)
@@ -596,6 +607,8 @@ function badges(n, approvalById, isExpired = expired(n)) {
     );
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
   if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
+  if (hasPendingRoutes(n))
+    values.push(el("span", { class: "badge amber" }, "Pending routes"));
   return values.length ? el("div", { class: "badges" }, values) : null;
 }
 function status(n, isExpired = expired(n)) {
@@ -806,6 +819,9 @@ function closeActions(details) {
     if (d !== details) d.open = false;
   });
 }
+function canEditRoutes() {
+  return Boolean(data?.writes && (!data.workflow || data.workflow.writes));
+}
 function actions(n) {
   const summary = el(
     "summary",
@@ -820,7 +836,7 @@ function actions(n) {
     if (details.open) {
       closeActions(details);
       const rect = summary.getBoundingClientRect();
-      menu.style.top = `${Math.max(8, Math.min(innerHeight - 160, rect.bottom + 6))}px`;
+      menu.style.top = `${Math.max(8, Math.min(innerHeight - 200, rect.bottom + 6))}px`;
       menu.style.right = `${Math.max(16, innerWidth - rect.right)}px`;
     } else {
       resumeDeferredPoll();
@@ -834,7 +850,15 @@ function actions(n) {
       showDevice(n, summary);
     }),
   );
-  if (data.writes)
+  if (canEditRoutes()) {
+    menu.append(
+      button("Edit route settings…", "", () => {
+        details.open = false;
+        showDevice(n, summary, { focusRoutes: true });
+      }),
+    );
+  }
+  if (data.writes) {
     for (const [title, action] of [
       ["Rename…", "rename"],
       ["Expire access…", "expire"],
@@ -846,12 +870,13 @@ function actions(n) {
           changeDevice(n, action, summary);
         }),
       );
+  }
   details.append(menu);
   return details;
 }
-function showDevice(n, returnFocusTarget) {
+function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
   const approval = deviceApproval(n);
-  const rows = [
+  const primaryRows = [
     ["Address", (n.ipAddresses || []).join("\n") || "Not reported"],
     [
       "DNS name",
@@ -870,6 +895,8 @@ function showDevice(n, returnFocusTarget) {
           ],
         ]
       : []),
+  ];
+  const detailRows = [
     ["Reported hostname", n.name || "Not reported"],
     ["Model", n.model || "Not reported"],
     ["Operating system", [n.os, n.osVersion].filter(Boolean).join(" ") || "Not reported"],
@@ -879,10 +906,171 @@ function showDevice(n, returnFocusTarget) {
     ["Created", humanDate(n.createdAt)],
     ["Last seen", n.online ? "Connected" : humanDate(n.lastSeen)],
     ["Key expires", noExpiry(n) ? "No expiry" : humanDate(n.expiry)],
-    ["Routes", (n.approvedRoutes || []).join(", ") || "None"],
   ];
-  const dl = el("dl", { class: "definition" });
-  for (const [k, v] of rows) dl.append(el("dt", {}, k), el("dd", {}, v));
+  const primaryDl = el("dl", { class: "definition drawer-summary-dl" });
+  for (const [k, v] of primaryRows) primaryDl.append(el("dt", {}, k), el("dd", {}, v));
+  const detailDl = el("dl", { class: "definition" });
+  for (const [k, v] of detailRows) detailDl.append(el("dt", {}, k), el("dd", {}, v));
+
+  const allRoutes = allDeviceRoutes(n);
+  const approvedSet = new Set(approvedRoutes(n));
+  const exitRoutes = ["0.0.0.0/0", "::/0"].filter((r) => allRoutes.includes(r));
+  const subnets = allRoutes.filter((r) => !isDefaultRoute(r));
+  const canEdit = canEditRoutes();
+  let exitEnabled = exitRoutes.some((r) => approvedSet.has(r));
+  const selectedSubnets = new Set(subnets.filter((r) => approvedSet.has(r)));
+  const routeError = el("div", { class: "login-error", role: "alert" });
+  let firstRouteControl = null;
+
+  const routeSection = el(
+    "section",
+    { class: "route-settings" },
+    el("h3", {}, "Route settings"),
+  );
+  if (!exitRoutes.length && !subnets.length) {
+    routeSection.append(
+      el("p", { class: "route-empty" }, "No advertised or approved routes."),
+    );
+  }
+  if (exitRoutes.length) {
+    const exitSwitch = el(
+      "button",
+      {
+        type: "button",
+        role: "switch",
+        class: "route-switch",
+        "aria-checked": String(exitEnabled),
+        "aria-label": "Use as exit node",
+        onclick: () => {
+          if (!canEdit) return;
+          exitEnabled = !exitEnabled;
+          exitSwitch.setAttribute("aria-checked", String(exitEnabled));
+        },
+      },
+      el("span", { class: "route-switch-thumb", "aria-hidden": "true" }),
+    );
+    if (!canEdit) exitSwitch.disabled = true;
+    firstRouteControl = exitSwitch;
+    const descParts = [];
+    exitRoutes.forEach((r, idx) => {
+      if (idx > 0) descParts.push(" and ");
+      descParts.push(el("span", { class: "mono" }, r));
+    });
+    routeSection.append(
+      el(
+        "div",
+        { class: "route-group" },
+        el("div", { class: "route-subheading" }, "Exit node"),
+        el(
+          "div",
+          { class: "route-card" },
+          el(
+            "div",
+            { class: "route-card-copy" },
+            el("div", { class: "route-card-title" }, "Use as exit node"),
+            el("p", { class: "route-card-desc" }, "Allows internet traffic through ", ...descParts),
+          ),
+          exitSwitch,
+        ),
+      ),
+    );
+  }
+  if (subnets.length) {
+    const subnetList = el("div", { class: "route-list" });
+    for (const cidr of subnets) {
+      const isApproved = approvedSet.has(cidr);
+      const checkbox = el("input", {
+        type: "checkbox",
+        value: cidr,
+        "aria-label": `Approve subnet route ${cidr}`,
+        onchange: () => {
+          if (checkbox.checked) selectedSubnets.add(cidr);
+          else selectedSubnets.delete(cidr);
+        },
+      });
+      checkbox.checked = isApproved;
+      if (!canEdit) checkbox.disabled = true;
+      if (!firstRouteControl) firstRouteControl = checkbox;
+      subnetList.append(
+        el(
+          "label",
+          { class: "route-item" + (canEdit ? "" : " readonly") },
+          el(
+            "span",
+            { class: "route-cidr" },
+            checkbox,
+            el("span", { class: "mono" }, cidr),
+          ),
+          el(
+            "span",
+            { class: isApproved ? "pill" : "pill amber" },
+            isApproved ? "Approved" : "Awaiting approval",
+          ),
+        ),
+      );
+    }
+    routeSection.append(
+      el(
+        "div",
+        { class: "route-group" },
+        el("div", { class: "route-subheading" }, "Subnet routes"),
+        subnetList,
+      ),
+    );
+  }
+  if (data.workflow) {
+    routeSection.append(
+      el(
+        "p",
+        { class: "route-note" },
+        "Exit-node client access is still governed by Access controls.",
+      ),
+    );
+  }
+  routeSection.append(routeError);
+
+  let routeFooter = null;
+  if (canEdit && (exitRoutes.length || subnets.length)) {
+    const saveRoutes = button("Save route settings", "primary", async () => {
+      const epoch = authEpoch;
+      saveRoutes.disabled = true;
+      routeError.textContent = "";
+      const desired = [
+        ...(exitEnabled ? exitRoutes : []),
+        ...subnets.filter((r) => selectedSubnets.has(r)),
+      ];
+      try {
+        await request(`/api/machines/${n.id}/routes`, { routes: desired });
+        if (epoch !== authEpoch) return;
+        const wasOpen = drawer.open;
+        await refresh();
+        if (epoch !== authEpoch || !data) return;
+        const updated = data.nodes.find((item) => item.id === n.id);
+        if (wasOpen && updated) {
+          const freshTrigger =
+            main.querySelector(`summary[aria-label="Actions for ${deviceName(updated)}"]`) ||
+            [...main.querySelectorAll(".device-link")].find(
+              (b) => b.textContent === deviceName(updated),
+            ) ||
+            null;
+          showDevice(updated, freshTrigger);
+        }
+        toast(data.demo ? "Sample route settings updated" : "Route settings updated");
+      } catch (e) {
+        if (epoch !== authEpoch || e instanceof StaleRequest) return;
+        routeError.textContent = e.message;
+      } finally {
+        saveRoutes.disabled = false;
+      }
+    });
+    routeFooter = el(
+      "div",
+      { class: "drawer-footer" },
+      button("Cancel", "secondary", () => closeDrawer()),
+      saveRoutes,
+    );
+  }
+
   openDrawer(
     [
       closeButton("Close device details", () => closeDrawer()),
@@ -890,13 +1078,24 @@ function showDevice(n, returnFocusTarget) {
       el("h2", { id: "drawer-title" }, deviceName(n)),
       status(n),
       badges(n),
-      dl,
+      primaryDl,
+      routeSection,
+      el("section", { class: "drawer-details-section" }, el("h3", {}, "Device details"), detailDl),
       n.ipAddresses?.length
-        ? button("Copy address", "secondary", () => copy(n.ipAddresses[0]))
+        ? el(
+            "div",
+            { class: "drawer-copy-row" },
+            button("Copy address", "secondary", () => copy(n.ipAddresses[0])),
+          )
         : null,
+      routeFooter,
     ],
     returnFocusTarget,
   );
+  if (focusRoutes && firstRouteControl && !firstRouteControl.disabled) {
+    routeSection.scrollIntoView?.({ block: "nearest" });
+    firstRouteControl.focus();
+  }
 }
 function changeDevice(n, action, returnFocusTarget) {
   const name = deviceName(n),
@@ -1073,6 +1272,7 @@ function machines() {
     ["online", "Connected"],
     ["offline", "Not connected"],
     ["expired", "Expired"],
+    ["pending-routes", "Pending routes"],
   ])
     state.append(el("option", { value: v }, t));
   state.value = filter;
@@ -1145,6 +1345,7 @@ function machines() {
   const items = data.nodes.map((n) => {
     const isExpired = expired(n);
     const isOnline = Boolean(n.online);
+    const pendingRoutes = hasPendingRoutes(n);
     if (isOnline && !isExpired) connectedCount++;
     const approval = deviceApproval(n, approvalById);
     const haystack = machineHaystack(n, approval);
@@ -1226,6 +1427,7 @@ function machines() {
       lastSeenKey: lastSeenSortKey(n, isExpired),
       online: isOnline,
       expired: isExpired,
+      pendingRoutes,
       approval,
       haystack,
       row,
@@ -1320,7 +1522,8 @@ function machines() {
         (filter === "all" ||
           (filter === "online" && item.online && !item.expired) ||
           (filter === "offline" && !item.online) ||
-          (filter === "expired" && item.expired))
+          (filter === "expired" && item.expired) ||
+          (filter === "pending-routes" && item.pendingRoutes))
       ) {
         matched.push(item);
       }
