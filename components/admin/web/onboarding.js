@@ -144,6 +144,7 @@
     const {
       controlURL = "",
       onStatus = null,
+      onPlatformChange = null,
       userAgent,
       initialPlatform,
     } = options;
@@ -247,7 +248,7 @@
         ? initialPlatform
         : detectPlatform(userAgent);
 
-    const selectPlatform = (platform, { focus = false } = {}) => {
+    const selectPlatform = (platform, { focus = false, notify = false } = {}) => {
       activePlatform = PLATFORMS.includes(platform) ? platform : "macOS";
       activeSpec = platformSpec(activePlatform, controlURL);
       let activeTabId = "";
@@ -273,6 +274,9 @@
       }
       commandCode.textContent = activeSpec.command;
       copyCommandButton.textContent = activeSpec.copyLabel;
+      if (notify && typeof onPlatformChange === "function") {
+        onPlatformChange(activePlatform, activeSpec);
+      }
     };
 
     PLATFORMS.forEach((platform, index) => {
@@ -288,7 +292,7 @@
           "aria-selected": "false",
           tabindex: "-1",
           "data-platform": platform,
-          onclick: () => selectPlatform(platform),
+          onclick: () => selectPlatform(platform, { notify: true }),
           onkeydown: (event) => {
             let nextIndex = null;
             if (event.key === "ArrowRight") nextIndex = (index + 1) % PLATFORMS.length;
@@ -298,7 +302,7 @@
             else if (event.key === "End") nextIndex = PLATFORMS.length - 1;
             if (nextIndex !== null) {
               event.preventDefault();
-              selectPlatform(PLATFORMS[nextIndex], { focus: true });
+              selectPlatform(PLATFORMS[nextIndex], { focus: true, notify: true });
             }
           },
         },
