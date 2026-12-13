@@ -1409,48 +1409,14 @@ function addDevice() {
     toast("Controller configuration is unavailable");
     return;
   }
-  const command = el("code", { class: "code" }),
-    hint = el("p", {}),
-    tabs = el("div", {
-      class: "platforms",
-      role: "group",
-      "aria-label": "Platform",
-    }),
-    platformStatus = liveStatus({ srOnly: true });
-  const select = (platform, announce = true) => {
-    tabs
-      .querySelectorAll("button")
-      .forEach((b) =>
-        b.setAttribute("aria-pressed", String(b.dataset.platform === platform)),
-      );
-    command.textContent =
-      (platform === "macOS"
-        ? "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-        : "tailscale") +
-      " login --login-server=" +
-      data.settings.controlURL;
-    const hintText =
-      platform === "macOS"
-        ? "Run this command with the standard Tailscale app open."
-        : "Install the standard Tailscale client, then run this command.";
-    hint.textContent = hintText;
-    if (announce) platformStatus.announce(`${platform} selected. ${hintText}`);
-  };
-  for (const p of ["macOS", "Windows", "Linux"])
-    tabs.append(
-      el(
-        "button",
-        {
-          class: "secondary",
-          type: "button",
-          "data-platform": p,
-          onclick: () => select(p, true),
-        },
-        el("span", { class: "platform-check", "aria-hidden": "true" }, "✓"),
-        p,
-      ),
-    );
-  select("macOS", false);
+  const platformStatus = liveStatus({ srOnly: true });
+  const onboarding = TailgateOnboarding.renderOnboardingPanel({
+    controlURL: data.settings.controlURL,
+    onStatus: toast,
+    onPlatformChange: (platform, spec) => {
+      platformStatus.announce(`${platform} selected. ${spec.guidance}`);
+    },
+  });
   showDialog(
     "Connect a device",
     el(
@@ -1458,20 +1424,17 @@ function addDevice() {
       {},
       "Keep the standard Tailscale client. Sign in to this network through its configured identity provider.",
     ),
-    tabs,
+    onboarding,
     platformStatus.element,
-    hint,
-    command,
     el(
       "p",
-      {},
+      { class: "onboarding-policy-note" },
       "Joining the network does not grant access to other devices. Access is governed by your network policy.",
     ),
     el(
       "div",
       { class: "dialog-actions" },
       button("Close", "secondary", () => modal.close()),
-      button("Copy command", "primary", () => copy(command.textContent)),
     ),
   );
 }
