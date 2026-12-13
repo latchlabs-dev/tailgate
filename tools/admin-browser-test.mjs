@@ -919,6 +919,71 @@ test("Access controls reviewed company requests are searchable and expandable be
   assert.match(h.element("main").textContent, /elena\.vance@acme\.com/);
 });
 
+test("Access controls reviewed company requests reuse row nodes across search inputs without leaking hidden rows", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow=${JSON.stringify(directoryFixture)};location.hash="#access";render();`);
+  const reviewedList = h.element("main").querySelector(".reviewed-requests");
+  const search = h.element("main").querySelectorAll("input").find(i => i.attributes.get("aria-label") === "Search reviewed company requests");
+  assert.ok(reviewedList, "reviewed requests container renders");
+  assert.ok(search, "reviewed requests search input renders");
+
+  const initialRows = reviewedList.querySelectorAll(".rule-line");
+  assert.equal(initialRows.length, 5);
+  const initialToggleRow = reviewedList.querySelector(".reviewed-toggle-row");
+  assert.ok(initialToggleRow, "toggle row renders when >5 reviewed requests exist");
+  assert.doesNotMatch(h.element("main").textContent, /elena\.vance@acme\.com/);
+
+  // Broad search matching all reviewed requests should reuse the 5 initially rendered row nodes.
+  search.value = "@acme.com";
+  await search.dispatch("input");
+  const allMatchedRows = reviewedList.querySelectorAll(".rule-line");
+  assert.equal(allMatchedRows.length, 21);
+  for (let i = 0; i < 5; i++) {
+    assert.strictEqual(allMatchedRows[i], initialRows[i], `row ${i} should be reused on broad search`);
+  }
+  const elenaRow = allMatchedRows.find(r => r.textContent.includes("elena.vance@acme.com"));
+  assert.ok(elenaRow, "older reviewed request row renders on search");
+
+  // Narrowing search should reuse Elena's row node and detach non-matching rows from main.textContent.
+  search.value = "elena.vance";
+  await search.dispatch("input");
+  const narrowedRows = reviewedList.querySelectorAll(".rule-line");
+  assert.equal(narrowedRows.length, 1);
+  assert.strictEqual(narrowedRows[0], elenaRow, "narrowed search reuses cached row node");
+  assert.match(h.element("main").textContent, /elena\.vance@acme\.com/);
+  assert.doesNotMatch(h.element("main").textContent, /member20@acme\.com/);
+
+  // Empty search results should reuse the empty-state node and leak no reviewed rows into main.textContent.
+  search.value = "no-such-request-xyz";
+  await search.dispatch("input");
+  const emptyNode1 = reviewedList.querySelector(".secondary-text");
+  assert.ok(emptyNode1, "empty state renders when no reviewed requests match");
+  assert.equal(reviewedList.querySelectorAll(".rule-line").length, 0);
+  assert.doesNotMatch(h.element("main").textContent, /elena\.vance@acme\.com/);
+  assert.doesNotMatch(h.element("main").textContent, /member20@acme\.com/);
+
+  search.value = "still-no-match";
+  await search.dispatch("input");
+  assert.strictEqual(reviewedList.querySelector(".secondary-text"), emptyNode1, "empty-state node is reused");
+
+  // Clearing search should restore the 5-row cap, reuse the initial rows and toggle row, and hide Elena again.
+  search.value = "";
+  await search.dispatch("input");
+  const restoredRows = reviewedList.querySelectorAll(".rule-line");
+  assert.equal(restoredRows.length, 5);
+  for (let i = 0; i < 5; i++) {
+    assert.strictEqual(restoredRows[i], initialRows[i], `row ${i} should be reused when clearing search`);
+  }
+  assert.strictEqual(reviewedList.querySelector(".reviewed-toggle-row"), initialToggleRow, "toggle row is reused");
+  assert.doesNotMatch(h.element("main").textContent, /elena\.vance@acme\.com/);
+
+  // Fresh approvals() render drops cached row nodes.
+  h.run("render();");
+  const freshRows = h.element("main").querySelector(".reviewed-requests").querySelectorAll(".rule-line");
+  assert.equal(freshRows.length, 5);
+  assert.notStrictEqual(freshRows[0], initialRows[0], "re-render from fresh snapshot drops cached row nodes");
+});
+
 test("Users falls back cleanly in non-workflow mode without status filters or revoke actions", async () => {
   const h = await signedIn();
   h.run(`data.workflow = null; location.hash = "#users"; render();`);
