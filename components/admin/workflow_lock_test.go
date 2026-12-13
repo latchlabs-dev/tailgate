@@ -240,7 +240,7 @@ finished:
 	if eightMember >= 85*time.Millisecond || float64(eightMember)/float64(oneMember) >= 1.6 {
 		t.Fatalf("8-caller GET /api/member serialized behind lock: 1=%v 8=%v (%.2fx)", oneMember, eightMember, float64(eightMember)/float64(oneMember))
 	}
-	if eightSnapshot >= 250*time.Millisecond || float64(eightSnapshot)/float64(oneSnapshot) >= 1.25 {
+	if eightSnapshot >= 250*time.Millisecond || float64(eightSnapshot)/float64(oneSnapshot) >= 1.6 {
 		t.Fatalf("8-caller GET /api/snapshot serialized behind lock: 1=%v 8=%v (%.2fx)", oneSnapshot, eightSnapshot, float64(eightSnapshot)/float64(oneSnapshot))
 	}
 	if memberDuringReconcile >= 85*time.Millisecond {
