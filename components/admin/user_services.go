@@ -45,6 +45,11 @@ func (w *workflow) nodePermissionIdentity(n approvalNode) string {
 	return permissionIdentity(n.UserIdentity.ProviderID)
 }
 func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
+	services := serviceInventory(w.state)
+	return w.permissionUsersWithAccess(nodes, services, w.effectiveUserAccessWithServices(nodes, services))
+}
+
+func (w *workflow) permissionUsersWithAccess(nodes []approvalNode, services []serviceDefinition, access []userServiceAccess) []permissionUser {
 	users := map[string]*permissionUser{}
 	for _, r := range w.state.Requests {
 		if r.Status != "approved" && r.Status != "revoked" {
@@ -69,6 +74,12 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 			Reviewer:   r.Reviewer,
 		}
 	}
+	assignedUsers := make(map[string]bool)
+	for _, entry := range w.state.UserAccess {
+		for _, id := range entry.Users {
+			assignedUsers[id] = true
+		}
+	}
 	for _, receipt := range w.state.Receipts {
 		if receipt.Workload {
 			continue
@@ -80,14 +91,7 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 		if u := users[id]; u != nil && u.Name == u.Email && receipt.Original.DisplayName != "" {
 			u.Name = receipt.Original.DisplayName
 		}
-		assigned := false
-		for _, access := range w.state.UserAccess {
-			if slices.Contains(access.Users, id) {
-				assigned = true
-				break
-			}
-		}
-		if assigned && users[id] == nil {
+		if assignedUsers[id] && users[id] == nil {
 			name := receipt.Original.DisplayName
 			if name == "" {
 				name = receipt.Original.Email
@@ -101,6 +105,10 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 			users[id] = &permissionUser{ID: id, Email: pin.Email, Name: pin.Email, Devices: []string{}, Services: []serviceDefinition{}, Status: "legacy"}
 		}
 	}
+	planDevices := make(map[string]bool, len(w.state.Plan.Devices))
+	for _, id := range w.state.Plan.Devices {
+		planDevices[id] = true
+	}
 	for _, n := range nodes {
 		id := w.nodePermissionIdentity(n)
 		if id == "" {
@@ -110,8 +118,9 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 		if r, ok := w.state.Receipts[n.ID]; ok {
 			original = r.Original
 		}
+		approved := planDevices[n.ID]
 		if _, exists := users[id]; !exists {
-			if ok, _ := w.eligible(n); !ok && !slices.Contains(w.state.Plan.Devices, n.ID) {
+			if ok, _ := w.eligible(n); !ok && !approved {
 				continue
 			}
 			name := original.DisplayName
@@ -122,19 +131,19 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 		} else if users[id].Name == users[id].Email && original.DisplayName != "" {
 			users[id].Name = original.DisplayName
 		}
-		if slices.Contains(w.state.Plan.Devices, n.ID) {
+		if approved {
 			users[id].Devices = append(users[id].Devices, n.ID)
 		}
 	}
-	access := w.effectiveUserAccess(nodes)
-	for _, s := range serviceInventory(w.state) {
-		for _, grant := range access {
-			if grant.Destination == s.Destination && grant.Port == s.Port {
-				for _, id := range grant.Users {
-					if u := users[id]; u != nil {
-						u.Services = append(u.Services, s)
-					}
-				}
+	accessByService := make(map[string][]string, len(access))
+	for _, grant := range access {
+		key := grant.Destination + "/" + grant.Port
+		accessByService[key] = append(accessByService[key], grant.Users...)
+	}
+	for _, s := range services {
+		for _, id := range accessByService[serviceKey(s)] {
+			if u := users[id]; u != nil {
+				u.Services = append(u.Services, s)
 			}
 		}
 	}
@@ -149,34 +158,69 @@ func (w *workflow) permissionUsers(nodes []approvalNode) []permissionUser {
 
 // Legacy edges are projected as user intent until an explicit migration/review.
 func (w *workflow) effectiveUserAccess(nodes []approvalNode) []userServiceAccess {
-	result := []userServiceAccess{}
-	ids := map[string]string{}
+	return w.effectiveUserAccessWithServices(nodes, serviceInventory(w.state))
+}
+
+func (w *workflow) effectiveUserAccessWithServices(nodes []approvalNode, services []serviceDefinition) []userServiceAccess {
+	ids := make(map[string]string, len(nodes))
 	for _, n := range nodes {
 		ids[n.ID] = w.nodePermissionIdentity(n)
 	}
-	for _, s := range serviceInventory(w.state) {
-		entry := userServiceAccess{Destination: s.Destination, Port: s.Port, Users: []string{}}
-		managed := false
-		for _, saved := range w.state.UserAccess {
-			if saved.Destination == s.Destination && saved.Port == s.Port {
-				entry.Users = append(entry.Users, saved.Users...)
-				managed = true
-				break
+	savedByService := make(map[string]userServiceAccess, len(w.state.UserAccess))
+	for _, saved := range w.state.UserAccess {
+		key := saved.Destination + "/" + saved.Port
+		if _, exists := savedByService[key]; !exists {
+			savedByService[key] = saved
+		}
+	}
+	teamUsers := make(map[string][]string, len(w.state.Plan.Teams))
+	teamSeen := make(map[string]map[string]bool, len(w.state.Plan.Teams))
+	for _, team := range w.state.Plan.Teams {
+		seen := teamSeen[team.Name]
+		if seen == nil {
+			seen = map[string]bool{}
+			teamSeen[team.Name] = seen
+		}
+		for _, device := range team.Devices {
+			if id := ids[device]; id != "" && !seen[id] {
+				seen[id] = true
+				teamUsers[team.Name] = append(teamUsers[team.Name], id)
 			}
 		}
-		if !managed {
-			for _, g := range w.state.Plan.Grants {
-				if slices.Contains(g.Destinations, s.Destination) && slices.Contains(g.Ports, s.Port) {
-					for _, team := range w.state.Plan.Teams {
-						if team.Name == g.Team {
-							for _, device := range team.Devices {
-								if id := ids[device]; id != "" && !slices.Contains(entry.Users, id) {
-									entry.Users = append(entry.Users, id)
-								}
-							}
-						}
-					}
+	}
+	grantUsersByService := make(map[string]map[string]bool)
+	for _, g := range w.state.Plan.Grants {
+		users := teamUsers[g.Team]
+		if len(users) == 0 {
+			continue
+		}
+		for _, dst := range g.Destinations {
+			for _, port := range g.Ports {
+				key := dst + "/" + port
+				if _, managed := savedByService[key]; managed {
+					continue
 				}
+				set := grantUsersByService[key]
+				if set == nil {
+					set = make(map[string]bool, len(users))
+					grantUsersByService[key] = set
+				}
+				for _, id := range users {
+					set[id] = true
+				}
+			}
+		}
+	}
+	result := make([]userServiceAccess, 0, len(services))
+	for _, s := range services {
+		key := serviceKey(s)
+		entry := userServiceAccess{Destination: s.Destination, Port: s.Port, Users: []string{}}
+		if saved, managed := savedByService[key]; managed {
+			entry.Users = append(entry.Users, saved.Users...)
+		} else if set := grantUsersByService[key]; len(set) > 0 {
+			entry.Users = make([]string, 0, len(set))
+			for id := range set {
+				entry.Users = append(entry.Users, id)
 			}
 		}
 		slices.Sort(entry.Users)
@@ -186,9 +230,14 @@ func (w *workflow) effectiveUserAccess(nodes []approvalNode) []userServiceAccess
 }
 func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []approvalNode, w *workflow) accessPlan {
 	result := accessPlan{Devices: append([]string{}, plan.Devices...), Teams: []accessTeam{}, Grants: []accessGrant{}, Transport: plan.Transport}
+	teamDevices := make(map[string][]string, len(plan.Teams))
+	for _, team := range plan.Teams {
+		teamDevices[team.Name] = append(teamDevices[team.Name], team.Devices...)
+	}
 	endpoints := map[string]map[string]bool{}
 	definitions := map[string]userServiceAccess{}
 	for _, g := range plan.Grants {
+		devices := teamDevices[g.Team]
 		for _, dst := range g.Destinations {
 			for _, port := range g.Ports {
 				key := dst + "/" + port
@@ -196,23 +245,27 @@ func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []ap
 					endpoints[key] = map[string]bool{}
 					definitions[key] = userServiceAccess{Destination: dst, Port: port}
 				}
-				for _, team := range plan.Teams {
-					if team.Name == g.Team {
-						for _, device := range team.Devices {
-							endpoints[key][device] = true
-						}
-					}
+				for _, device := range devices {
+					endpoints[key][device] = true
 				}
 			}
 		}
 	}
-	identities := map[string]string{}
+	identities := make(map[string]string, len(nodes))
 	for _, n := range nodes {
 		identities[n.ID] = w.nodePermissionIdentity(n)
 	}
+	planDevices := make(map[string]bool, len(plan.Devices))
+	devicesByIdentity := make(map[string][]string)
+	for _, device := range plan.Devices {
+		planDevices[device] = true
+		if id := identities[device]; id != "" {
+			devicesByIdentity[id] = append(devicesByIdentity[id], device)
+		}
+	}
 	for _, entry := range access {
 		key := entry.Destination + "/" + entry.Port
-		if !slices.Contains(plan.Devices, entry.Destination) {
+		if !planDevices[entry.Destination] {
 			delete(endpoints, key)
 			continue
 		}
@@ -225,20 +278,20 @@ func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []ap
 				delete(endpoints[key], device)
 			}
 		}
-		for _, device := range plan.Devices {
-			if id := identities[device]; id != "" && slices.Contains(entry.Users, id) {
+		for _, id := range entry.Users {
+			for _, device := range devicesByIdentity[id] {
 				endpoints[key][device] = true
 			}
 		}
 	}
-	keys := []string{}
+	keys := make([]string, 0, len(endpoints))
 	for key := range endpoints {
 		keys = append(keys, key)
 	}
 	slices.Sort(keys)
 	teams := map[string]bool{}
 	for _, key := range keys {
-		devices := []string{}
+		devices := make([]string, 0, len(endpoints[key]))
 		for device := range endpoints[key] {
 			devices = append(devices, device)
 		}
@@ -256,7 +309,7 @@ func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []ap
 	}
 	slices.Sort(result.Devices)
 	slices.SortFunc(result.Teams, func(a, b accessTeam) int { return strings.Compare(a.Name, b.Name) })
-	slices.SortFunc(result.Grants, func(a, b accessGrant) int { return strings.Compare(digest(a), digest(b)) })
+	sortGrantsByDigest(result.Grants)
 	return result
 }
 func validateUserAccess(access []userServiceAccess) error {
