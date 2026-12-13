@@ -91,6 +91,7 @@ type workflowState struct {
 	Receipts       map[string]deviceReceipt `json:"receipts"`
 	Proposals      []accessProposal         `json:"proposals"`
 	Audit          []workflowAudit          `json:"audit"`
+	MemberAudit    []workflowAudit          `json:"member_audit,omitempty"`
 	PolicyHash     string                   `json:"policy_hash"`
 	Pending        string                   `json:"pending"`
 	Blocked        string                   `json:"blocked"`
@@ -236,7 +237,7 @@ func loadWorkflow(path string) (*workflow, error) {
 			return nil, err
 		}
 	}
-	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.Requests) > 512 || len(w.state.AutoExcluded) > 512 {
+	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.AutoExcluded) > 512 {
 		w.store.close()
 		return nil, errors.New("invalid approval ledger")
 	}
