@@ -121,6 +121,23 @@ type memberDevice struct {
 	Version   string   `json:"version,omitempty"`
 }
 
+func memberRequestsView(requests []companyRequest, subject string) ([]companyRequest, bool) {
+	mine := []companyRequest{}
+	approved := false
+	for _, entry := range requests {
+		if entry.Subject == subject {
+			// Reviewer identities and internal destination IDs are for the administrator view only.
+			entry.Subject, entry.Reviewer = "", ""
+			if entry.AutoAccess != nil {
+				entry.AutoAccess = &companyAccess{Service: entry.AutoAccess.Service}
+			}
+			mine = append(mine, entry)
+			approved = approved || entry.Status == "approved"
+		}
+	}
+	return mine, approved
+}
+
 func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session) {
 	if a.workflow == nil || a.google == nil || s.subject == "" || !a.google.memberAllowed(s.email) {
 		fail(out, 403, "Company sign-in required")
@@ -128,20 +145,35 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 	}
 	w := a.workflow
 	if r.Method == "GET" && r.URL.Path == "/api/member" {
-		w.mu.Lock()
-		mine := []companyRequest{}
-		approved := false
-		for _, entry := range w.state.Requests {
-			if entry.Subject == s.subject {
-				// Reviewer identities and internal destination IDs are for the administrator view only.
-				entry.Subject, entry.Reviewer = "", ""
-				if entry.AutoAccess != nil {
-					entry.AutoAccess = &companyAccess{Service: entry.AutoAccess.Service}
-				}
-				mine = append(mine, entry)
-				approved = approved || entry.Status == "approved"
-			}
+		w.mu.RLock()
+		mine, approved := memberRequestsView(w.state.Requests, s.subject)
+		blocked := w.state.Blocked != ""
+		w.mu.RUnlock()
+		if !approved {
+			respond(out, 200, map[string]any{
+				"email":        s.email,
+				"requests":     mine,
+				"approved":     false,
+				"writes":       a.o.accessWrites,
+				"deviceWrites": a.o.writes && a.o.accessWrites,
+				"blocked":      blocked,
+			})
+			return
 		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		nodes, err := a.approvalInventory(ctx)
+		cancel()
+		var plainNodes []node
+		if err == nil {
+			plainNodes = make([]node, len(nodes))
+			for i := range nodes {
+				plainNodes[i] = nodes[i].node
+			}
+			applyDeviceMetadata(a.o.deviceMetadataFile, plainNodes)
+		}
+		settings, _, available := a.config()
+		w.mu.RLock()
+		mine, approved = memberRequestsView(w.state.Requests, s.subject)
 		result := map[string]any{
 			"email":        s.email,
 			"requests":     mine,
@@ -151,9 +183,6 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			"blocked":      w.state.Blocked != "",
 		}
 		if approved {
-			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			nodes, err := a.approvalInventory(ctx)
-			cancel()
 			uid := permissionIdentity("accounts.google.com/" + s.subject)
 			services := []memberService{}
 			if uid != "" {
@@ -173,11 +202,6 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			}
 			result["services"] = services
 			if err == nil {
-				plainNodes := make([]node, len(nodes))
-				for i := range nodes {
-					plainNodes[i] = nodes[i].node
-				}
-				applyDeviceMetadata(a.o.deviceMetadataFile, plainNodes)
 				devices := []memberDevice{}
 				for i, n := range nodes {
 					owned := n.UserIdentity.Email == s.email && googleSubject(n.UserIdentity.ProviderID) == s.subject
@@ -222,12 +246,11 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			} else {
 				result["devicesAvailable"] = false
 			}
-			settings, _, available := a.config()
 			if available {
 				result["controlURL"] = settings.ControlURL
 			}
 		}
-		w.mu.Unlock()
+		w.mu.RUnlock()
 		respond(out, 200, result)
 		return
 	}
@@ -410,9 +433,12 @@ func (a *app) memberRemoveDevice(out http.ResponseWriter, r *http.Request, s ses
 		return
 	}
 	w := a.workflow
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.state.Blocked != "" || w.state.Pending != "" {
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
+	w.mu.RLock()
+	blocked := w.state.Blocked != "" || w.state.Pending != ""
+	w.mu.RUnlock()
+	if blocked {
 		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
 		return
 	}
@@ -436,11 +462,20 @@ func (a *app) memberRemoveDevice(out http.ResponseWriter, r *http.Request, s ses
 		fail(out, 404, "Device not found")
 		return
 	}
-	if _, isWorkload := w.workloads[in.ID]; isWorkload {
+	w.mu.RLock()
+	if w.state.Blocked != "" || w.state.Pending != "" {
+		w.mu.RUnlock()
+		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
+		return
+	}
+	_, isWorkload := w.workloads[in.ID]
+	receipt, hasReceipt := w.state.Receipts[in.ID]
+	w.mu.RUnlock()
+	if isWorkload {
 		fail(out, 403, "Workload devices cannot be removed from self-service")
 		return
 	}
-	if receipt, ok := w.state.Receipts[in.ID]; ok {
+	if hasReceipt {
 		if receipt.Workload {
 			fail(out, 403, "Workload devices cannot be removed from self-service")
 			return
@@ -496,45 +531,64 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 		return
 	}
 	w := a.workflow
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	next := append([]companyRequest{}, w.state.Requests...)
-	for i, entry := range next {
-		if entry.ID != in.ID {
+	var entry companyRequest
+	found := false
+	for i, candidate := range next {
+		if candidate.ID != in.ID {
 			continue
 		}
-		if (in.Decision == "revoked" && entry.Status != "approved") || (in.Decision != "revoked" && entry.Status != "pending") {
+		if (in.Decision == "revoked" && candidate.Status != "approved") || (in.Decision != "revoked" && candidate.Status != "pending") {
+			w.mu.Unlock()
 			fail(out, 409, "This request has already been reviewed")
 			return
 		}
 		if in.AutoAccess != nil && (!slices.Contains(w.state.Plan.Devices, in.AutoAccess.DestinationID) || w.state.Receipts[in.AutoAccess.DestinationID].ID != in.AutoAccess.DestinationID) {
+			w.mu.Unlock()
 			fail(out, 409, "Select a currently approved service device")
 			return
 		}
 		next[i].Status, next[i].Note = in.Decision, in.Note
 		next[i].AutoAccess = in.AutoAccess
 		next[i].Reviewer, next[i].ReviewedAt = actor(s), time.Now().UTC().Format(time.RFC3339)
-		if err := w.saveCompanyRequests(next, actor(s), "company-"+in.Decision, entry.ID); err != nil {
+		if err := w.saveCompanyRequests(next, actor(s), "company-"+in.Decision, candidate.ID); err != nil {
+			w.mu.Unlock()
 			fail(out, 503, "The decision could not be saved; try again")
 			return
 		}
-		if in.Decision == "revoked" {
-			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-			defer cancel()
-			for _, id := range append([]string{}, w.state.Plan.Devices...) {
-				receipt, ok := w.state.Receipts[id]
-				if !ok || receipt.Original.Email != entry.Email || googleSubject(receipt.ProviderID) != entry.Subject {
-					continue
-				}
-				if err := a.withdrawDeviceLocked(ctx, id, actor(s)); err != nil {
-					_ = a.blockWorkflow("Company access revocation could not be completed")
-					fail(out, 503, "Company access was withdrawn; device enforcement needs administrator reconciliation")
-					return
-				}
-			}
-		}
-		respond(out, 200, map[string]bool{"ok": true})
+		entry = candidate
+		found = true
+		break
+	}
+	if !found {
+		w.mu.Unlock()
+		fail(out, 404, "Request not found")
 		return
 	}
-	fail(out, 404, "Request not found")
+	var toWithdraw []string
+	if in.Decision == "revoked" {
+		for _, id := range w.state.Plan.Devices {
+			receipt, ok := w.state.Receipts[id]
+			if !ok || receipt.Original.Email != entry.Email || googleSubject(receipt.ProviderID) != entry.Subject {
+				continue
+			}
+			toWithdraw = append(toWithdraw, id)
+		}
+	}
+	w.mu.Unlock()
+	if in.Decision == "revoked" && len(toWithdraw) > 0 {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		for _, id := range toWithdraw {
+			if err := a.withdrawDeviceLocked(ctx, id, actor(s)); err != nil {
+				_ = a.blockWorkflow("Company access revocation could not be completed")
+				fail(out, 503, "Company access was withdrawn; device enforcement needs administrator reconciliation")
+				return
+			}
+		}
+	}
+	respond(out, 200, map[string]bool{"ok": true})
 }
