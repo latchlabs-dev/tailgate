@@ -1366,6 +1366,178 @@ test("Access controls and Migration bridge View all links navigate to pre-filter
   assert.ok(!h.element("main").textContent.includes("secret"));
 });
 
+const routesSnapshot = {
+  ...privateSnapshot,
+  nodes: [
+    {
+      id: "2", name: "build-01", givenName: "build-01",
+      ipAddresses: ["100.64.0.10"], online: true,
+      user: { id: "1", email: "alice@example.com" }, tags: ["tag:build"],
+      approvedRoutes: [],
+      availableRoutes: ["0.0.0.0/0", "::/0", "10.40.0.0/16"],
+    },
+    {
+      id: "4", name: "exit-london", givenName: "exit-london",
+      ipAddresses: ["100.64.0.20"], online: true,
+      user: { id: "1", email: "alice@example.com" }, tags: ["tag:exit"],
+      approvedRoutes: ["0.0.0.0/0", "::/0", "10.20.0.0/16"],
+      availableRoutes: ["0.0.0.0/0", "::/0", "10.20.0.0/16", "10.30.0.0/16"],
+    },
+    {
+      id: "5", name: "alice-macbook", givenName: "alice-macbook",
+      ipAddresses: ["100.64.0.2"], online: true,
+      user: { id: "1", email: "alice@example.com" }, tags: [],
+      approvedRoutes: [],
+      availableRoutes: [],
+    },
+  ],
+};
+
+test("Machines displays Pending routes badge and filters devices awaiting route review", async () => {
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(routesSnapshot)}; location.hash = '#machines'; render();`);
+  const rows = () => h.element("main").querySelectorAll("tbody tr");
+  assert.equal(rows().length, 3);
+  const rowByName = (name) => rows().find((r) => r.textContent.includes(name));
+  assert.match(rowByName("build-01").textContent, /Pending routes/);
+  assert.match(rowByName("exit-london").textContent, /Exit node/);
+  assert.match(rowByName("exit-london").textContent, /Pending routes/);
+  assert.doesNotMatch(rowByName("alice-macbook").textContent, /Pending routes/);
+
+  const statusSelect = h.element("main").querySelector("select");
+  statusSelect.value = "pending-routes";
+  await statusSelect.dispatch("change");
+  assert.equal(rows().length, 2);
+  assert.match(h.element("main").textContent, /build-01/);
+  assert.match(h.element("main").textContent, /exit-london/);
+  assert.doesNotMatch(h.element("main").textContent, /alice-macbook/);
+});
+
+test("device drawer toggles exit node and subnet routes, saves with CSRF, and refreshes state", async () => {
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(routesSnapshot)}; location.hash = '#machines'; render();`);
+  const exitRow = h.element("main").querySelectorAll("tbody tr").find((r) => r.textContent.includes("exit-london"));
+  const rowAction = exitRow.querySelector(".row-action");
+  const editRoutesBtn = rowAction.querySelectorAll(".menu button").find((b) => b.textContent === "Edit route settings…");
+  assert.ok(editRoutesBtn, "Edit route settings menu item is shown when writes are enabled");
+
+  await editRoutesBtn.dispatch("click");
+  assert.equal(h.element("drawer").open, true);
+  assert.match(h.element("drawer").textContent, /Route settings/);
+  assert.match(h.element("drawer").textContent, /Use as exit node/);
+  assert.match(h.element("drawer").textContent, /10\.20\.0\.0\/16/);
+  assert.match(h.element("drawer").textContent, /Approved/);
+  assert.match(h.element("drawer").textContent, /10\.30\.0\.0\/16/);
+  assert.match(h.element("drawer").textContent, /Awaiting approval/);
+
+  // Toggling exit node off clears both 0.0.0.0/0 and ::/0 without changing subnet checkboxes.
+  const exitSwitch = h.element("drawer").querySelector('[role="switch"]');
+  assert.equal(exitSwitch.attributes.get("aria-checked"), "true");
+  await exitSwitch.dispatch("click");
+  assert.equal(exitSwitch.attributes.get("aria-checked"), "false");
+
+  const checkboxes = h.element("drawer").querySelectorAll('input[type="checkbox"]');
+  assert.equal(checkboxes.length, 2);
+  assert.equal(checkboxes[0].checked, true);
+  assert.equal(checkboxes[1].checked, false);
+  checkboxes[1].checked = true;
+  await checkboxes[1].dispatch("change");
+
+  const save = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Save route settings");
+  const pending = save.dispatch("click");
+  const req = h.take("/api/machines/4/routes");
+  assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
+  assert.deepEqual(JSON.parse(req.options.body), { routes: ["10.20.0.0/16", "10.30.0.0/16"] });
+  req.reply({ ok: true });
+  await settle();
+
+  const updatedSnapshot = JSON.parse(JSON.stringify(routesSnapshot));
+  updatedSnapshot.nodes[1].approvedRoutes = ["10.20.0.0/16", "10.30.0.0/16"];
+  h.take("/api/snapshot").reply(updatedSnapshot);
+  await pending;
+
+  assert.equal(h.element("toast").textContent, "Route settings updated");
+  assert.equal(h.element("drawer").open, true);
+  assert.equal(h.element("drawer").querySelector('[role="switch"]').attributes.get("aria-checked"), "false");
+  assert.doesNotMatch(h.element("drawer").textContent, /Awaiting approval/);
+
+  // Closing the drawer restores focus to a connected control for exit-london in the refreshed table.
+  h.element("drawer").close();
+  assert.equal(h.document.activeElement.isConnected, true);
+});
+
+test("route save failure shows inline alert and preserves draft selections", async () => {
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(routesSnapshot)}; location.hash = '#machines'; render(); showDevice(data.nodes[0]);`);
+  const exitSwitch = h.element("drawer").querySelector('[role="switch"]');
+  assert.equal(exitSwitch.attributes.get("aria-checked"), "false");
+  await exitSwitch.dispatch("click");
+  assert.equal(exitSwitch.attributes.get("aria-checked"), "true");
+
+  const save = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Save route settings");
+  const pending = save.dispatch("click");
+  const req = h.take("/api/machines/2/routes");
+  assert.deepEqual(JSON.parse(req.options.body), { routes: ["0.0.0.0/0", "::/0"] });
+  req.reply({ error: "Headscale rejected the request (500)" }, 502);
+  await pending;
+
+  assert.equal(h.element("drawer").open, true);
+  assert.match(h.element("drawer").querySelector('[role="alert"]').textContent, /Headscale rejected/);
+  assert.equal(exitSwitch.attributes.get("aria-checked"), "true");
+  assert.equal(save.disabled, false);
+});
+
+test("read-only mode hides Edit route settings and disables route controls; workflow mode shows Access controls note", async () => {
+  const h = await signedIn();
+  const readOnly = { ...JSON.parse(JSON.stringify(routesSnapshot)), writes: false, workflow: workflowFixture };
+  h.run(`data = ${JSON.stringify(readOnly)}; location.hash = '#machines'; render();`);
+  const menuLabels = h.element("main").querySelectorAll(".menu button").map((b) => b.textContent);
+  assert.equal(menuLabels.includes("Edit route settings…"), false);
+
+  h.run("showDevice(data.nodes[1]);");
+  assert.equal(h.element("drawer").querySelector('[role="switch"]').disabled, true);
+  for (const cb of h.element("drawer").querySelectorAll('input[type="checkbox"]')) {
+    assert.equal(cb.disabled, true);
+  }
+  const saveBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Save route settings");
+  assert.equal(saveBtn, undefined);
+  assert.match(h.element("drawer").textContent, /governed by Access controls/);
+});
+
+test("workflow mode requires workflow.writes to edit route settings even when device writes are enabled", async () => {
+  const h = await signedIn();
+  const workflowReadOnly = {
+    ...JSON.parse(JSON.stringify(routesSnapshot)),
+    writes: true,
+    workflow: { ...workflowFixture, writes: false },
+  };
+  h.run(`data = ${JSON.stringify(workflowReadOnly)}; location.hash = '#machines'; render();`);
+  const menuLabels = h.element("main").querySelectorAll(".menu button").map((b) => b.textContent);
+  assert.equal(menuLabels.includes("Edit route settings…"), false);
+  assert.equal(menuLabels.includes("Rename…"), true);
+
+  h.run("showDevice(data.nodes[1]);");
+  assert.equal(h.element("drawer").querySelector('[role="switch"]').disabled, true);
+  assert.equal(
+    h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Save route settings"),
+    undefined,
+  );
+
+  const workflowWritable = {
+    ...JSON.parse(JSON.stringify(routesSnapshot)),
+    writes: true,
+    workflow: { ...workflowFixture, writes: true },
+  };
+  h.run(`data = ${JSON.stringify(workflowWritable)}; location.hash = '#machines'; render();`);
+  const writableLabels = h.element("main").querySelectorAll(".menu button").map((b) => b.textContent);
+  assert.equal(writableLabels.includes("Edit route settings…"), true);
+  h.run("showDevice(data.nodes[1]);");
+  assert.equal(h.element("drawer").querySelector('[role="switch"]').disabled, false);
+  assert.ok(
+    h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Save route settings"),
+  );
+});
+
 test("30s background polling refreshes data and 15s timer updates freshness label without re-rendering main", async () => {
   const h = await signedIn({ fakeTimers: true });
   assert.equal(h.element("freshness-label").textContent, "Updated just now");
