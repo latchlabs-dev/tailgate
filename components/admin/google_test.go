@@ -74,7 +74,14 @@ func newGoogleFixture(t *testing.T) *googleFixture {
 			if mode == "weak-key" {
 				n = []byte{1, 2, 3}
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kty": "RSA", "kid": "test-key", "alg": "RS256", "use": "sig", "n": base64.RawURLEncoding.EncodeToString(n), "e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(f.key.E)).Bytes())}}})
+			keys := []map[string]string{{"kty": "RSA", "kid": "test-key", "alg": "RS256", "use": "sig", "n": base64.RawURLEncoding.EncodeToString(n), "e": base64.RawURLEncoding.EncodeToString(big.NewInt(int64(f.key.E)).Bytes())}}
+			if mode == "mixed-keys" {
+				keys = append([]map[string]string{{"kty": "EC", "kid": "ec-key", "alg": "ES256", "use": "sig", "crv": "P-256", "x": "AQ", "y": "AQ"}, {"kty": "RSA", "kid": "enc-key", "alg": "RSA-OAEP", "use": "enc", "n": "AQ", "e": "AQAB"}}, keys...)
+			}
+			if mode == "only-foreign-keys" {
+				keys = []map[string]string{{"kty": "EC", "kid": "ec-key", "alg": "ES256", "use": "sig", "crv": "P-256", "x": "AQ", "y": "AQ"}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
 		case "/token":
 			f.mu.Lock()
 			f.calls++
@@ -614,6 +621,7 @@ func TestGoogleDiagnosticRateAndUnknownErrorsStayBounded(t *testing.T) {
 }
 func TestGoogleStartBudgetIsPerProxiedClient(t *testing.T) {
 	f := newGoogleFixture(t)
+	f.a.google.trustRealIP = true
 	start := func(realIP string) bool {
 		r := httptest.NewRequest("GET", "/auth/google/start", nil)
 		r.Host = "admin.example.com"
@@ -633,5 +641,19 @@ func TestGoogleStartBudgetIsPerProxiedClient(t *testing.T) {
 	}
 	if !start("198.51.100.8") {
 		t.Fatal("one client exhausted every client's sign-in")
+	}
+}
+func TestGoogleSigningKeysIgnoreOtherAlgorithms(t *testing.T) {
+	f := newGoogleFixture(t)
+	f.mode = "mixed-keys"
+	nonce := randomToken()
+	if _, err := f.a.google.validateIDToken(context.Background(), f.sign(t, map[string]any{"alg": "RS256", "kid": "test-key"}, f.claims(nonce)), nonce); err != nil {
+		t.Fatalf("RS256 token rejected because the key set also held other algorithms: %v", err)
+	}
+	g := newGoogleFixture(t)
+	g.mode = "only-foreign-keys"
+	nonce = randomToken()
+	if _, err := g.a.google.validateIDToken(context.Background(), g.sign(t, map[string]any{"alg": "RS256", "kid": "ec-key"}, g.claims(nonce)), nonce); err == nil {
+		t.Fatal("token accepted without any RS256 signing key")
 	}
 }

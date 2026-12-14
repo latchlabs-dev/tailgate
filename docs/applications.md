@@ -6,7 +6,7 @@ Tailgate's application CLI stages a database, an OIDC web application, an
 immutable container, and a private service endpoint. The reusable validator,
 plan renderer and phase runner are in `tools/applications.py`. Each installation
 supplies an adapter for its PostgreSQL, identity, registry, host, certificate
-and controller operations. The Azimut adapter and real host mapping belong in
+and controller operations. The deployment-specific adapter and real host mapping belong in
 the separate deployment repository.
 
 This is a CLI workflow. It does not add a deployment control to the

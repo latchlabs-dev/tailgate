@@ -284,6 +284,7 @@ func TestLoginBudgetIsPerProxiedClientAndCheckedBeforeToken(t *testing.T) {
 	u := httptest.NewServer(http.NotFoundHandler())
 	defer u.Close()
 	a := testApp(t, u.URL, false)
+	a.o.trustRealIP = true
 	login := func(token, remote, realIP string) int {
 		r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"token":"`+token+`"}`))
 		r.Host = "127.0.0.1:18100"
@@ -315,6 +316,20 @@ func TestLoginBudgetIsPerProxiedClientAndCheckedBeforeToken(t *testing.T) {
 	}
 	if code := login("wrong", "192.0.2.50:1234", "198.51.100.99"); code != 429 {
 		t.Fatalf("remote peer bypassed its budget with X-Real-IP: %d", code)
+	}
+	// A correct token returns its reserved attempt.
+	for i := 0; i < 6; i++ {
+		if code := login(testLogin, "127.0.0.1:40002", "198.51.100.9"); code != 200 {
+			t.Fatalf("repeated correct sign-in %d consumed the budget: %d", i, code)
+		}
+	}
+	// Without the opt-in, X-Real-IP is ignored and loopback callers share one budget.
+	a.o.trustRealIP = false
+	for i := 0; i < 5; i++ {
+		login("wrong", "127.0.0.1:40003", "198.51.100."+strconv.Itoa(20+i))
+	}
+	if code := login("wrong", "127.0.0.1:40003", "198.51.100.30"); code != 429 {
+		t.Fatalf("X-Real-IP trusted without opt-in: %d", code)
 	}
 }
 

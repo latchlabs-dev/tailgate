@@ -13,6 +13,13 @@ RuntimeDirectoryMode=0755
 Restart=on-failure
 RestartSec=5
 UMask=0077
+# Conservative sandbox: tailscaled still manages routes, netfilter and DNS, so
+# /etc stays writable and kernel modules (tun, nf_tables) can still autoload.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=true
+ProtectControlGroups=true
 MemoryMax=512M
 TasksMax=128
 

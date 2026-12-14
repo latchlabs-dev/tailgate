@@ -61,6 +61,7 @@ type googleFlow struct {
 	member          bool
 }
 type googleAuth struct {
+	trustRealIP                      bool
 	clientID, clientSecret, callback string
 	admins                           map[string]bool
 	memberDomains                    map[string]bool
@@ -327,7 +328,7 @@ func (g *googleAuth) pin(identity googleIdentity) error {
 	return nil
 }
 func (g *googleAuth) permitStart(r *http.Request) bool {
-	ip := clientIP(r)
+	ip := clientIP(r, g.trustRealIP)
 	if ip == "" {
 		return false
 	}
@@ -763,7 +764,12 @@ func (g *googleAuth) signingKey(ctx context.Context, kid string) (*rsa.PublicKey
 	}
 	keys := make(map[string]*rsa.PublicKey)
 	for _, value := range data.Keys {
-		if value.Kty != "RSA" || value.Kid == "" || len(value.Kid) > 128 || value.Alg != "RS256" || value.Use != "sig" || keys[value.Kid] != nil {
+		// Providers may publish other key types or algorithms alongside RS256
+		// keys (RFC 7517); they cannot verify an RS256 token, so skip them.
+		if value.Kty != "RSA" || value.Alg != "RS256" || value.Use != "sig" {
+			continue
+		}
+		if value.Kid == "" || len(value.Kid) > 128 || keys[value.Kid] != nil {
 			return nil, errors.New("invalid Google signing key")
 		}
 		n, errN := base64.RawURLEncoding.Strict().DecodeString(value.N)
@@ -776,6 +782,9 @@ func (g *googleAuth) signingKey(ctx context.Context, kid string) (*rsa.PublicKey
 			return nil, errors.New("unsafe Google RSA parameters")
 		}
 		keys[value.Kid] = &rsa.PublicKey{N: modulus, E: int(exponent)}
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("no Google RS256 signing keys")
 	}
 	g.mu.Lock()
 	g.keys, g.keysUntil = keys, time.Now().Add(ttl)

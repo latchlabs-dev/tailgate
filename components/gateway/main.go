@@ -115,8 +115,15 @@ func run(c Config) error {
 		if _, err = command("", "ip", "route", "replace", c.Pool, "via", c.TransitPeer, "dev", transit); err != nil {
 			return err
 		}
-		if _, err = command("", "ip", "rule", "add", "pref", "100", "to", c.Pool, "lookup", "main"); err != nil {
+		// A restart inside a persisting network namespace must not stack rules.
+		existing, err := command("", "ip", "rule", "show", "pref", "100", "to", c.Pool, "lookup", "main")
+		if err != nil {
 			return err
+		}
+		if len(strings.TrimSpace(string(existing))) == 0 {
+			if _, err = command("", "ip", "rule", "add", "pref", "100", "to", c.Pool, "lookup", "main"); err != nil {
+				return err
+			}
 		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

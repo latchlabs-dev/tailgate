@@ -637,12 +637,16 @@ func TestMemberDeviceRemovalOwnershipWorkloadAndPolicyFirst(t *testing.T) {
 	f.a.o.accessWrites = true
 
 	// Valid self-service removal: policy updated BEFORE Headscale node deletion, AutoExcluded persisted.
+	f.a.deviceAudit = &deviceAuditService{state: emptyDeviceAuditState()}
 	w := call(f.a, "POST", "/api/member/devices/remove", `{"id":"1","confirmation":"alice-laptop"}`, alice, aliceCSRF, f.a.o.origin, "127.0.0.1:18100")
 	if w.Code != 200 {
 		t.Fatalf("valid device remove failed: %d %s", w.Code, w.Body.String())
 	}
 	if len(f.mutations) != 2 || f.mutations[0] != "policy" || f.mutations[1] != "delete:1" {
 		t.Fatalf("expected policy withdrawal before node delete, got mutations: %+v", f.mutations)
+	}
+	if got := f.a.deviceAudit.state.Audit; len(got) != 1 || got[0].Action != "device-deleted" || got[0].DeviceID != "1" || got[0].Actor != "alice@example.com" || got[0].Device != "alice-laptop" {
+		t.Fatalf("member removal missing device audit entry: %+v", got)
 	}
 	if f.a.workflow.state.AutoExcluded["1"] != origReceipt.Fingerprint {
 		t.Fatalf("AutoExcluded fingerprint not recorded: %+v", f.a.workflow.state.AutoExcluded)

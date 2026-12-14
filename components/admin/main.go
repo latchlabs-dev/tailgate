@@ -36,7 +36,7 @@ type options struct {
 	listen, origin, upstream, keyFile, loginFile, configFile, googleFile string
 	workflowFile, operationsFile, publicSite, configServiceFile          string
 	deviceMetadataFile, deviceAuditFile                                  string
-	demo, writes, accessWrites, configWrites                             bool
+	demo, writes, accessWrites, configWrites, trustRealIP                bool
 }
 type session struct {
 	id      string
@@ -189,6 +189,9 @@ func newApp(o options) (*app, error) {
 				return nil, errors.New("Google authentication cannot have a token-login fallback")
 			}
 			a.google, e = loadGoogle(o.googleFile, o.origin)
+			if a.google != nil {
+				a.google.trustRealIP = o.trustRealIP
+			}
 			if e != nil {
 				return nil, e
 			}
@@ -474,17 +477,18 @@ func (a *app) sessionCookieName() string {
 	}
 	return "tailgate_session"
 }
+
 // clientIP returns the caller's address for rate limiting. The admin service
-// only listens on loopback behind the reverse proxy, which overwrites
-// X-Real-IP with its own peer address; that header is trusted only when the
-// direct peer is loopback, and never from a remote peer.
-func clientIP(r *http.Request) string {
+// only listens on loopback behind a reverse proxy. With trustRealIP (opt-in,
+// for a proxy that overwrites X-Real-IP with its peer address) that header is
+// used when the direct peer is loopback; it is never used from a remote peer.
+func clientIP(r *http.Request, trustRealIP bool) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	peer := net.ParseIP(host)
 	if err != nil || peer == nil {
 		return ""
 	}
-	if peer.IsLoopback() {
+	if trustRealIP && peer.IsLoopback() {
 		if values := r.Header.Values("X-Real-IP"); len(values) == 1 {
 			if real := net.ParseIP(strings.TrimSpace(values[0])); real != nil {
 				return real.String()
@@ -501,7 +505,7 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	if !body(w, r, &in) {
 		return
 	}
-	ip := clientIP(r)
+	ip := clientIP(r, a.o.trustRealIP)
 	now := time.Now()
 	a.mu.Lock()
 	for k, v := range a.attempts {
@@ -509,25 +513,10 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 			delete(a.attempts, k)
 		}
 	}
-	// The per-client budget is enforced before the token is tested, so an
-	// exhausted client cannot keep guessing. Clients are distinguished by
-	// clientIP, so one caller cannot exhaust another caller's budget.
-	if a.attempts[ip].count >= 5 {
-		a.mu.Unlock()
-		fail(w, 429, "Too many sign-in attempts. Try again in a minute.")
-		return
-	}
-	a.mu.Unlock()
-	h := sha256.Sum256([]byte(in.Token))
-	if !a.o.demo && subtle.ConstantTimeCompare(h[:], a.loginHash[:]) == 1 {
-		if s, ok := a.issueSession(w, "", "", time.Now().Add(8*time.Hour)); ok {
-			respond(w, 200, map[string]string{"csrf": s.csrf})
-		}
-		return
-	}
-	a.mu.Lock()
+	// Reserve an attempt before the token is tested, so an exhausted client
+	// cannot keep guessing and concurrent requests cannot overspend the budget.
 	v := a.attempts[ip]
-	if v.count == 0 && len(a.attempts) >= 256 {
+	if v.count >= 5 || (v.count == 0 && len(a.attempts) >= 256) {
 		a.mu.Unlock()
 		fail(w, 429, "Too many sign-in attempts. Try again in a minute.")
 		return
@@ -538,6 +527,23 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	v.count++
 	a.attempts[ip] = v
 	a.mu.Unlock()
+	h := sha256.Sum256([]byte(in.Token))
+	if !a.o.demo && subtle.ConstantTimeCompare(h[:], a.loginHash[:]) == 1 {
+		// A correct token returns its reservation; failed guesses keep theirs.
+		a.mu.Lock()
+		if v, ok := a.attempts[ip]; ok {
+			if v.count--; v.count <= 0 {
+				delete(a.attempts, ip)
+			} else {
+				a.attempts[ip] = v
+			}
+		}
+		a.mu.Unlock()
+		if s, ok := a.issueSession(w, "", "", time.Now().Add(8*time.Hour)); ok {
+			respond(w, 200, map[string]string{"csrf": s.csrf})
+		}
+		return
+	}
 	fail(w, 401, "Sign-in failed")
 }
 func (a *app) issueSession(w http.ResponseWriter, email, subject string, expires time.Time) (session, bool) {
@@ -1319,6 +1325,7 @@ func main() {
 	flag.BoolVar(&o.writes, "allow-device-changes", false, "enable authenticated rename/expire/remove")
 	flag.StringVar(&o.upstream, "headscale-url", "", "private Headscale HTTP(S) origin")
 	flag.StringVar(&o.keyFile, "api-key-file", "", "owner-only Headscale API credential file")
+	flag.BoolVar(&o.trustRealIP, "trust-proxy-real-ip", false, "key sign-in rate limits on X-Real-IP from a loopback reverse proxy that overwrites it with the client address")
 	flag.StringVar(&o.loginFile, "login-token-file", "", "owner-only separate admin login token (at least 32 characters)")
 	flag.StringVar(&o.configFile, "config-file", "", "read-only JSON Headscale configuration")
 	flag.StringVar(&o.googleFile, "google-config-file", "", "Google-only administrator authentication JSON configuration")

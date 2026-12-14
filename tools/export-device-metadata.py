@@ -45,7 +45,7 @@ def main():
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
-            os.fchmod(f.fileno(), 0o644)
+            os.fchmod(f.fileno(), 0o640)  # owner and service group only
         os.replace(temporary, destination)
         temporary = None
     finally:

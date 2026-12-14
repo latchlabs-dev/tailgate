@@ -5,6 +5,7 @@ server {
     ssl_certificate @@CERT@@;
     ssl_certificate_key @@KEY@@;
     ssl_protocols TLSv1.2 TLSv1.3;
+    add_header Strict-Transport-Security "max-age=31536000" always;
     # OAuth callbacks contain short-lived authorization codes; do not inherit request logging.
     access_log off;
     # Upstream errors can contain OAuth callback query strings too.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -525,6 +526,13 @@ func (a *app) memberRemoveDevice(out http.ResponseWriter, r *http.Request, s ses
 		fail(out, 502, err.Error())
 		return
 	}
+	// Self-service removal is recorded like an administrator deletion; a device
+	// that was still waiting for approval has no workflow audit entry otherwise.
+	entry := deviceAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: a.auditActor(s), Action: "device-deleted", DeviceID: in.ID, Device: name}
+	if err := a.deviceAudit.record(entry); err != nil {
+		log.Printf("device_audit_error action=member-delete id=%s actor=%q err=%v", in.ID, entry.Actor, err)
+	}
+	log.Printf("device_action action=member-delete id=%s actor=%q result=success", in.ID, entry.Actor)
 	respond(out, 200, map[string]bool{"ok": true})
 }
 
