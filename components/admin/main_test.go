@@ -323,6 +323,26 @@ func TestLoginBudgetIsPerProxiedClientAndCheckedBeforeToken(t *testing.T) {
 			t.Fatalf("repeated correct sign-in %d consumed the budget: %d", i, code)
 		}
 	}
+	// A full client table refuses unknown wrong guesses but still admits a correct token.
+	a.mu.Lock()
+	for i := 0; len(a.attempts) < 256; i++ {
+		a.attempts["203.0.113."+strconv.Itoa(i%250)+"-"+strconv.Itoa(i)] = attempt{count: 1, until: time.Now().Add(time.Minute)}
+	}
+	a.mu.Unlock()
+	if code := login(testLogin, "127.0.0.1:40004", "198.51.100.41"); code != 200 {
+		t.Fatalf("full table locked out a correct token: %d", code)
+	}
+	for i := 0; i < 5; i++ {
+		if code := login("wrong", "127.0.0.1:40004", "198.51.100."+strconv.Itoa(50+i)); code != 401 {
+			t.Fatalf("overflow guess %d returned %d", i, code)
+		}
+	}
+	if code := login("wrong", "127.0.0.1:40004", "198.51.100.60"); code != 429 {
+		t.Fatalf("full table allowed unlimited guesses from new clients: %d", code)
+	}
+	a.mu.Lock()
+	a.attempts = map[string]attempt{}
+	a.mu.Unlock()
 	// Without the opt-in, X-Real-IP is ignored and loopback callers share one budget.
 	a.o.trustRealIP = false
 	for i := 0; i < 5; i++ {

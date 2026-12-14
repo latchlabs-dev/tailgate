@@ -191,6 +191,9 @@ func newApp(o options) (*app, error) {
 			a.google, e = loadGoogle(o.googleFile, o.origin)
 			if a.google != nil {
 				a.google.trustRealIP = o.trustRealIP
+				if !o.trustRealIP {
+					log.Printf("auth_rate_limit_warning: --trust-proxy-real-ip is off; every caller through the loopback reverse proxy shares one sign-in budget")
+				}
 			}
 			if e != nil {
 				return nil, e
@@ -515,8 +518,15 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	}
 	// Reserve an attempt before the token is tested, so an exhausted client
 	// cannot keep guessing and concurrent requests cannot overspend the budget.
-	v := a.attempts[ip]
-	if v.count >= 5 || (v.count == 0 && len(a.attempts) >= 256) {
+	// When the client table is full, new clients share one overflow budget, so
+	// every token test is still charged and a correct token is not refused
+	// merely because many other clients failed.
+	key := ip
+	if a.attempts[key].count == 0 && len(a.attempts) >= 256 {
+		key = loginOverflowKey
+	}
+	v := a.attempts[key]
+	if v.count >= 5 {
 		a.mu.Unlock()
 		fail(w, 429, "Too many sign-in attempts. Try again in a minute.")
 		return
@@ -525,17 +535,17 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 		v.until = now.Add(time.Minute)
 	}
 	v.count++
-	a.attempts[ip] = v
+	a.attempts[key] = v
 	a.mu.Unlock()
 	h := sha256.Sum256([]byte(in.Token))
 	if !a.o.demo && subtle.ConstantTimeCompare(h[:], a.loginHash[:]) == 1 {
 		// A correct token returns its reservation; failed guesses keep theirs.
 		a.mu.Lock()
-		if v, ok := a.attempts[ip]; ok {
+		if v, ok := a.attempts[key]; ok {
 			if v.count--; v.count <= 0 {
-				delete(a.attempts, ip)
+				delete(a.attempts, key)
 			} else {
-				a.attempts[ip] = v
+				a.attempts[key] = v
 			}
 		}
 		a.mu.Unlock()
@@ -546,6 +556,10 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	}
 	fail(w, 401, "Sign-in failed")
 }
+
+// loginOverflowKey is not a valid IP, so no client can be keyed onto it directly.
+const loginOverflowKey = "*overflow*"
+
 func (a *app) issueSession(w http.ResponseWriter, email, subject string, expires time.Time) (session, bool) {
 	return a.issueRoleSession(w, email, subject, expires, false)
 }
