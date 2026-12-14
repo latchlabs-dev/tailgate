@@ -73,27 +73,12 @@ func TestSSHAccessActionValidation(t *testing.T) {
 	for _, c := range []struct {
 		action, period string
 		ok             bool
-	}{{"", "", true}, {"accept", "", true}, {"check", "", true}, {"check", "12h", true}, {"accept", "12h", false}, {"check", "30s", false}, {"check", "200h", false}, {"check", "soon", false}, {"deny", "", false}} {
+	}{{"", "", true}, {"accept", "", true}, {"check", "", false}, {"check", "12h", false}, {"accept", "12h", false}, {"deny", "", false}} {
 		p := w.sshAccess[0]
 		p.Action, p.CheckPeriod = c.action, c.period
 		if (validateSSHAccess([]sshAccessPin{p}) == nil) != c.ok {
 			t.Fatalf("action %q period %q: want ok=%v", c.action, c.period, c.ok)
 		}
-	}
-}
-func TestSSHAccessCheckModeCompiles(t *testing.T) {
-	w, p := sshFixture()
-	w.sshAccess[0].Action = "check"
-	raw, err := w.compileAccess(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var v compiledPolicy
-	if err = json.Unmarshal([]byte(raw), &v); err != nil {
-		t.Fatal(err)
-	}
-	if len(v.SSH) != 1 || v.SSH[0].Action != "check" || v.SSH[0].CheckPeriod != defaultCheckPeriod {
-		t.Fatalf("check rule not compiled: %+v", v.SSH)
 	}
 }
 func TestSSHAccessStatusExplainsActivation(t *testing.T) {
@@ -104,18 +89,6 @@ func TestSSHAccessStatusExplainsActivation(t *testing.T) {
 	p.Grants = nil
 	if s := w.sshAccessUnder(p); len(s) != 1 || s[0].Active || s[0].Reason == "" {
 		t.Fatalf("expected inactive pin with reason: %+v", s)
-	}
-}
-func TestNativeSSHCheckPolicy(t *testing.T) {
-	_, a, _, _ := nativeApprovalFixture(t)
-	w, p := sshFixture()
-	w.sshAccess[0].Action = "check"
-	raw, err := w.compileAccess(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = a.putPolicy(context.Background(), raw); err != nil {
-		t.Fatal("native controller rejected check-mode SSH policy:", err)
 	}
 }
 func TestSSHAccessPreviewProjectsNewDeviceReceipts(t *testing.T) {

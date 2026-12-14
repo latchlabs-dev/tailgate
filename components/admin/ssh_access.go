@@ -6,7 +6,6 @@ import (
 	"errors"
 	"regexp"
 	"slices"
-	"time"
 )
 
 // SSH pins authorize a specific host account between approved device identities.
@@ -19,8 +18,8 @@ type sshAccessPin struct {
 	SourceFingerprint      string `json:"source_fingerprint"`
 	DestinationFingerprint string `json:"destination_fingerprint"`
 	User                   string `json:"user"`
-	// Action is "accept" (default) or "check". Check requires a fresh
-	// Google re-authentication through the controller every CheckPeriod.
+	// Action must be "accept" (the default). Headscale check mode needs a
+	// user-owned source, and Tailgate-approved sources are tagged devices.
 	Action      string `json:"action,omitempty"`
 	CheckPeriod string `json:"check_period,omitempty"`
 }
@@ -59,17 +58,15 @@ func validateSSHAccess(pins []sshAccessPin) error {
 		switch p.Action {
 		case "", "accept":
 			if p.CheckPeriod != "" {
-				return errors.New("SSH check_period requires action check")
+				return errors.New("SSH check_period is not supported")
 			}
 		case "check":
-			if p.CheckPeriod != "" {
-				d, err := time.ParseDuration(p.CheckPeriod)
-				if err != nil || d < time.Minute || d > 168*time.Hour {
-					return errors.New("SSH check_period must be between 1m and 168h")
-				}
-			}
+			// Every Tailgate-approved source is a tagged device without a user
+			// owner; Headscale refuses check mode for such sources at login time,
+			// so a check pin would look active but never admit anyone.
+			return errors.New("SSH action check is unsupported for Tailgate-approved (tagged) sources; use accept")
 		default:
-			return errors.New("SSH action must be accept or check")
+			return errors.New("SSH action must be accept")
 		}
 		seen[p] = true
 	}
