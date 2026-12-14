@@ -577,6 +577,19 @@ func TestResponsesMustAnswerInsideThePool(t *testing.T) {
 	if validResponse(q, cut, end, testPool) {
 		t.Fatal("malformed answer accepted")
 	}
+	if validResponse(q, append(append([]byte(nil), inside...), 0xff), end, testPool) {
+		t.Fatal("trailing bytes after the records accepted")
+	}
+	extra := append(append([]byte(nil), inside...), 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 203, 0, 113, 7)
+	extra[11] = 1
+	if validResponse(q, extra, end, testPool) {
+		t.Fatal("out-of-pool address in the additional section accepted")
+	}
+	truncated := append([]byte(nil), inside...)
+	truncated[2] |= 2
+	if validResponse(q, truncated, end, testPool) {
+		t.Fatal("truncated upstream reply would be forwarded")
+	}
 }
 
 func FuzzValidResponse(f *testing.F) {

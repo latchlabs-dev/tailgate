@@ -106,40 +106,48 @@ func exchangeTCP(c net.Conn, q []byte) ([]byte, error) {
 	return response, nil
 }
 
-func validResponse(q, response []byte, end int, pool netip.Prefix) bool {
+// echoesQuery checks the header and question of an upstream reply.
+func echoesQuery(q, response []byte, end int) bool {
 	return len(response) >= end &&
 		len(response) <= 4096 &&
 		bytes.Equal(q[:2], response[:2]) &&
 		response[2]&0x80 != 0 &&
 		bytes.Equal(q[4:6], response[4:6]) &&
-		bytes.Equal(q[12:end], response[12:end]) &&
-		answersInPool(response, end, pool)
+		bytes.Equal(q[12:end], response[12:end])
 }
 
-// answersInPool reports whether every IPv4 answer lies inside the destination
-// pool. Only pool addresses are routed through the gateway, so any other
-// address would send a client somewhere this bridge never approved.
-func answersInPool(r []byte, end int, pool netip.Prefix) bool {
-	truncated := r[2]&2 != 0
-	count := int(binary.BigEndian.Uint16(r[6:8]))
+// truncatedReply reports an upstream reply that set TC; it is never forwarded.
+func truncatedReply(response []byte) bool { return response[2]&2 != 0 }
+
+func validResponse(q, response []byte, end int, pool netip.Prefix) bool {
+	return echoesQuery(q, response, end) && !truncatedReply(response) && recordsInPool(response, end, pool)
+}
+
+// recordsInPool parses every answer, authority and additional record and
+// requires the parse to consume the reply exactly. Every IPv4 address record
+// must lie inside the destination pool: only pool addresses are routed through
+// the gateway, so any other address would send a client somewhere this bridge
+// never approved.
+func recordsInPool(r []byte, end int, pool netip.Prefix) bool {
+	count := int(binary.BigEndian.Uint16(r[6:8])) + int(binary.BigEndian.Uint16(r[8:10])) + int(binary.BigEndian.Uint16(r[10:12]))
 	i := end
 	for n := 0; n < count; n++ {
 		var ok bool
 		if i, ok = skipName(r, i); !ok || i+10 > len(r) {
-			return truncated && ok
+			return false
 		}
 		kind, class := binary.BigEndian.Uint16(r[i:i+2]), binary.BigEndian.Uint16(r[i+2:i+4])
 		size := int(binary.BigEndian.Uint16(r[i+8 : i+10]))
 		i += 10
 		if i+size > len(r) {
-			return truncated
+			return false
 		}
 		if kind == 1 && (class != 1 || size != 4 || !pool.Contains(netip.AddrFrom4([4]byte(r[i:i+4])))) {
 			return false
 		}
 		i += size
 	}
-	return true
+	return i == len(r)
 }
 
 func skipName(b []byte, i int) (int, bool) {
@@ -183,6 +191,12 @@ func resolve(q []byte, upstream, domain, network string, pool netip.Prefix) []by
 			n, err = c.Read(response)
 			response = response[:n]
 		}
+	}
+	if err == nil && network == "udp" && echoesQuery(q, response, end) && truncatedReply(response) {
+		// Never relay a partial record set; the client retries over TCP.
+		r := answer(q, end, 0)
+		r[2] |= 2
+		return r
 	}
 	if err != nil || !validResponse(q, response, end, pool) {
 		return answer(q, end, 2)
