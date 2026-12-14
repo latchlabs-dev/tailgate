@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -279,22 +280,41 @@ func TestDemoIsolationConcurrentActions(t *testing.T) {
 	}
 }
 
-func TestCorrectTokenSurvivesSharedSourceInvalidAttemptBudget(t *testing.T) {
+func TestLoginBudgetIsPerProxiedClientAndCheckedBeforeToken(t *testing.T) {
 	u := httptest.NewServer(http.NotFoundHandler())
 	defer u.Close()
 	a := testApp(t, u.URL, false)
+	login := func(token, remote, realIP string) int {
+		r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"token":"`+token+`"}`))
+		r.Host = "127.0.0.1:18100"
+		r.RemoteAddr = remote
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", a.o.origin)
+		if realIP != "" {
+			r.Header.Set("X-Real-IP", realIP)
+		}
+		w := httptest.NewRecorder()
+		a.handler().ServeHTTP(w, r)
+		return w.Code
+	}
 	for i := 0; i < 8; i++ {
-		w := call(a, "POST", "/api/login", `{"token":"wrong"}`, "", "", a.o.origin, "127.0.0.1:18100")
-		if (i < 5 && w.Code != 401) || (i >= 5 && w.Code != 429) {
-			t.Fatalf("invalid attempt %d returned %d", i, w.Code)
+		code := login("wrong", "127.0.0.1:40000", "198.51.100.7")
+		if (i < 5 && code != 401) || (i >= 5 && code != 429) {
+			t.Fatalf("invalid attempt %d returned %d", i, code)
 		}
 	}
-	cookie, _ := authorized(t, a)
-	if cookie == "" {
-		t.Fatal("correct credential locked out by shared source")
+	if code := login(testLogin, "127.0.0.1:40000", "198.51.100.7"); code != 429 {
+		t.Fatalf("exhausted client could still test a token: %d", code)
 	}
-	if w := call(a, "POST", "/api/login", `{"token":"wrong"}`, "", "", a.o.origin, "127.0.0.1:18100"); w.Code != 429 {
-		t.Fatal("valid login must not erase the invalid-attempt budget")
+	if code := login(testLogin, "127.0.0.1:40001", "198.51.100.8"); code != 200 {
+		t.Fatalf("another proxied client was locked out: %d", code)
+	}
+	// X-Real-IP from a non-loopback peer is ignored.
+	for i := 0; i < 5; i++ {
+		login("wrong", "192.0.2.50:1234", "198.51.100."+strconv.Itoa(10+i))
+	}
+	if code := login("wrong", "192.0.2.50:1234", "198.51.100.99"); code != 429 {
+		t.Fatalf("remote peer bypassed its budget with X-Real-IP: %d", code)
 	}
 }
 

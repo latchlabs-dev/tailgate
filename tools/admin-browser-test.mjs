@@ -720,15 +720,13 @@ test("access proposals require a separate review before an approval request", as
 });
 test("company requests reach the administrator and require explicit review", async () => {
   const h = await signedIn();
-  const w = { ...workflowFixture, requests: [{id:"company-request",email:"bob@example.com",reason:"Need work tools",status:"pending",created_at:"2026-01-01T12:00:00Z"}] };
+  const w = { ...workflowFixture, devices: [...(workflowFixture.devices || []), {id:"1",name:"work-server",approved:true}], services: [{name:"Work dashboard",destination_id:"1",port:"tcp:8443"}], requests: [{id:"company-request",email:"bob@example.com",reason:"Need work tools",status:"pending",created_at:"2026-01-01T12:00:00Z"}] };
   h.run(`data.workflow=${JSON.stringify(w)};location.hash='#access';render();`);
   assert.ok(h.element("main").textContent.includes("Company access requested"));
   await h.element("main").querySelectorAll("button").find(b=>b.textContent==="Review request").dispatch("click");
   assert.equal(h.requests.length,0);
   assert.ok(h.element("modal").textContent.includes("Devices enrolled with this verified Google account will be approved automatically"));
-  h.element("modal").querySelector("#review-service-destination").value = "1";
-  h.element("modal").querySelector("#review-service-name").value = "Work dashboard";
-  h.element("modal").querySelector("#review-service-port").value = "tcp:8443";
+  h.element("modal").querySelector("#review-service-destination").value = "0";
   const action = h.element("modal").querySelectorAll("button").find(b=>b.textContent==="Approve company access").dispatch("click");
   const request = h.take("/api/requests/review");
   assert.deepEqual(JSON.parse(request.options.body),{id:"company-request",decision:"approved",note:"",auto_access:{service:"Work dashboard",destination_id:"1",port:"tcp:8443"}});
@@ -3092,9 +3090,7 @@ test("reviewCompanyRequest renders explicit labels across approve, decline, and 
 
     if (decision === "approved") {
       for (const [id, text, tag] of [
-        ["review-service-destination", "Service device (optional)", "select"],
-        ["review-service-name", "Service name", "input"],
-        ["review-service-port", "Service port", "input"],
+        ["review-service-destination", "Service (optional)", "select"],
       ]) {
         const lbl = modal.querySelector(`label[for="${id}"]`);
         const ctrl = modal.querySelector(`#${id}`);
@@ -3103,6 +3099,8 @@ test("reviewCompanyRequest renders explicit labels across approve, decline, and 
         assert.ok(ctrl && ctrl.tagName === tag);
         assert.equal(ctrl.attributes.has("aria-label"), false);
       }
+      assert.equal(modal.querySelector("#review-service-name"), null, "free-form service name removed");
+      assert.equal(modal.querySelector("#review-service-port"), null, "free-form service port removed");
     } else {
       assert.equal(modal.querySelector("#review-service-destination"), null);
     }

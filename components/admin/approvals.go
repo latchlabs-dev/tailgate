@@ -81,6 +81,7 @@ type workflowAudit struct {
 	Action   string `json:"action"`
 	Proposal string `json:"proposal,omitempty"`
 	Revision uint64 `json:"revision"`
+	Detail   string `json:"detail,omitempty"`
 }
 type workflowState struct {
 	UserAccess     []userServiceAccess      `json:"user_access,omitempty"`

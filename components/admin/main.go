@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -473,6 +474,26 @@ func (a *app) sessionCookieName() string {
 	}
 	return "tailgate_session"
 }
+// clientIP returns the caller's address for rate limiting. The admin service
+// only listens on loopback behind the reverse proxy, which overwrites
+// X-Real-IP with its own peer address; that header is trusted only when the
+// direct peer is loopback, and never from a remote peer.
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	peer := net.ParseIP(host)
+	if err != nil || peer == nil {
+		return ""
+	}
+	if peer.IsLoopback() {
+		if values := r.Header.Values("X-Real-IP"); len(values) == 1 {
+			if real := net.ParseIP(strings.TrimSpace(values[0])); real != nil {
+				return real.String()
+			}
+		}
+	}
+	return peer.String()
+}
+
 func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Token string `json:"token"`
@@ -480,16 +501,7 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 	if !body(w, r, &in) {
 		return
 	}
-	h := sha256.Sum256([]byte(in.Token))
-	if !a.o.demo && subtle.ConstantTimeCompare(h[:], a.loginHash[:]) == 1 {
-		// A shared proxy IP's invalid-attempt budget cannot lock out a correct
-		// high-entropy operator credential. Never trust forwarding headers here.
-		if s, ok := a.issueSession(w, "", "", time.Now().Add(8*time.Hour)); ok {
-			respond(w, 200, map[string]string{"csrf": s.csrf})
-		}
-		return
-	}
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	ip := clientIP(r)
 	now := time.Now()
 	a.mu.Lock()
 	for k, v := range a.attempts {
@@ -497,8 +509,25 @@ func (a *app) login(w http.ResponseWriter, r *http.Request) {
 			delete(a.attempts, k)
 		}
 	}
+	// The per-client budget is enforced before the token is tested, so an
+	// exhausted client cannot keep guessing. Clients are distinguished by
+	// clientIP, so one caller cannot exhaust another caller's budget.
+	if a.attempts[ip].count >= 5 {
+		a.mu.Unlock()
+		fail(w, 429, "Too many sign-in attempts. Try again in a minute.")
+		return
+	}
+	a.mu.Unlock()
+	h := sha256.Sum256([]byte(in.Token))
+	if !a.o.demo && subtle.ConstantTimeCompare(h[:], a.loginHash[:]) == 1 {
+		if s, ok := a.issueSession(w, "", "", time.Now().Add(8*time.Hour)); ok {
+			respond(w, 200, map[string]string{"csrf": s.csrf})
+		}
+		return
+	}
+	a.mu.Lock()
 	v := a.attempts[ip]
-	if v.count >= 5 || len(a.attempts) >= 256 {
+	if v.count == 0 && len(a.attempts) >= 256 {
 		a.mu.Unlock()
 		fail(w, 429, "Too many sign-in attempts. Try again in a minute.")
 		return
@@ -1101,6 +1130,35 @@ func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request, s session) {
 	respond(w, 200, map[string]any{"succeeded": succeeded, "failed": failed})
 }
 
+// routeChangeAllowed reports why a route change must be refused under the
+// approval workflow. The caller must hold opMu.
+func (w *workflow) routeChangeAllowed(id string) (string, int) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.state.Blocked != "" || w.state.Pending != "" {
+		return "Access changes are temporarily paused while an administrator reconciles the workflow", 409
+	}
+	if !slices.Contains(w.state.Plan.Devices, id) {
+		return "Routes can only be approved for approved devices", 403
+	}
+	return "", 0
+}
+
+func hasExitRoute(routes []string) bool {
+	return slices.Contains(routes, "0.0.0.0/0") || slices.Contains(routes, "::/0")
+}
+
+// routeSummary lists exact CIDRs for the audit trail, bounded for storage.
+func routeSummary(routes []string) string {
+	if len(routes) == 0 {
+		return "none"
+	}
+	if len(routes) > 16 {
+		return strings.Join(routes[:16], ",") + fmt.Sprintf(",+%d more", len(routes)-16)
+	}
+	return strings.Join(routes, ",")
+}
+
 func validateRoutes(submitted, available, approved []string) ([]string, error) {
 	if submitted == nil {
 		return nil, errors.New("Route selection is required")
@@ -1167,6 +1225,16 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 		}
 		a.demo.Nodes[index].Routes = clean
 	} else {
+		if a.workflow != nil {
+			// Route approval changes the effective network, so it follows the same
+			// serialization, lockdown, and approved-device rules as access changes.
+			a.workflow.opMu.Lock()
+			defer a.workflow.opMu.Unlock()
+			if msg, code := a.workflow.routeChangeAllowed(id); msg != "" {
+				fail(w, code, msg)
+				return
+			}
+		}
 		var v struct {
 			Node node `json:"node"`
 		}
@@ -1181,6 +1249,16 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 			fail(w, 400, err.Error())
 			return
 		}
+		if a.workflow != nil && hasExitRoute(clean) && !hasExitRoute(v.Node.Routes) {
+			a.workflow.mu.RLock()
+			pinned := a.workflow.workloads[id].ID != ""
+			a.workflow.mu.RUnlock()
+			if !pinned {
+				fail(w, 403, "Exit-node routes require an approved pinned workload")
+				return
+			}
+		}
+		previous := append([]string(nil), v.Node.Routes...)
 		payload := struct {
 			Routes []string `json:"routes"`
 		}{Routes: clean}
@@ -1192,9 +1270,9 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 		if a.workflow != nil {
 			a.workflow.mu.Lock()
 			prevAudit := append([]workflowAudit{}, a.workflow.state.Audit...)
-			actionDesc := fmt.Sprintf("updated routes for device %s (%d approved)", id, len(clean))
+			actionDesc := fmt.Sprintf("updated routes for device %s: %s -> %s", id, routeSummary(previous), routeSummary(clean))
 			if len(clean) == 0 {
-				actionDesc = fmt.Sprintf("cleared routes for device %s", id)
+				actionDesc = fmt.Sprintf("cleared routes for device %s (was %s)", id, routeSummary(previous))
 			}
 			a.workflow.record(actor(s), actionDesc, "")
 			if a.workflow.store != nil {

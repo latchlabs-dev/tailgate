@@ -327,8 +327,8 @@ func (g *googleAuth) pin(identity googleIdentity) error {
 	return nil
 }
 func (g *googleAuth) permitStart(r *http.Request) bool {
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
+	ip := clientIP(r)
+	if ip == "" {
 		return false
 	}
 	now := time.Now()
@@ -346,9 +346,10 @@ func (g *googleAuth) permitStart(r *http.Request) bool {
 	if !now.Before(entry.until) {
 		entry = attempt{until: now.Add(time.Minute)}
 	}
-	// At most 60 new transactions per minute globally keeps five-minute state
-	// far below its 1024-entry cap; direct-IP limits do not trust proxy headers.
-	if entry.count >= 15 || g.startGlobal.count >= 60 {
+	// At most 150 new transactions per minute globally keeps five-minute state
+	// below its 1024-entry cap. The per-client budget keys on clientIP, which
+	// trusts only the loopback reverse proxy's X-Real-IP.
+	if entry.count >= 15 || g.startGlobal.count >= 150 {
 		return false
 	}
 	entry.count++

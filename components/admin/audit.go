@@ -257,6 +257,9 @@ func formatDeviceDetails(e deviceAudit) string {
 }
 
 func formatWorkflowDetails(e workflowAudit) string {
+	if e.Detail != "" {
+		e.Action += " · " + e.Detail
+	}
 	if e.Proposal != "" {
 		if e.Action == "approved" {
 			return fmt.Sprintf("Proposal %s applied · revision %d", e.Proposal, e.Revision)

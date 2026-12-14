@@ -107,7 +107,7 @@ def run(artifacts):
                 proxy=(bundle/'controller.nginx.conf').read_text().replace('control.example.com',side+'.example.com').replace('listen 443 ssl','listen 8443 ssl')
                 proxy=proxy.replace('/var/lib/tailgate/acme/certificates/'+side+'.example.com.crt','/cert/server.crt').replace('/var/lib/tailgate/acme/certificates/'+side+'.example.com.key','/cert/server.key')
                 if side == 'hosted':
-                    locations=''.join('location '+path+' { proxy_set_header Host $http_host; proxy_pass http://127.0.0.1:18100; }' for path in ('/gateway-config/', '/api/bridge-config', '/api/login'))
+                    locations=''.join('location '+path+' { proxy_set_header Host $http_host; proxy_set_header X-Real-IP $remote_addr; proxy_pass http://127.0.0.1:18100; }' for path in ('/gateway-config/', '/api/bridge-config', '/api/login'))
                     proxy=proxy.replace('server {','server { '+locations,1)
                 (root/(side+'.nginx')).write_text('pid /tmp/nginx.pid; events {} http { client_body_temp_path /tmp/body; proxy_temp_path /tmp/proxy; fastcgi_temp_path /tmp/fcgi; uwsgi_temp_path /tmp/uwsgi; scgi_temp_path /tmp/scgi; '+proxy+' }')
                 nginx=create(side+'-proxy','--network',network,'--network-alias',side+'.example.com',*hardening(os.getuid(),os.getgid()),

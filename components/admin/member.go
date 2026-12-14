@@ -97,6 +97,11 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 		next.Revision++
 	}
 	auditEntry := workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: who, Action: action, Proposal: id, Revision: next.Revision}
+	for _, request := range requests {
+		if request.ID == id && action == "company-approved" && request.AutoAccess != nil {
+			auditEntry.Detail = fmt.Sprintf("automatic access %s on %s %s", request.AutoAccess.Service, request.AutoAccess.DestinationID, request.AutoAccess.Port)
+		}
+	}
 	if memberRequestAuditAction(action) {
 		next.MemberAudit = append(next.MemberAudit, auditEntry)
 		if len(next.MemberAudit) > 512 {
@@ -561,6 +566,13 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 		if in.AutoAccess != nil && (!slices.Contains(w.state.Plan.Devices, in.AutoAccess.DestinationID) || w.state.Receipts[in.AutoAccess.DestinationID].ID != in.AutoAccess.DestinationID) {
 			w.mu.Unlock()
 			fail(out, 409, "Select a currently approved service device")
+			return
+		}
+		if in.AutoAccess != nil && !slices.ContainsFunc(serviceInventory(w.state), func(s serviceDefinition) bool {
+			return s.Destination == in.AutoAccess.DestinationID && s.Port == in.AutoAccess.Port
+		}) {
+			w.mu.Unlock()
+			fail(out, 409, "Select a service from the approved service catalog")
 			return
 		}
 		next[i].Status, next[i].Note = in.Decision, in.Note

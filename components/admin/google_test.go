@@ -612,3 +612,26 @@ func TestGoogleDiagnosticRateAndUnknownErrorsStayBounded(t *testing.T) {
 		t.Fatal("unknown diagnostics leaked values or unbounded categories")
 	}
 }
+func TestGoogleStartBudgetIsPerProxiedClient(t *testing.T) {
+	f := newGoogleFixture(t)
+	start := func(realIP string) bool {
+		r := httptest.NewRequest("GET", "/auth/google/start", nil)
+		r.Host = "admin.example.com"
+		r.RemoteAddr = "127.0.0.1:40000"
+		r.Header.Set("X-Real-IP", realIP)
+		w := httptest.NewRecorder()
+		f.a.handler().ServeHTTP(w, r)
+		return w.Code == 303 && !strings.Contains(w.Header().Get("Location"), "reason=busy")
+	}
+	for i := 0; i < 15; i++ {
+		if !start("198.51.100.7") {
+			t.Fatalf("start %d refused", i)
+		}
+	}
+	if start("198.51.100.7") {
+		t.Fatal("per-client start budget not enforced")
+	}
+	if !start("198.51.100.8") {
+		t.Fatal("one client exhausted every client's sign-in")
+	}
+}

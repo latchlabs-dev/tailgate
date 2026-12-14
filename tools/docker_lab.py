@@ -133,7 +133,7 @@ def up(root, artifacts, ui_port, https_port):
             'client_body_temp_path /tmp/body; proxy_temp_path /tmp/proxy; fastcgi_temp_path /tmp/fcgi; '
             'uwsgi_temp_path /tmp/uwsgi; scgi_temp_path /tmp/scgi;\n'+conf+
             '\nserver { listen 8081; access_log off; location / { proxy_pass http://127.0.0.1:18100; '
-            'proxy_set_header Host $http_host; proxy_buffering off; } }\n}\n')
+            'proxy_set_header Host $http_host; proxy_set_header X-Real-IP $remote_addr; proxy_buffering off; } }\n}\n')
         network = state['prefix']; command('docker','network','create',network)
         state['networks'].append(network); save()
         gateway = state['prefix']+'-gateway'

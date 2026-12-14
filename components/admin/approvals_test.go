@@ -764,8 +764,31 @@ func TestRouteApprovalWorkflowGateAndAudit(t *testing.T) {
 		t.Fatalf("blocked route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.workflow.state.Audit)
 	}
 
-	// Enabling accessWrites allows route approval and records a durable audit entry.
+	// Enabling accessWrites still refuses unapproved devices, lockdown, and
+	// exit routes on devices that are not pinned workloads.
 	f.a.o.accessWrites = true
+	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 || !strings.Contains(w.Body.String(), "approved devices") {
+		t.Fatalf("route approval for unapproved device: status %d body %s", w.Code, w.Body.String())
+	}
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Plan.Devices = []string{"1"}
+	f.a.workflow.state.Blocked = "test lockdown"
+	f.a.workflow.mu.Unlock()
+	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("route approval during lockdown: status %d body %s", w.Code, w.Body.String())
+	}
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Blocked = ""
+	f.a.workflow.mu.Unlock()
+	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 || !strings.Contains(w.Body.String(), "pinned workload") {
+		t.Fatalf("exit route for unpinned device: status %d body %s", w.Code, w.Body.String())
+	}
+	if len(f.mutations) != 0 || len(f.a.workflow.state.Audit) != 0 {
+		t.Fatalf("refused route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.workflow.state.Audit)
+	}
+	f.a.workflow.mu.Lock()
+	f.a.workflow.workloads = map[string]workloadPin{"1": {ID: "1"}}
+	f.a.workflow.mu.Unlock()
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
 		t.Fatalf("route approval with accessWrites: status %d body %s", w.Code, w.Body.String())
 	}
@@ -773,7 +796,7 @@ func TestRouteApprovalWorkflowGateAndAudit(t *testing.T) {
 		t.Fatalf("expected 1 audit entry, got %d", len(f.a.workflow.state.Audit))
 	}
 	entry := f.a.workflow.state.Audit[0]
-	if entry.Actor != "private operator" || entry.Action != "updated routes for device 1 (3 approved)" {
+	if entry.Actor != "private operator" || entry.Action != "updated routes for device 1: none -> 0.0.0.0/0,::/0,10.20.0.0/16" {
 		t.Fatalf("unexpected audit entry: %+v", entry)
 	}
 	var persisted workflowState
@@ -789,7 +812,7 @@ func TestRouteApprovalWorkflowGateAndAudit(t *testing.T) {
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":[]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
 		t.Fatalf("clear routes with accessWrites: status %d body %s", w.Code, w.Body.String())
 	}
-	if len(f.a.workflow.state.Audit) != 2 || f.a.workflow.state.Audit[1].Action != "cleared routes for device 1" {
+	if len(f.a.workflow.state.Audit) != 2 || f.a.workflow.state.Audit[1].Action != "cleared routes for device 1 (was 0.0.0.0/0,::/0,10.20.0.0/16)" {
 		t.Fatalf("unexpected clear routes audit: %+v", f.a.workflow.state.Audit)
 	}
 }
@@ -802,6 +825,7 @@ func TestRouteApprovalSucceedsWhenAuditWriteFails(t *testing.T) {
 	f.a.o.writes = true
 	f.a.o.accessWrites = true
 
+	f.a.workflow.state.Plan.Devices = []string{"1"}
 	// Point the workflow store at a missing directory so the post-mutation audit write fails.
 	f.a.workflow.store.path = filepath.Join(t.TempDir(), "missing", "ledger.json")
 

@@ -133,3 +133,26 @@ func TestRevokedCompanyAccessWithdrawsDevicesAndStopsLaterAdmission(t *testing.T
 		t.Fatal("revoked identity was readmitted")
 	}
 }
+
+func TestCompanyAutoAccessRequiresCatalogService(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	request := approvedCompanyRequest("alice@example.com", "subject-1", nil)
+	request.Status = "pending"
+	f.a.workflow.state.Requests = []companyRequest{request}
+	f.a.workflow.state.Services = []serviceDefinition{{Name: "Satellite", Destination: "2", Port: "tcp:8443"}}
+	review := func(port string) int {
+		body := `{"id":"` + request.ID + `","decision":"approved","auto_access":{"service":"Satellite","destination_id":"2","port":"` + port + `"}}`
+		return call(f.a, "POST", "/api/requests/review", body, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100").Code
+	}
+	if code := review("tcp:5432"); code != 409 || f.a.workflow.state.Requests[0].Status != "pending" {
+		t.Fatalf("uncatalogued port accepted: %d %+v", code, f.a.workflow.state.Requests[0])
+	}
+	if code := review("tcp:8443"); code != 200 {
+		t.Fatalf("catalogued service refused: %d", code)
+	}
+	audit := f.a.workflow.state.Audit[len(f.a.workflow.state.Audit)-1]
+	if audit.Action != "company-approved" || audit.Detail != "automatic access Satellite on 2 tcp:8443" {
+		t.Fatalf("audit lacks automatic access target: %+v", audit)
+	}
+}

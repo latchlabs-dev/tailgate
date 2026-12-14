@@ -1989,16 +1989,18 @@ function canRevokeUser(u) {
 function reviewCompanyRequest(entry, decision) {
   const w = data.workflow;
   const note = el("textarea", {rows:"3", maxlength:"1000", placeholder:"Optional note for the requester"});
-  const destination = el("select", {}, el("option", {value:""}, "No service grant"), ...(w.devices || []).filter(n => n.approved).map(n => el("option", {value:n.id}, n.name + " (#" + n.id + ")")));
-  const service = el("input", {type:"text", maxlength:"64", placeholder:"Service name (for example, Satellite)"});
-  const port = el("input", {type:"text", placeholder:"tcp:8443"});
+  // Automatic access is limited to the saved service catalog; the server enforces the same rule.
+  const approvedDevices = new Map((w.devices || []).filter(n => n.approved).map(n => [String(n.id), n]));
+  const catalog = (w.services || []).filter(s => approvedDevices.has(String(s.destination_id)));
+  const destination = el("select", {}, el("option", {value:""}, "No service grant"), ...catalog.map((s, i) => el("option", {value:String(i)}, s.name + " · " + approvedDevices.get(String(s.destination_id)).name + " (#" + s.destination_id + ") " + s.port)));
   const error = el("p", {class:"error", role:"alert"});
   error.hidden = true;
   const submit = button(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline request", decision === "approved" ? "primary" : "danger", async () => {
     const epoch = authEpoch;
     submit.disabled = true;
     try {
-      const auto_access = decision === "approved" && destination.value ? {service:service.value.trim(), destination_id:destination.value, port:port.value.trim()} : undefined;
+      const chosen = decision === "approved" && destination.value ? catalog[Number(destination.value)] : undefined;
+      const auto_access = chosen ? {service:chosen.name.slice(0, 64), destination_id:chosen.destination_id, port:chosen.port} : undefined;
       await request("/api/requests/review", {id:entry.id, decision, note:note.value, auto_access});
       if (epoch !== authEpoch) return;
       closeOverlaysForRefresh();
@@ -2009,11 +2011,9 @@ function reviewCompanyRequest(entry, decision) {
   showDialog(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline company access",
     el("p", {}, entry.email),
     entry.reason ? el("p", {}, entry.reason) : null,
-    el("p", {}, decision === "approved" ? "Devices enrolled with this verified Google account will be approved automatically. Choose an exact service and port if they should receive one." : decision === "revoked" ? "This stops future automatic device admission and withdraws this person's approved device and service grants. It does not disable their Google account." : "This request will be declined."),
+    el("p", {}, decision === "approved" ? "Devices enrolled with this verified Google account will be approved automatically. Choose a service from the catalog if they should receive one." : decision === "revoked" ? "This stops future automatic device admission and withdraws this person's approved device and service grants. It does not disable their Google account." : "This request will be declined."),
     decision === "approved" ? el("div", {},
-      labeledField("review-service-destination", "Service device (optional)", destination),
-      labeledField("review-service-name", "Service name", service),
-      labeledField("review-service-port", "Service port", port)) : null,
+      labeledField("review-service-destination", "Service (optional)", destination)) : null,
     labeledField("review-request-note", "Note for the requester", note), error, submit);
 }
 function revokeUser(u) {
