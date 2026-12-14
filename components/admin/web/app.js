@@ -13,6 +13,7 @@ let data = null,
   approvalFilter = "all",
   sortBy = "name",
   sortDir = "asc",
+  inventoryTag = "",
   userQuery = "",
   userStatus = "all",
   requestQuery = "",
@@ -385,6 +386,7 @@ function clearProtectedState() {
   approvalFilter = "all";
   sortBy = "name";
   sortDir = "asc";
+  inventoryTag = "";
   userQuery = "";
   userStatus = "all";
   requestQuery = "";
@@ -1580,12 +1582,20 @@ function machines() {
       approvalSelect.append(el("option", { value: v }, t));
     approvalSelect.value = approvalFilter;
   }
+  const tags = data.workflow?.inventory_tags || {};
+  const labels = data.workflow?.inventory_labels || {};
+  const tagSelect = el("select", {"aria-label": "Inventory tag"}, el("option", {value: ""}, "All inventory tags"));
+  const options = [...new Set([...Object.keys(labels), ...Object.values(tags).flat()])].sort();
+  for (const tag of options) tagSelect.append(el("option", {value: tag}, labels[tag] || tag));
+  if (!options.includes(inventoryTag)) inventoryTag = "";
+  tagSelect.value = inventoryTag;
   const hasActiveFilters = () =>
     Boolean(
       query.trim() ||
         filter !== "all" ||
         owner !== "all" ||
         osFilter !== "all" ||
+        inventoryTag !== "" ||
         (data.workflow && approvalFilter !== "all"),
     );
   const resetFilters = () => {
@@ -1594,6 +1604,8 @@ function machines() {
     owner = "all";
     osFilter = "all";
     approvalFilter = "all";
+    inventoryTag = "";
+    tagSelect.value = "";
     search.value = "";
     state.value = "all";
     ownerSelect.value = "all";
@@ -1717,6 +1729,7 @@ function machines() {
               devicePlatform(n),
             ),
             badges(n, approvalById, isExpired),
+            ...(tags[n.id]?.length ? [el("div", {class: "secondary-text"}, tags[n.id].map(tag => labels[tag] || tag).join(" · "))] : []),
           ),
         ),
       ),
@@ -1858,6 +1871,7 @@ function machines() {
         ) &&
         (owner === "all" || item.ownerId === owner) &&
         (osFilter === "all" || item.os === osFilter) &&
+        (!inventoryTag || (tags[item.node.id] || []).includes(inventoryTag)) &&
         (!data.workflow ||
           approvalFilter === "all" ||
           item.approval?.status === approvalFilter) &&
@@ -1873,7 +1887,9 @@ function machines() {
     visibleItems = matched;
     const activeFilters = hasActiveFilters();
     clearBtn.hidden = !activeFilters;
-    const deviceCount = `${matched.length} ${matched.length === 1 ? "device" : "devices"}`;
+    const deviceCount = inventoryTag && data.workflow?.inventory_counts
+      ? `${matched.length} shown · ${data.workflow.inventory_counts[inventoryTag] || 0} in inventory`
+      : `${matched.length} ${matched.length === 1 ? "device" : "devices"}`;
     counts.update(
       [deviceCount, connectedBadge],
       `${deviceCount}, ${connectedText}`,
@@ -1920,6 +1936,11 @@ function machines() {
     selectedDevices.clear();
     fill({ announce: true, debounce: false });
   });
+  tagSelect.addEventListener("change", () => {
+    inventoryTag = tagSelect.value;
+    selectedDevices.clear();
+    fill({ announce: true, debounce: false });
+  });
   if (approvalSelect)
     approvalSelect.addEventListener("change", () => {
       approvalFilter = approvalSelect.value;
@@ -1942,6 +1963,7 @@ function machines() {
       osSelect,
       approvalSelect,
       clearBtn,
+      ...(options.length ? [tagSelect] : []),
     ),
     counts.element,
     data.writes ? bulkBar : null,
@@ -2321,6 +2343,13 @@ function approvals() {
             : "Open Propose changes to recreate and review a fresh plan before restoring access."))),
       blockedActions.length ? el("div", {class: "blocked-actions"}, ...blockedActions) : null));
   }
+  if (w.inventory_unavailable) section.append(el("p", {class: "notice"}, "The inventory snapshot is unavailable or expired."));
+  if (w.inventory_rules?.length) {
+    const rules = w.inventory_rules.map(rule => el("p", {},
+      el("strong", {}, rule.group), " → ", w.inventory_labels?.[rule.tag] || rule.tag,
+      " · ", rule.ports.includes("*") ? "Full network access" : rule.ports.join(", ")));
+    section.append(card("Configured inventory access", ...rules));
+  }
   const company = w.requests || [];
   const reviewed = company.filter(r => r.status !== "pending").slice().reverse();
   const companyCard = card("Company access requests", el("p", {}, "Review new users before they begin device setup."),
@@ -2466,6 +2495,17 @@ function approvals() {
 function serviceRecipients(service) {
   return data.workflow?.service_access?.find(entry => entry.destination_id === service.destination_id && entry.port === service.port)?.user_ids || [];
 }
+function inheritedRules(service) {
+  return (data.workflow.inherited_access || []).filter(({destinations,rule}) =>
+    destinations.includes(service.destination_id) && (rule.ports.includes("*") || rule.ports.includes(service.port)));
+}
+function inheritanceDetails(service) {
+  return inheritedRules(service).map(({rule,users}) => {
+    const names = permissionUsers().filter(u => users.includes(u.id)).map(u => u.email);
+    const tag = data.workflow.inventory_labels?.[rule.tag] || rule.tag;
+    return el("p", {class:"secondary-text"}, `Inherited via ${rule.group || "inventory"} · ${tag || "inventory rule"} · ${rule.ports.join(", ")} — ${names.join(", ")}`);
+  });
+}
 function serviceDevice(id) {
   const n = data.nodes.find(n => n.id === id);
   const owner = data.workflow?.devices.find(n => n.id === id)?.email;
@@ -2534,8 +2574,8 @@ function manageService(service) {
       const applyAccess = button("Apply access", "primary", () => workflowAction("approve", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:applyAccess}));
       showDialog("Review service access", el("h3", {}, service.name), el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
         el("h4", {}, "Grant access"), ...added.map(id => el("p", {}, label(id))), !added.length ? el("p", {}, "No additions") : null,
-        el("h4", {}, "Remove access"), ...removed.map(id => el("p", {}, label(id))), !removed.length ? el("p", {}, "No removals") : null,
-        el("p", {}, "Changes apply to these users’ approved devices after confirmation."),
+        el("h4", {}, "Remove direct access"), ...removed.map(id => el("p", {}, label(id))), !removed.length ? el("p", {}, "No removals") : null,
+        ...inheritanceDetails(service), el("p", {}, "Changes apply to these users’ approved devices after confirmation."),
         reviewError,
         el("div", {class:"dialog-actions"}, cancelProposal, applyAccess));
     } catch(e) {if(epoch === authEpoch && !(e instanceof StaleRequest)) {error.textContent=e.message; review.disabled=false;}}
@@ -2543,7 +2583,7 @@ function manageService(service) {
   updateCount();
   review.disabled = !candidates.length;
   showDialog("Access to "+service.name, el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
-    el("p", {}, "Select the people who should have access through their approved devices."), search, count, list, noMatches,
+    el("p", {}, "Select people for direct access. Group access is managed by the inventory rules."), ...inheritanceDetails(service), search, count, list, noMatches,
     !candidates.length ? el("p", {}, "Approve a company member before assigning service access.") : null, error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), review));
 }
@@ -2556,12 +2596,12 @@ function services() {
   if (!catalog.length) section.append(el("div", {class:"empty"}, el("h2", {}, "No services yet"), el("p", {}, "Add an approved destination and a port, then choose who can access it.")));
   const grid = el("div", {class:"services-grid"});
   for (const service of catalog) {
-    const recipients = serviceRecipients(service), destination = w.devices.find(n => n.id === service.destination_id);
+    const recipients = [...new Set([...serviceRecipients(service), ...inheritedRules(service).flatMap(row => row.users)])], destination = w.devices.find(n => n.id === service.destination_id);
     const people = permissionUsers().filter(u => recipients.includes(u.id));
     grid.append(card(service.name, el("p", {class:"service-endpoint"}, serviceDevice(service.destination_id)), el("span", {class:"badge blue"}, service.port.toUpperCase().replace(":", " ")),
-      el("h3", {}, `${recipients.length} ${recipients.length === 1 ? "person has" : "people have"} access`),
+      el("h3", {}, w.inherited_unverified ? "Effective group access could not be verified" : `${recipients.length} ${recipients.length === 1 ? "person has" : "people have"} access`),
       el("div", {class:"service-people"}, ...people.map(u => el("div", {class:"service-person"}, personButton(u, `service-person:${service.destination_id}:${service.port}:${u.id || u.email || personName(u)}`), el("small", {}, u.email)))),
-      !recipients.length ? el("p", {class:"secondary-text"}, "No user permissions assigned.") : null,
+      ...inheritanceDetails(service), !recipients.length && !w.inherited_unverified ? el("p", {class:"secondary-text"}, "No user permissions assigned.") : null,
       w.writes && !w.blocked && destination?.eligible && destination.approved ? el("div", {class:"dialog-actions"}, button("Rename", "secondary", () => editService(service), { "data-focus-key": `service-rename:${service.destination_id}:${service.port}` }), button("Manage access", "primary", () => manageService(service), { "data-focus-key": `service-manage:${service.destination_id}:${service.port}` })) : el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable.")));
   }
   section.append(grid); return section;

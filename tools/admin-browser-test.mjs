@@ -997,7 +997,7 @@ test("service changes submit user identities and require separate apply confirma
   req.reply({ok:true,proposal_id:'review-users'});await settle();
   h.take('/api/snapshot').reply({...privateSnapshot,workflow:permissionsFixture});await action;
   assert.match(h.element('modal').textContent,/Grant accessBob Example/);
-  assert.match(h.element('modal').textContent,/Remove accessAlice Example/);
+  assert.match(h.element('modal').textContent,/Remove direct accessAlice Example/);
   assert.equal(h.requests.length,0,'proposal does not apply permissions');
   const apply=h.element('modal').querySelectorAll('button').find(b=>b.textContent==='Apply access').dispatch('click');
   const approval=h.take('/api/workflow/approve');assert.deepEqual(JSON.parse(approval.options.body),{id:'review-users'});
@@ -3144,4 +3144,15 @@ test("editService renders all fields via labeledField without aria-label overrid
   assert.equal(modal.querySelector("#service-destination").disabled, true);
   assert.equal(modal.querySelector("#service-protocol").disabled, true);
   assert.equal(modal.querySelector("#service-port").disabled, true);
+});
+
+test("group access is visible during direct service permission review", async () => {
+ const h=await signedIn();
+ const fixture=structuredClone(permissionsFixture);
+ fixture.inherited_access=[{destinations:['3'],users:['person-bob'],rule:{group:'support',tag:'floor-a',ports:['*']}}];
+ h.run(`data.workflow=${JSON.stringify(fixture)};document.body.append(services());manageService(data.workflow.services[0]);`);
+ assert.match(h.document.body.textContent,/2 people have access/);
+ assert.match(h.element('modal').textContent,/Inherited via support/);
+ const bob=h.element('modal').querySelectorAll('input').find(i=>i.value==='person-bob');
+ assert.equal(bob.checked,false);
 });

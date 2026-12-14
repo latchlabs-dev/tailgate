@@ -84,25 +84,32 @@ type workflowAudit struct {
 	Detail   string `json:"detail,omitempty"`
 }
 type workflowState struct {
-	UserAccess     []userServiceAccess      `json:"user_access,omitempty"`
-	Services       []serviceDefinition      `json:"services,omitempty"`
-	Version        int                      `json:"version"`
-	Revision       uint64                   `json:"revision"`
-	Plan           accessPlan               `json:"plan"`
-	Receipts       map[string]deviceReceipt `json:"receipts"`
-	Proposals      []accessProposal         `json:"proposals"`
-	Audit          []workflowAudit          `json:"audit"`
-	MemberAudit    []workflowAudit          `json:"member_audit,omitempty"`
-	PolicyHash     string                   `json:"policy_hash"`
-	Pending        string                   `json:"pending"`
-	Blocked        string                   `json:"blocked"`
-	BlockedDetail  string                   `json:"blocked_detail,omitempty"`
-	DenialVerified bool                     `json:"denial_verified"`
-	LastPlan       *accessPlan              `json:"last_plan,omitempty"`
-	Requests       []companyRequest         `json:"requests,omitempty"`
-	AutoExcluded   map[string]string        `json:"auto_excluded,omitempty"`
+	InventoryGeneration string                   `json:"inventory_generation,omitempty"`
+	InventoryDigest     string                   `json:"inventory_digest,omitempty"`
+	InventoryExpires    int64                    `json:"inventory_expires,omitempty"`
+	InventoryOrigins    []inventoryAccessRule    `json:"inventory_origins,omitempty"`
+	InventoryGrants     []compiledGrant          `json:"inventory_grants,omitempty"`
+	UserAccess          []userServiceAccess      `json:"user_access,omitempty"`
+	Services            []serviceDefinition      `json:"services,omitempty"`
+	Version             int                      `json:"version"`
+	Revision            uint64                   `json:"revision"`
+	Plan                accessPlan               `json:"plan"`
+	Receipts            map[string]deviceReceipt `json:"receipts"`
+	Proposals           []accessProposal         `json:"proposals"`
+	Audit               []workflowAudit          `json:"audit"`
+	MemberAudit         []workflowAudit          `json:"member_audit,omitempty"`
+	PolicyHash          string                   `json:"policy_hash"`
+	Pending             string                   `json:"pending"`
+	Blocked             string                   `json:"blocked"`
+	BlockedDetail       string                   `json:"blocked_detail,omitempty"`
+	DenialVerified      bool                     `json:"denial_verified"`
+	LastPlan            *accessPlan              `json:"last_plan,omitempty"`
+	Requests            []companyRequest         `json:"requests,omitempty"`
+	AutoExcluded        map[string]string        `json:"auto_excluded,omitempty"`
 }
 type workflow struct {
+	guardHeartbeat    string
+	inventoryAccess   *inventoryAccessConfig
 	sshAccess         []sshAccessPin
 	sshIdentityAccess []sshIdentityAccess
 	// Lock hierarchy: opMu serializes multi-step Headscale transactions and
@@ -124,22 +131,29 @@ type pendingDevice struct {
 	Approved bool   `json:"approved"`
 }
 type workflowView struct {
-	Users          []permissionUser    `json:"users"`
-	ServiceAccess  []userServiceAccess `json:"service_access"`
-	Services       []serviceDefinition `json:"services"`
-	Revision       uint64              `json:"revision"`
-	Inventory      string              `json:"inventory"`
-	Writes         bool                `json:"writes"`
-	Blocked        string              `json:"blocked"`
-	BlockedDetail  string              `json:"blocked_detail,omitempty"`
-	DenialVerified bool                `json:"denial_verified"`
-	Plan           accessPlan          `json:"plan"`
-	LastPlan       *accessPlan         `json:"last_plan,omitempty"`
-	Devices        []pendingDevice     `json:"devices"`
-	Proposals      []accessProposal    `json:"proposals"`
-	Audit          []workflowAudit     `json:"audit"`
-	Owners         map[string]user     `json:"original_owners"`
-	Requests       []companyRequest    `json:"requests"`
+	InheritedUnverified  bool                  `json:"inherited_unverified,omitempty"`
+	Inherited            []inventoryAudience   `json:"inherited_access,omitempty"`
+	InventoryRules       []inventoryAccessRule `json:"inventory_rules,omitempty"`
+	InventoryUnavailable bool                  `json:"inventory_unavailable,omitempty"`
+	InventoryCounts      map[string]int        `json:"inventory_counts,omitempty"`
+	InventoryTags        map[string][]string   `json:"inventory_tags,omitempty"`
+	InventoryLabels      map[string]string     `json:"inventory_labels,omitempty"`
+	Users                []permissionUser      `json:"users"`
+	ServiceAccess        []userServiceAccess   `json:"service_access"`
+	Services             []serviceDefinition   `json:"services"`
+	Revision             uint64                `json:"revision"`
+	Inventory            string                `json:"inventory"`
+	Writes               bool                  `json:"writes"`
+	Blocked              string                `json:"blocked"`
+	BlockedDetail        string                `json:"blocked_detail,omitempty"`
+	DenialVerified       bool                  `json:"denial_verified"`
+	Plan                 accessPlan            `json:"plan"`
+	LastPlan             *accessPlan           `json:"last_plan,omitempty"`
+	Devices              []pendingDevice       `json:"devices"`
+	Proposals            []accessProposal      `json:"proposals"`
+	Audit                []workflowAudit       `json:"audit"`
+	Owners               map[string]user       `json:"original_owners"`
+	Requests             []companyRequest      `json:"requests"`
 	// SSH logins the applied plan activates, and those each pending proposal
 	// would activate, so reviewers see host-account access before approving.
 	SSHAccess   []sshAccessStatus            `json:"ssh_access"`
@@ -177,11 +191,12 @@ func googleMemberIdentity(id string) bool {
 func loadWorkflow(path string) (*workflow, error) {
 	b, err := readBounded(path)
 	var c struct {
-		StatePath     string              `json:"state_path"`
-		Domains       []string            `json:"allowed_domains"`
-		Workloads     []workloadPin       `json:"workloads,omitempty"`
-		SSH           []sshAccessPin      `json:"ssh_access,omitempty"`
-		SSHIdentities []sshIdentityAccess `json:"ssh_identity_access,omitempty"`
+		InventoryAccess *inventoryAccessConfig `json:"inventory_access,omitempty"`
+		StatePath       string                 `json:"state_path"`
+		Domains         []string               `json:"allowed_domains"`
+		Workloads       []workloadPin          `json:"workloads,omitempty"`
+		SSH             []sshAccessPin         `json:"ssh_access,omitempty"`
+		SSHIdentities   []sshIdentityAccess    `json:"ssh_identity_access,omitempty"`
 	}
 	if err != nil || uniqueJSON(b) != nil {
 		return nil, errors.New("invalid workflow configuration")
@@ -191,11 +206,11 @@ func loadWorkflow(path string) (*workflow, error) {
 	if d.Decode(&c) != nil || len(c.Domains) == 0 || len(c.Domains) > 16 {
 		return nil, errors.New("invalid workflow configuration")
 	}
-	w := &workflow{domains: map[string]bool{}, workloads: map[string]workloadPin{}}
+	w := &workflow{guardHeartbeat: "/run/tailgate-inventory-guard/heartbeat", domains: map[string]bool{}, workloads: map[string]workloadPin{}}
 	if len(c.Workloads) > 512 {
 		return nil, errors.New("too many workload pins")
 	}
-	if len(c.Workloads) > 0 || len(c.SSH) > 0 || len(c.SSHIdentities) > 0 {
+	if c.InventoryAccess != nil || len(c.Workloads) > 0 || len(c.SSH) > 0 || len(c.SSHIdentities) > 0 {
 		info, e := os.Lstat(path)
 		if e != nil || !trustedWorkloadConfig(info) {
 			return nil, errors.New("workload configuration must be private or root-owned and service-readable without group write access")
@@ -204,6 +219,10 @@ func loadWorkflow(path string) (*workflow, error) {
 	if err := validateSSHAccess(c.SSH); err != nil {
 		return nil, err
 	}
+	if err := c.InventoryAccess.validate(); err != nil {
+		return nil, err
+	}
+	w.inventoryAccess = c.InventoryAccess
 	w.sshAccess = c.SSH
 	for _, pin := range c.Workloads {
 		_, expiryError := time.Parse(time.RFC3339Nano, pin.Expiry)
@@ -586,9 +605,9 @@ func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.workflowSnapshotFromNodes(nodes)
+	return a.workflowSnapshotFromNodes(ctx, nodes)
 }
-func (a *app) workflowSnapshotFromNodes(nodes []approvalNode) (*workflowView, error) {
+func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode) (*workflowView, error) {
 	w := a.workflow
 	w.mu.RLock()
 	services := serviceInventory(w.state)
@@ -598,6 +617,44 @@ func (a *app) workflowSnapshotFromNodes(nodes []approvalNode) (*workflowView, er
 		planDevices[id] = true
 	}
 	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	v.Inherited, v.InheritedUnverified = a.inventoryAudience(ctx)
+	usersByID := map[string]*permissionUser{}
+	for i := range v.Users {
+		usersByID[v.Users[i].ID] = &v.Users[i]
+	}
+	for _, g := range v.Inherited {
+		for _, s := range v.Services {
+			if !slices.Contains(g.Destinations, s.Destination) || !(slices.Contains(g.Rule.Ports, "*") || slices.Contains(g.Rule.Ports, s.Port)) {
+				continue
+			}
+			for _, id := range g.Users {
+				if u := usersByID[id]; u != nil && !slices.Contains(u.Services, s) {
+					u.Services = append(u.Services, s)
+				}
+			}
+		}
+	}
+	if c := w.inventoryAccess; c != nil {
+		v.InventoryRules = c.Rules
+		snapshot, err := c.load(time.Now())
+		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
+		v.InventoryUnavailable = err != nil || snapshot.Generated.Before(prior) || (snapshot.Generated.Equal(prior) && digest(snapshot) != w.state.InventoryDigest)
+		if !v.InventoryUnavailable {
+			v.InventoryTags = make(map[string][]string)
+			v.InventoryLabels = snapshot.Labels
+			v.InventoryCounts = make(map[string]int)
+			for _, tags := range snapshot.Devices {
+				for _, tag := range tags {
+					v.InventoryCounts[tag]++
+				}
+			}
+			for external, b := range c.Bindings {
+				if snapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(w.state.Plan.Devices, b.Node) {
+					v.InventoryTags[b.Node] = snapshot.Devices[external]
+				}
+			}
+		}
+	}
 	for _, n := range nodes {
 		ok, reason := w.eligible(n)
 		email := n.UserIdentity.Email
@@ -1264,6 +1321,9 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 	w.mu.RUnlock()
 	if err != nil {
 		return a.blockWorkflowWithDetail("Approved inventory changed or expired; access withdrawn", err.Error())
+	}
+	if err = a.syncInventoryAccess(ctx); err != nil {
+		return err
 	}
 	if err = a.syncSSHAccess(ctx); err != nil {
 		return errors.New("SSH access configuration could not be applied: " + err.Error())

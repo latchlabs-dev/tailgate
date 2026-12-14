@@ -1,0 +1,18 @@
+[Unit]
+Description=Withdraw Tailgate inventory permissions and verify controller policy
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=tailgate-admin
+Group=tailgate-admin
+SupplementaryGroups=tailgate
+EnvironmentFile=/etc/tailgate-admin/inventory-guard.env
+ExecStart=/opt/tailgate/bin/tailgate-admin --withdraw-inventory --headscale-url ${HEADSCALE_URL} --api-key-file /etc/tailgate-admin/secrets/headscale-api-key --inventory-ledger /var/lib/tailgate-admin/approvals.json
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/tailgate-admin
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
