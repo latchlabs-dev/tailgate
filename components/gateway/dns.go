@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,12 @@ func question(b []byte) (name string, kind uint16, end int, err error) {
 	}
 	name = strings.Join(labels, ".")
 	if len(name) > 253 || i+4 > len(b) || binary.BigEndian.Uint16(b[i+2:i+4]) != 1 {
+		return "", 0, 0, bad
+	}
+	// Bytes after the question are forwarded upstream, so allow them only as a
+	// single additional record (the EDNS OPT record); never as unparsed trailers.
+	additional := binary.BigEndian.Uint16(b[10:12])
+	if additional > 1 || (additional == 0 && i+4 != len(b)) {
 		return "", 0, 0, bad
 	}
 	return name, binary.BigEndian.Uint16(b[i : i+2]), i + 4, nil
@@ -99,16 +106,63 @@ func exchangeTCP(c net.Conn, q []byte) ([]byte, error) {
 	return response, nil
 }
 
-func validResponse(q, response []byte, end int) bool {
+func validResponse(q, response []byte, end int, pool netip.Prefix) bool {
 	return len(response) >= end &&
 		len(response) <= 4096 &&
 		bytes.Equal(q[:2], response[:2]) &&
 		response[2]&0x80 != 0 &&
 		bytes.Equal(q[4:6], response[4:6]) &&
-		bytes.Equal(q[12:end], response[12:end])
+		bytes.Equal(q[12:end], response[12:end]) &&
+		answersInPool(response, end, pool)
 }
 
-func resolve(q []byte, upstream, domain, network string) []byte {
+// answersInPool reports whether every IPv4 answer lies inside the destination
+// pool. Only pool addresses are routed through the gateway, so any other
+// address would send a client somewhere this bridge never approved.
+func answersInPool(r []byte, end int, pool netip.Prefix) bool {
+	truncated := r[2]&2 != 0
+	count := int(binary.BigEndian.Uint16(r[6:8]))
+	i := end
+	for n := 0; n < count; n++ {
+		var ok bool
+		if i, ok = skipName(r, i); !ok || i+10 > len(r) {
+			return truncated && ok
+		}
+		kind, class := binary.BigEndian.Uint16(r[i:i+2]), binary.BigEndian.Uint16(r[i+2:i+4])
+		size := int(binary.BigEndian.Uint16(r[i+8 : i+10]))
+		i += 10
+		if i+size > len(r) {
+			return truncated
+		}
+		if kind == 1 && (class != 1 || size != 4 || !pool.Contains(netip.AddrFrom4([4]byte(r[i:i+4])))) {
+			return false
+		}
+		i += size
+	}
+	return true
+}
+
+func skipName(b []byte, i int) (int, bool) {
+	for labels := 0; labels < 128; labels++ {
+		if i >= len(b) {
+			return 0, false
+		}
+		n := int(b[i])
+		switch {
+		case n == 0:
+			return i + 1, true
+		case n&0xc0 == 0xc0:
+			return i + 2, i+2 <= len(b)
+		case n > 63:
+			return 0, false
+		default:
+			i += 1 + n
+		}
+	}
+	return 0, false
+}
+
+func resolve(q []byte, upstream, domain, network string, pool netip.Prefix) []byte {
 	end, reply, forward := validateQuery(q, domain)
 	if !forward {
 		return reply
@@ -130,7 +184,7 @@ func resolve(q []byte, upstream, domain, network string) []byte {
 			response = response[:n]
 		}
 	}
-	if err != nil || !validResponse(q, response, end) {
+	if err != nil || !validResponse(q, response, end, pool) {
 		return answer(q, end, 2)
 	}
 	// Legacy UDP requests have a 512-byte limit; EDNS requests are bounded to
@@ -147,7 +201,7 @@ func resolve(q []byte, upstream, domain, network string) []byte {
 	return response
 }
 
-func resolveTCP(q []byte, up *net.Conn, upstream, domain string) []byte {
+func resolveTCP(q []byte, up *net.Conn, upstream, domain string, pool netip.Prefix) []byte {
 	end, reply, forward := validateQuery(q, domain)
 	if !forward {
 		return reply
@@ -163,7 +217,7 @@ func resolveTCP(q []byte, up *net.Conn, upstream, domain string) []byte {
 		}
 		response, err := exchangeTCP(*up, q)
 		if err == nil {
-			if !validResponse(q, response, end) {
+			if !validResponse(q, response, end, pool) {
 				(*up).Close()
 				*up = nil
 				return answer(q, end, 2)
@@ -189,7 +243,7 @@ type dnsServer struct {
 
 func (d *dnsServer) Close() { d.once.Do(func() { d.cancel(); _ = d.udp.Close(); _ = d.tcp.Close() }) }
 
-func startDNS(parent context.Context, listen, upstream, domain string) (*dnsServer, error) {
+func startDNS(parent context.Context, listen, upstream, domain string, pool netip.Prefix) (*dnsServer, error) {
 	u, err := net.ListenPacket("udp4", listen)
 	if err != nil {
 		return nil, err
@@ -216,7 +270,7 @@ func startDNS(parent context.Context, listen, upstream, domain string) (*dnsServ
 			case udpSlots <- struct{}{}:
 				go func(q []byte, p net.Addr) {
 					defer func() { <-udpSlots }()
-					r := resolve(q, upstream, domain, "udp")
+					r := resolve(q, upstream, domain, "udp", pool)
 					if r != nil {
 						_, _ = u.WriteTo(r, p)
 					}
@@ -256,7 +310,7 @@ func startDNS(parent context.Context, listen, upstream, domain string) (*dnsServ
 						if _, e := io.ReadFull(c, q); e != nil {
 							return
 						}
-						r := resolveTCP(q, &up, upstream, domain)
+						r := resolveTCP(q, &up, upstream, domain, pool)
 						if r == nil {
 							return
 						}

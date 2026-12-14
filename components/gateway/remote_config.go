@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -38,6 +39,9 @@ type configReader struct {
 	source configSource
 	client *http.Client
 	last   *remoteRule
+	// problem is the last reported failure; logged only when it changes so a
+	// persistent failure is visible without flooding the once-a-second loop.
+	problem string
 }
 
 func newConfigReader(source *configSource) *configReader {
@@ -47,30 +51,46 @@ func newConfigReader(source *configSource) *configReader {
 	return &configReader{source: *source, client: &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func (r *configReader) users(ctx context.Context) []string {
+	users, err := r.read(ctx)
+	problem := ""
+	if err != nil {
+		problem = err.Error()
+	}
+	if problem != r.problem {
+		if problem != "" {
+			// Fail closed: the bridge admits nobody until a valid rule is read.
+			// A regressed revision (for example after restoring an older
+			// administrator backup) needs a gateway restart once confirmed.
+			log.Printf("gateway_config_error: %s; bridge admits nobody", problem)
+		} else if r.last != nil {
+			log.Printf("gateway_config_ok: revision %d", r.last.Revision)
+		}
+		r.problem = problem
+	}
+	return users
+}
+
+func (r *configReader) read(ctx context.Context) ([]string, error) {
 	// A credential is a separate, root-owned read-only secret mount. Read each
 	// request so rotation does not require keeping credentials in a config file.
 	f, err := os.Open(r.source.TokenFile)
 	if err != nil {
-		return nil
+		return nil, errors.New("configuration token unavailable")
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return nil
+		return nil, errors.New("configuration token must be a private regular file")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 4097))
 	if err != nil || len(b) > 4096 {
-		return nil
+		return nil, errors.New("configuration token unreadable")
 	}
 	token := strings.TrimSpace(string(b))
 	if len(token) < 32 || strings.ContainsAny(token, "\r\n") {
-		return nil
+		return nil, errors.New("configuration token malformed")
 	}
-	users, err := r.fetch(ctx, token)
-	if err != nil {
-		return nil
-	}
-	return users
+	return r.fetch(ctx, token)
 }
 func (r *configReader) fetch(ctx context.Context, token string) ([]string, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", r.source.URL, nil)

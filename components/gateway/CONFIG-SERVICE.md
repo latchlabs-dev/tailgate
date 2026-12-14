@@ -70,7 +70,11 @@ gateway ID, validates the schema and email list, and rejects regressing revision
 or changes within an already observed revision. A failed read, unavailable or unsafe
 secret, malformed response, disabled rule or empty list immediately supplies an
 empty allowlist on that loop iteration. No cached allow grants are used on failure.
-Recovery requires a successful fresh read. Polling, client-status checks and
+Recovery requires a successful fresh read. Each change of failure state is logged
+once (`gateway_config_error: ...`, then `gateway_config_ok: revision N`). A
+regressed revision stays refused for the life of the process: after deliberately
+restoring an older administrator backup, confirm the restored rule and restart the
+gateway container to accept its revision. Polling, client-status checks and
 firewall command execution mean enforcement is asynchronous, not instantaneous.
 
 Firewall reconciliation still checks authenticated device ownership and removes

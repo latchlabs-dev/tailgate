@@ -225,7 +225,7 @@ func run(c Config) error {
 			if c.Role == "hosted" {
 				listen, upstream = ip+":53", c.TransitPeer+":5353"
 			}
-			dns, err := startDNS(ctx, listen, upstream, c.Domain)
+			dns, err := startDNS(ctx, listen, upstream, c.Domain, pool)
 			if err != nil {
 				return err
 			}

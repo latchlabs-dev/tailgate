@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,29 +46,29 @@ func query(name string, kind uint16) []byte {
 }
 func TestDNSBoundary(t *testing.T) {
 	for _, name := range []string{"example.org", "notmesh.example.com", "mesh.example.com.evil.org"} {
-		r := resolve(query(name, 1), "127.0.0.1:1", "mesh.example.com", "udp")
+		r := resolve(query(name, 1), "127.0.0.1:1", "mesh.example.com", "udp", testPool)
 		if r[3]&15 != 5 {
 			t.Fatal("external query was not refused")
 		}
 	}
 	for _, name := range []string{"mesh.example.com", "server.mesh.example.com"} {
-		r := resolve(query(name, 28), "127.0.0.1:1", "mesh.example.com", "udp")
+		r := resolve(query(name, 28), "127.0.0.1:1", "mesh.example.com", "udp", testPool)
 		if r[3]&15 != 0 || binary.BigEndian.Uint16(r[6:8]) != 0 {
 			t.Fatal("AAAA must be NODATA")
 		}
 	}
 	q := query("server.mesh.example.com", 1)
 	q[12] = 0xc0
-	if resolve(q, "127.0.0.1:1", "mesh.example.com", "udp") != nil {
+	if resolve(q, "127.0.0.1:1", "mesh.example.com", "udp", testPool) != nil {
 		t.Fatal("compression accepted")
 	}
 	q = query("server.mesh.example.com", 1)
 	q[5] = 2
-	if resolve(q, "127.0.0.1:1", "mesh.example.com", "udp") != nil {
+	if resolve(q, "127.0.0.1:1", "mesh.example.com", "udp", testPool) != nil {
 		t.Fatal("multiple questions accepted")
 	}
 	q = query("server.mesh.example.com", 255)
-	if resolve(q, "127.0.0.1:1", "mesh.example.com", "udp")[3]&15 != 5 {
+	if resolve(q, "127.0.0.1:1", "mesh.example.com", "udp", testPool)[3]&15 != 5 {
 		t.Fatal("ANY accepted")
 	}
 }
@@ -127,14 +128,14 @@ func TestDNSUDPAndTCP(t *testing.T) {
 	}
 	front := l.Addr().String()
 	l.Close()
-	d, e := startDNS(context.Background(), front, u.LocalAddr().String(), "mesh.example.com")
+	d, e := startDNS(context.Background(), front, u.LocalAddr().String(), "mesh.example.com", testPool)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer d.Close()
 	for _, network := range []string{"udp", "tcp"} {
 		q := query("server.mesh.example.com", 1)
-		r := resolve(q, front, "mesh.example.com", network)
+		r := resolve(q, front, "mesh.example.com", network, testPool)
 		if len(r) < 4 || string(r[len(r)-4:]) != string([]byte{100, 80, 0, 2}) {
 			t.Fatalf("%s forwarding failed: %v", network, r)
 		}
@@ -164,6 +165,8 @@ func FuzzQuestion(f *testing.F) {
 		}
 	})
 }
+
+var testPool = netip.MustParsePrefix("100.80.0.0/16")
 
 func mockDNSAnswer(q []byte) []byte {
 	_, _, end, err := question(q)
@@ -227,7 +230,7 @@ func TestDNSUDPNotStarvedByIdleTCP(t *testing.T) {
 	}()
 
 	front := reservePort(t)
-	d, err := startDNS(context.Background(), front, u.LocalAddr().String(), "mesh.example.com")
+	d, err := startDNS(context.Background(), front, u.LocalAddr().String(), "mesh.example.com", testPool)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +350,7 @@ func TestDNSTCPUpstreamReuse(t *testing.T) {
 	}()
 
 	front := reservePort(t)
-	d, err := startDNS(context.Background(), front, up.Addr().String(), "mesh.example.com")
+	d, err := startDNS(context.Background(), front, up.Addr().String(), "mesh.example.com", testPool)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +438,7 @@ func TestDNSTCPStaleUpstreamRetry(t *testing.T) {
 	}()
 
 	front := reservePort(t)
-	d, err := startDNS(context.Background(), front, up.Addr().String(), "mesh.example.com")
+	d, err := startDNS(context.Background(), front, up.Addr().String(), "mesh.example.com", testPool)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -510,7 +513,7 @@ func BenchmarkDNSTCPPersistentSession(b *testing.B) {
 	}()
 
 	front := reservePort(b)
-	d, err := startDNS(context.Background(), front, up.Addr().String(), "mesh.example.com")
+	d, err := startDNS(context.Background(), front, up.Addr().String(), "mesh.example.com", testPool)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -536,4 +539,51 @@ func BenchmarkDNSTCPPersistentSession(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(dials.Load())/float64(b.N), "upstream-dials/op")
+}
+
+func TestQuestionRejectsUnparsedTrailers(t *testing.T) {
+	q := query("server.mesh.example.com", 1)
+	if _, _, _, err := question(append(append([]byte(nil), q...), 0xde, 0xad)); err == nil {
+		t.Fatal("trailing bytes without an additional record were accepted")
+	}
+	edns := append(append([]byte(nil), q...), 0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0)
+	edns[11] = 1
+	if _, _, _, err := question(edns); err != nil {
+		t.Fatalf("single EDNS OPT record rejected: %v", err)
+	}
+	two := append([]byte(nil), edns...)
+	two[11] = 2
+	if _, _, _, err := question(two); err == nil {
+		t.Fatal("multiple additional records accepted")
+	}
+}
+
+func TestResponsesMustAnswerInsideThePool(t *testing.T) {
+	q := query("server.mesh.example.com", 1)
+	_, _, end, err := question(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inside := mockDNSAnswer(q)
+	if !validResponse(q, inside, end, testPool) {
+		t.Fatal("pool answer rejected")
+	}
+	outside := append([]byte(nil), inside...)
+	copy(outside[len(outside)-4:], []byte{203, 0, 113, 7})
+	if validResponse(q, outside, end, testPool) {
+		t.Fatal("answer outside the destination pool accepted")
+	}
+	cut := inside[:len(inside)-2]
+	if validResponse(q, cut, end, testPool) {
+		t.Fatal("malformed answer accepted")
+	}
+}
+
+func FuzzValidResponse(f *testing.F) {
+	q := query("server.mesh.example.com", 1)
+	f.Add(mockDNSAnswer(q))
+	f.Fuzz(func(t *testing.T, r []byte) {
+		_, _, end, _ := question(q)
+		_ = validResponse(q, r, end, testPool)
+	})
 }
