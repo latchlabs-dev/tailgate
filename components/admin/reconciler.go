@@ -56,10 +56,16 @@ func checkTagIntegrity(nodes []approvalNode, receipts map[string]deviceReceipt) 
 // plan when devices are quarantined, or the desired plan when all devices are
 // eligible. Caller must hold w.mu (read or write).
 func (w *workflow) effectiveBaselinePlan() accessPlan {
+	var base accessPlan
 	if w.state.EffectivePlan != nil {
-		return clonePlan(*w.state.EffectivePlan)
+		base = clonePlan(*w.state.EffectivePlan)
+	} else {
+		base = clonePlan(w.state.Plan)
 	}
-	return clonePlan(w.state.Plan)
+	for id := range w.state.Quarantined {
+		base = withoutDevice(base, id)
+	}
+	return base
 }
 
 func (w *workflow) recordDetail(actor, action, proposal, detail string) {
@@ -235,6 +241,16 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 					return err
 				}
 				if _, integrityErr := a.checkLivePolicyIntegrity(livePolicy); integrityErr == nil {
+					w.mu.Lock()
+					if w.state.Degraded != "" || w.state.WritesPaused {
+						w.state.Degraded = ""
+						w.state.WritesPaused = false
+						w.record(who, "reconciler recovered", "")
+						if writeErr := w.store.write(w.state); writeErr != nil {
+							log.Printf("tailgate reconciler recovery state persistence failed: %v", writeErr)
+						}
+					}
+					w.mu.Unlock()
 					return nil
 				}
 			}

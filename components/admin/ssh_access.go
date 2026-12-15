@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -189,44 +188,6 @@ func (w *workflow) compileAccess(plan accessPlan) (string, error) {
 	}
 	b, err := json.MarshalIndent(policy, "", "  ")
 	return string(b), err
-}
-
-// syncSSHAccess applies SSH pin configuration changes to the already-approved
-// plan. Pins live in root-owned config, so removing one must revoke it without
-// waiting for the next plan approval. Only the SSH section may differ; any
-// other divergence is left to the existing guards.
-func (a *app) syncSSHAccess(ctx context.Context) error {
-	w := a.workflow
-	w.mu.RLock()
-	desired, err := w.compileAccess(w.state.Plan)
-	policyHash := w.state.PolicyHash
-	w.mu.RUnlock()
-	if err != nil {
-		return err
-	}
-	h, err := canonicalPolicy(desired)
-	if err != nil || h == policyHash {
-		return err
-	}
-	live, err := a.currentPolicy(ctx)
-	if err != nil {
-		return err
-	}
-	liveRest, ok1 := policyWithoutSSH(live)
-	desiredRest, ok2 := policyWithoutSSH(desired)
-	if !ok1 || !ok2 || liveRest != desiredRest {
-		return nil
-	}
-	if err = a.putPolicy(ctx, desired); err != nil {
-		return err
-	}
-	w.mu.Lock()
-	w.state.PolicyHash = h
-	w.state.Revision++
-	w.record("system", "SSH access configuration applied", "")
-	err = w.store.write(w.state)
-	w.mu.Unlock()
-	return err
 }
 
 func policyWithoutSSH(raw string) (string, bool) {

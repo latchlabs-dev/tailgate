@@ -539,3 +539,340 @@ func TestOperatorCLIAndHTTPAPIConcurrentWithDeclarativeReconciler(t *testing.T) 
 		t.Fatalf("expected only carol's grant after revoking device 1, got %+v", live.Grants)
 	}
 }
+
+func TestAdmitCompanyDevicesWithQuarantineDetectsOutOfBandACLTampering(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.nodes = append(f.nodes, enrolledCompanyNode("3", "carol@example.com", "subject-3"))
+	plan := accessPlan{
+		Devices: []string{"1", "2", "3"},
+		Teams: []accessTeam{
+			{Name: "alice-team", Devices: []string{"1"}},
+			{Name: "carol-team", Devices: []string{"3"}},
+		},
+		Grants: []accessGrant{
+			{Team: "alice-team", Destinations: []string{"2"}, Ports: []string{"tcp:443"}},
+			{Team: "carol-team", Destinations: []string{"2"}, Ports: []string{"tcp:8443"}},
+		},
+	}
+	id := f.propose(t, plan)
+	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
+		t.Fatalf("approve failed: %d %s", r.Code, r.Body.String())
+	}
+	w := f.a.workflow
+	// Quarantine device 1.
+	r1 := w.state.Receipts["1"]
+	r1.Expiry = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	w.state.Receipts["1"] = r1
+	f.nodes[0].Expiry = ""
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("reconcile quarantine failed: %v", err)
+	}
+	if _, q := w.state.Quarantined["1"]; !q {
+		t.Fatal("expected device 1 quarantined")
+	}
+
+	// Add approved company request + new eligible node 4.
+	w.state.Requests = append(w.state.Requests, approvedCompanyRequest("dave@example.com", "subject-4", nil))
+	f.nodes = append(f.nodes, enrolledCompanyNode("4", "dave@example.com", "subject-4"))
+
+	// Tamper with live Headscale ACL out-of-band before auto-admission runs.
+	f.policy = `{"grants":[{"src":["*"],"dst":["*"],"ip":["*"]}],"tagOwners":{}}`
+
+	if err := f.a.admitApprovedCompanyDevices(context.Background()); err == nil {
+		t.Fatal("expected out-of-band ACL tampering to fail closed during quarantine admission")
+	}
+	if w.state.Blocked == "" || !w.state.DenialVerified {
+		t.Fatalf("expected fail-closed verified deny-all, got blocked=%q denialVerified=%v", w.state.Blocked, w.state.DenialVerified)
+	}
+	if _, admitted := w.state.Receipts["4"]; admitted {
+		t.Fatal("device 4 should not have been admitted after ACL tampering")
+	}
+	var live compiledPolicy
+	_ = json.Unmarshal([]byte(f.policy), &live)
+	if len(live.Grants) != 0 {
+		t.Fatalf("expected deny-all live policy after tampering, got %+v", live.Grants)
+	}
+}
+
+func TestWritesPausedGatesAllMutatingPaths(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	// Create a pending proposal and a pending company request BEFORE pausing writes.
+	propID := f.propose(t, fixturePlan())
+	reqID := randomToken()
+	w.state.Requests = append(w.state.Requests, companyRequest{
+		ID:        reqID,
+		Subject:   "subject-9",
+		Email:     "member@example.com",
+		Reason:    "Need access",
+		Status:    "pending",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	w.state.Services = []serviceDefinition{{Name: "Web", Destination: "2", Port: "tcp:443"}}
+	if err := w.store.write(w.state); err != nil {
+		t.Fatal(err)
+	}
+
+	f.a.setDegraded("Headscale transient 503")
+	if !w.state.WritesPaused || w.state.Degraded == "" {
+		t.Fatal("expected WritesPaused and Degraded to be set")
+	}
+
+	// Read-only GET /api/workflow still works and exposes degraded/writes_paused.
+	getRes := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	if getRes.Code != 200 {
+		t.Fatalf("GET /api/workflow should remain available while paused: %d %s", getRes.Code, getRes.Body.String())
+	}
+	var view workflowView
+	if err := json.Unmarshal(getRes.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if !view.WritesPaused || view.Degraded == "" {
+		t.Fatalf("expected view to expose writes_paused & degraded, got %+v", view)
+	}
+
+	// Mutating workflow endpoints must reject while WritesPaused.
+	if r := f.request("propose", map[string]any{"revision": w.state.Revision, "inventory": inventoryDigest(f.nodes), "plan": fixturePlan()}); r.Code != 409 {
+		t.Fatalf("propose should fail while paused, got %d %s", r.Code, r.Body.String())
+	}
+	if r := f.request("service-propose", map[string]any{"revision": w.state.Revision, "inventory": inventoryDigest(f.nodes), "destination_id": "2", "port": "tcp:443", "user_ids": []string{}}); r.Code != 409 {
+		t.Fatalf("service-propose should fail while paused, got %d %s", r.Code, r.Body.String())
+	}
+	if r := f.request("approve", map[string]any{"id": propID}); r.Code != 409 {
+		t.Fatalf("approve should fail while paused, got %d %s", r.Code, r.Body.String())
+	}
+	if !w.state.WritesPaused {
+		t.Fatal("failed approve must not clear WritesPaused")
+	}
+	if r := f.request("reject", map[string]any{"id": propID}); r.Code != 409 {
+		t.Fatalf("reject should fail while paused, got %d %s", r.Code, r.Body.String())
+	}
+	if r := f.request("revoke", map[string]any{"id": "1"}); r.Code != 409 {
+		t.Fatalf("revoke should fail while paused, got %d %s", r.Code, r.Body.String())
+	}
+	if r := f.request("service-save", map[string]any{"revision": w.state.Revision, "inventory": inventoryDigest(f.nodes), "service": serviceDefinition{Name: "API", Destination: "2", Port: "tcp:8443"}}); r.Code != 409 {
+		t.Fatalf("service-save should fail while paused, got %d %s", r.Code, r.Body.String())
+	}
+	if msg, code := w.routeChangeAllowed("1"); code != 409 || msg == "" {
+		t.Fatalf("routeChangeAllowed should fail 409 while paused, got %d %q", code, msg)
+	}
+
+	// Operator CLI must also reject mutations while paused.
+	opReq := operatorRequest{
+		Actor:     "operator:test",
+		Revision:  w.state.Revision,
+		Inventory: inventoryDigest(f.nodes),
+		Plan:      fixturePlan(),
+		Comment:   "Should fail while paused",
+	}
+	opBytes, _ := json.Marshal(opReq)
+	opPath := credential(t, "op-paused.json", string(opBytes))
+	var out bytes.Buffer
+	if err := f.a.operatorApproval(opPath, true, &out); err == nil {
+		t.Fatal("operatorApproval apply should fail while paused")
+	}
+
+	// Admin reviewRequest must reject while paused.
+	reviewRes := call(f.a, "POST", "/api/requests/review", `{"id":"`+reqID+`","decision":"approved","note":"ok"}`, f.cookie, f.csrf, "http://127.0.0.1:18100", "127.0.0.1:18100")
+	if reviewRes.Code != 409 {
+		t.Fatalf("request-review should fail 409 while paused, got %d %s", reviewRes.Code, reviewRes.Body.String())
+	}
+
+	// Explicit reconcile clears WritesPaused and Degraded.
+	if r := f.request("reconcile", map[string]any{}); r.Code != 200 {
+		t.Fatalf("explicit reconcile should recover from paused state, got %d %s", r.Code, r.Body.String())
+	}
+	if w.state.WritesPaused || w.state.Degraded != "" {
+		t.Fatalf("reconcile did not clear paused/degraded: paused=%v degraded=%q", w.state.WritesPaused, w.state.Degraded)
+	}
+}
+
+func TestLegacyPendingForcesDenialVerifiedFalseAndValidatesEffectivePlan(t *testing.T) {
+	// 1. Legacy ledger with Pending != "" AND DenialVerified == true must force DenialVerified = false.
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Pending = "prop-interrupted"
+	w.state.Blocked = "Interrupted transition"
+	w.state.DenialVerified = true
+	if err := w.store.write(w.state); err != nil {
+		t.Fatal(err)
+	}
+	w.store.close()
+	cfg := credential(t, "legacy-pending-denial.json", `{"state_path":"`+f.ledgerPath+`","allowed_domains":["example.com"]}`)
+	reopened, err := loadWorkflow(cfg)
+	if err != nil {
+		t.Fatalf("loadWorkflow failed: %v", err)
+	}
+	defer reopened.store.close()
+	if reopened.state.Pending != "" {
+		t.Fatalf("expected Pending cleared, got %q", reopened.state.Pending)
+	}
+	if reopened.state.DenialVerified {
+		t.Fatal("expected DenialVerified forced false when legacy Pending was non-empty")
+	}
+	if reopened.state.Blocked == "" {
+		t.Fatal("expected Blocked to remain set")
+	}
+
+	// 2. Corrupt EffectivePlan containing a quarantined device must be rejected by loadWorkflow.
+	reopened.state.Blocked = ""
+	reopened.state.Quarantined = map[string]quarantinedDevice{
+		"1": {ID: "1", Reason: "expired", Since: time.Now().UTC().Format(time.RFC3339)},
+	}
+	badEff := clonePlan(reopened.state.Plan) // still includes quarantined device "1"!
+	reopened.state.EffectivePlan = &badEff
+	// Defensively, effectiveBaselinePlan must strip quarantined device "1" even if EffectivePlan is stale.
+	baseline := reopened.effectiveBaselinePlan()
+	for _, id := range baseline.Devices {
+		if id == "1" {
+			t.Fatal("effectiveBaselinePlan leaked quarantined device 1")
+		}
+	}
+	if err := reopened.store.write(reopened.state); err != nil {
+		t.Fatal(err)
+	}
+	reopened.store.close()
+	if _, err := loadWorkflow(cfg); err == nil {
+		t.Fatal("expected loadWorkflow to reject EffectivePlan containing quarantined device")
+	}
+}
+
+func TestServiceProposeAndOperatorWorkWhileUnrelatedDeviceQuarantined(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.nodes = append(f.nodes, enrolledCompanyNode("3", "carol@example.com", "subject-3"))
+	plan := accessPlan{
+		Devices: []string{"1", "2", "3"},
+		Teams: []accessTeam{
+			{Name: "alice-team", Devices: []string{"1"}},
+			{Name: "carol-team", Devices: []string{"3"}},
+		},
+		Grants: []accessGrant{
+			{Team: "alice-team", Destinations: []string{"2"}, Ports: []string{"tcp:443"}},
+		},
+	}
+	id := f.propose(t, plan)
+	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
+		t.Fatalf("approve failed: %d %s", r.Code, r.Body.String())
+	}
+	w := f.a.workflow
+	// Save service on device 2 port tcp:443.
+	if r := f.request("service-save", map[string]any{
+		"revision":  w.state.Revision,
+		"inventory": inventoryDigest(f.nodes),
+		"service":   serviceDefinition{Name: "Web", Destination: "2", Port: "tcp:443"},
+	}); r.Code != 200 {
+		t.Fatalf("service-save failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// Expire and quarantine device 1 (alice).
+	r1 := w.state.Receipts["1"]
+	r1.Expiry = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	w.state.Receipts["1"] = r1
+	f.nodes[0].Expiry = ""
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if _, q := w.state.Quarantined["1"]; !q {
+		t.Fatal("expected device 1 quarantined")
+	}
+
+	// Propose and approve user-service update for carol while alice (1) is quarantined.
+	carolID := permissionIdentity("accounts.google.com/subject-3")
+	propRes := f.request("service-propose", map[string]any{
+		"revision":       w.state.Revision,
+		"inventory":      inventoryDigest(f.nodes),
+		"destination_id": "2",
+		"port":           "tcp:443",
+		"user_ids":       []string{carolID},
+		"comment":        "Grant carol while alice quarantined",
+	})
+	if propRes.Code != 200 {
+		t.Fatalf("service-propose failed while unrelated device quarantined: %d %s", propRes.Code, propRes.Body.String())
+	}
+	var propOut struct {
+		ProposalID string `json:"proposal_id"`
+	}
+	_ = json.Unmarshal(propRes.Body.Bytes(), &propOut)
+	if appRes := f.request("approve", map[string]any{"id": propOut.ProposalID}); appRes.Code != 200 {
+		t.Fatalf("approve of service-propose failed while unrelated device quarantined: %d %s", appRes.Code, appRes.Body.String())
+	}
+	// Verify carol has grant, alice (quarantined) does NOT, and quarantine is preserved.
+	if _, q := w.state.Quarantined["1"]; !q {
+		t.Fatal("device 1 quarantine was lost after service-propose approval")
+	}
+	var live compiledPolicy
+	_ = json.Unmarshal([]byte(f.policy), &live)
+	if len(live.Grants) != 1 || len(live.Grants[0].Src) != 1 || live.Grants[0].Src[0] != w.state.Receipts["3"].Tag {
+		t.Fatalf("expected only carol's tag in live grant, got %+v", live.Grants)
+	}
+
+	// Operator CLI UserService change also succeeds while device 1 is quarantined.
+	opReq := operatorRequest{
+		Actor:       "operator:test",
+		Revision:    w.state.Revision,
+		Inventory:   inventoryDigest(f.nodes),
+		UserService: &userServiceAccess{Destination: "2", Port: "tcp:443", Users: []string{carolID}},
+		Comment:     "Operator service update under quarantine",
+	}
+	opBytes, _ := json.Marshal(opReq)
+	opPath := credential(t, "op-svc-quarantine.json", string(opBytes))
+	var out bytes.Buffer
+	if err := f.a.operatorApproval(opPath, true, &out); err != nil {
+		t.Fatalf("operatorApproval UserService failed under quarantine: %v", err)
+	}
+	if _, q := w.state.Quarantined["1"]; !q {
+		t.Fatal("device 1 quarantine was lost after operator UserService apply")
+	}
+}
+
+func TestBlockedDenialVerifiedClearsDegradedOnHealthyPolicyRead(t *testing.T) {
+	f := newApprovalFixture(t)
+	var failPolicyGet bool
+	var mu sync.Mutex
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		fp := failPolicyGet
+		mu.Unlock()
+		if fp && r.Method == "GET" && r.URL.Path == "/api/v1/policy" {
+			w.WriteHeader(503)
+			return
+		}
+		f.serve(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	f.a.o.upstream = proxy.URL
+
+	f.approve(t)
+	_ = f.a.blockWorkflow("Test block")
+	w := f.a.workflow
+	if !w.state.DenialVerified {
+		t.Fatal("expected DenialVerified")
+	}
+
+	// Transient policy GET failure while blocked sets Degraded/WritesPaused.
+	mu.Lock()
+	failPolicyGet = true
+	mu.Unlock()
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
+		t.Fatal("expected policy read error")
+	}
+	if !w.state.WritesPaused || w.state.Degraded == "" {
+		t.Fatalf("expected degraded state while blocked policy read failed, got paused=%v degraded=%q", w.state.WritesPaused, w.state.Degraded)
+	}
+
+	// Policy GET recovers -> Degraded/WritesPaused must clear while remaining blocked.
+	mu.Lock()
+	failPolicyGet = false
+	mu.Unlock()
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("expected healthy policy read to succeed: %v", err)
+	}
+	if w.state.WritesPaused || w.state.Degraded != "" {
+		t.Fatalf("expected degraded/writes_paused cleared on healthy policy read, got paused=%v degraded=%q", w.state.WritesPaused, w.state.Degraded)
+	}
+	if w.state.Blocked == "" || !w.state.DenialVerified {
+		t.Fatalf("workflow should remain blocked with DenialVerified, got blocked=%q dv=%v", w.state.Blocked, w.state.DenialVerified)
+	}
+}

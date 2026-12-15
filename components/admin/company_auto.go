@@ -166,6 +166,10 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 			return err
 		}
 	} else {
+		if err := canonicalizePlan(&plan); err != nil {
+			w.mu.RUnlock()
+			return err
+		}
 		effectiveCandidate := copyPlan(plan)
 		for qid := range w.state.Quarantined {
 			effectiveCandidate = withoutDevice(effectiveCandidate, qid)
@@ -180,7 +184,7 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 		return a.admitCompanyDevicesWithQuarantine(ctx, nodes, plan)
 	}
 	w.mu.Lock()
-	if w.state.Blocked != "" || w.state.Pending != "" {
+	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused {
 		w.mu.Unlock()
 		return nil
 	}
@@ -237,10 +241,33 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 // delegates ACL convergence to the declarative reconciler.
 func (a *app) admitCompanyDevicesWithQuarantine(ctx context.Context, nodes []approvalNode, desiredPlan accessPlan) error {
 	w := a.workflow
+	if err := canonicalizePlan(&desiredPlan); err != nil {
+		return err
+	}
+	// Verify live Headscale policy and approval tag integrity before any state
+	// or policy mutation so out-of-band tampering always fails closed.
+	livePolicy, err := a.currentPolicy(ctx)
+	if err != nil {
+		a.setDegraded("Headscale policy unavailable: " + err.Error())
+		return err
+	}
+	if _, integrityErr := a.checkLivePolicyIntegrity(livePolicy); integrityErr != nil {
+		return a.blockWorkflowWithDetail("Policy changed outside the approval workflow", integrityErr.Error())
+	}
+
 	w.mu.Lock()
 	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused {
 		w.mu.Unlock()
 		return nil
+	}
+	if tagErr := checkTagIntegrity(nodes, w.state.Receipts); tagErr != nil {
+		w.mu.Unlock()
+		return a.blockWorkflowWithDetail("Approval tag integrity violation; access withdrawn", tagErr.Error())
+	}
+	previous, err := json.Marshal(w.state)
+	if err != nil {
+		w.mu.Unlock()
+		return err
 	}
 	type tagTarget struct {
 		id  string
@@ -256,6 +283,7 @@ func (a *app) admitCompanyDevicesWithQuarantine(ctx context.Context, nodes []app
 		}
 		if _, ok := w.state.Receipts[n.ID]; !ok {
 			if len(w.state.Receipts) >= 512 {
+				_ = json.Unmarshal(previous, &w.state)
 				w.mu.Unlock()
 				return errors.New("approval ledger device limit reached; deliberate archival is required")
 			}
@@ -283,7 +311,9 @@ func (a *app) admitCompanyDevicesWithQuarantine(ctx context.Context, nodes []app
 	w.state.Revision++
 	w.record("system:company-approval", "company devices admitted", "")
 	if err := w.store.write(w.state); err != nil {
+		_ = json.Unmarshal(previous, &w.state)
 		w.mu.Unlock()
+		a.setDegraded("Approval state persistence failed: " + err.Error())
 		return err
 	}
 	var stage string
@@ -303,8 +333,12 @@ func (a *app) admitCompanyDevicesWithQuarantine(ctx context.Context, nodes []app
 		}
 		w.mu.Lock()
 		w.state.PolicyHash, _ = canonicalPolicy(stage)
-		_ = w.store.write(w.state)
+		persistErr := w.store.write(w.state)
 		w.mu.Unlock()
+		if persistErr != nil {
+			a.setDegraded("Approval state persistence failed: " + persistErr.Error())
+			return persistErr
+		}
 		for _, target := range toTag {
 			if err := a.upstreamContext(ctx, "POST", "/api/v1/node/"+target.id+"/tags", map[string][]string{"tags": {target.tag}}, nil); err != nil {
 				// Leave the untagged device to be quarantined by reconcileWorkflow

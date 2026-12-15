@@ -317,13 +317,114 @@ func loadWorkflow(path string) (*workflow, error) {
 			return nil, errors.New("invalid approval quarantine entry")
 		}
 	}
+	if err := validateStoredEffectivePlan(w); err != nil {
+		w.store.close()
+		return nil, err
+	}
 	if w.state.Pending != "" {
 		if w.state.Blocked == "" {
 			w.state.Blocked = "An interrupted policy transition requires reconciliation"
 		}
+		w.state.DenialVerified = false
 		w.state.Pending = ""
 	}
 	return w, nil
+}
+
+func validateStoredEffectivePlan(w *workflow) error {
+	if w.state.EffectivePlan == nil {
+		return nil
+	}
+	ep := w.state.EffectivePlan
+	if len(ep.Devices) > 512 || len(ep.Teams) > 64 || len(ep.Grants) > 128 {
+		return errors.New("invalid effective approval plan")
+	}
+	planDevices := make(map[string]bool, len(w.state.Plan.Devices))
+	for _, id := range w.state.Plan.Devices {
+		planDevices[id] = true
+	}
+	effDevices := make(map[string]bool, len(ep.Devices))
+	for _, id := range ep.Devices {
+		if !idPattern.MatchString(id) || effDevices[id] || !planDevices[id] {
+			return errors.New("invalid effective approval plan")
+		}
+		if _, quarantined := w.state.Quarantined[id]; quarantined {
+			return errors.New("invalid effective approval plan")
+		}
+		if _, hasReceipt := w.state.Receipts[id]; !hasReceipt {
+			return errors.New("invalid effective approval plan")
+		}
+		effDevices[id] = true
+	}
+	teams := make(map[string]bool, len(ep.Teams))
+	for _, t := range ep.Teams {
+		if !teamName.MatchString(t.Name) || teams[t.Name] || len(t.Devices) == 0 {
+			return errors.New("invalid effective approval plan")
+		}
+		teams[t.Name] = true
+		seen := make(map[string]bool, len(t.Devices))
+		for _, id := range t.Devices {
+			if !effDevices[id] || seen[id] {
+				return errors.New("invalid effective approval plan")
+			}
+			seen[id] = true
+		}
+	}
+	for _, g := range ep.Grants {
+		if !teams[g.Team] || len(g.Destinations) == 0 || len(g.Ports) == 0 || len(g.Ports) > 32 {
+			return errors.New("invalid effective approval plan")
+		}
+		seen := make(map[string]bool, len(g.Destinations))
+		for _, id := range g.Destinations {
+			if !effDevices[id] || seen[id] {
+				return errors.New("invalid effective approval plan")
+			}
+			seen[id] = true
+		}
+		seenPorts := make(map[string]bool, len(g.Ports))
+		for _, port := range g.Ports {
+			m := exactPort.FindStringSubmatch(port)
+			var number int
+			if len(m) != 3 {
+				return errors.New("invalid effective approval plan")
+			}
+			_, _ = fmt.Sscanf(m[2], "%d", &number)
+			if number > 65535 || seenPorts[port] {
+				return errors.New("invalid effective approval plan")
+			}
+			seenPorts[port] = true
+		}
+	}
+	if err := validateTransport(ep.Transport, effDevices, w); err != nil {
+		return errors.New("invalid effective approval plan")
+	}
+	return nil
+}
+
+func canonicalizePlan(p *accessPlan) error {
+	if len(p.Devices) > 512 || len(p.Teams) > 64 || len(p.Grants) > 128 {
+		return errors.New("plan exceeds workflow limits")
+	}
+	if p.Devices == nil {
+		p.Devices = []string{}
+	}
+	if p.Teams == nil {
+		p.Teams = []accessTeam{}
+	}
+	if p.Grants == nil {
+		p.Grants = []accessGrant{}
+	}
+	slices.Sort(p.Devices)
+	for i := range p.Teams {
+		slices.Sort(p.Teams[i].Devices)
+	}
+	slices.SortFunc(p.Teams, func(a, b accessTeam) int { return strings.Compare(a.Name, b.Name) })
+	for i := range p.Grants {
+		slices.Sort(p.Grants[i].Destinations)
+		slices.Sort(p.Grants[i].Ports)
+	}
+	sortGrantsByDigest(p.Grants)
+	return nil
 }
 func emptyPlan() accessPlan {
 	return accessPlan{Devices: []string{}, Teams: []accessTeam{}, Grants: []accessGrant{}}
@@ -839,6 +940,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		w.mu.RUnlock()
 		return errors.New("workflow is blocked; reconcile first")
 	}
+	if w.state.WritesPaused {
+		w.mu.RUnlock()
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+	}
 	index := -1
 	for i, p := range w.state.Proposals {
 		if p.ID == id && p.Status == "pending" {
@@ -886,7 +991,28 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if p.UserAccess == nil && len(w.state.UserAccess) > 0 {
 		p.Plan = compileUserServices(p.Plan, w.state.UserAccess, nodes, w)
 	}
-	err := validatePlan(&p.Plan, nodes, w)
+	effectivePlan := copyPlan(p.Plan)
+	hasQuarantined := false
+	if len(w.state.Quarantined) > 0 {
+		for qid := range w.state.Quarantined {
+			if slices.Contains(effectivePlan.Devices, qid) {
+				if _, hasReceipt := w.state.Receipts[qid]; hasReceipt {
+					effectivePlan = withoutDevice(effectivePlan, qid)
+					hasQuarantined = true
+				}
+			}
+		}
+	}
+	var err error
+	if hasQuarantined {
+		err = canonicalizePlan(&p.Plan)
+		if err == nil {
+			err = validatePlan(&effectivePlan, nodes, w)
+		}
+	} else {
+		err = validatePlan(&p.Plan, nodes, w)
+		effectivePlan = copyPlan(p.Plan)
+	}
 	w.mu.RUnlock()
 	if err != nil {
 		return err
@@ -895,8 +1021,16 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		return guardErr
 	}
 	w.mu.Lock()
+	if w.state.Blocked != "" || w.state.Pending != "" {
+		w.mu.Unlock()
+		return errors.New("workflow is blocked; reconcile first")
+	}
+	if w.state.WritesPaused {
+		w.mu.Unlock()
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+	}
 	for _, n := range nodes {
-		if !slices.Contains(p.Plan.Devices, n.ID) {
+		if !slices.Contains(effectivePlan.Devices, n.ID) {
 			continue
 		}
 		if _, ok := w.state.Receipts[n.ID]; !ok {
@@ -935,7 +1069,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	var toTag []tagTarget
 	for _, n := range nodes {
-		if !slices.Contains(p.Plan.Devices, n.ID) {
+		if !slices.Contains(effectivePlan.Devices, n.ID) {
 			continue
 		}
 		r := w.state.Receipts[n.ID]
@@ -1013,10 +1147,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if err == nil {
 		w.mu.RLock()
 		if len(toTag) > 0 {
-			err = validatePlan(&p.Plan, nodes, w)
+			err = validatePlan(&effectivePlan, nodes, w)
 		}
 		if err == nil {
-			final, err = w.compileAccess(p.Plan)
+			final, err = w.compileAccess(effectivePlan)
 		}
 		w.mu.RUnlock()
 	}
@@ -1031,10 +1165,25 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	w.mu.Lock()
 	w.state.Plan = p.Plan
-	w.state.EffectivePlan = nil
-	w.state.Quarantined = nil
-	w.state.Degraded = ""
-	w.state.WritesPaused = false
+	if hasQuarantined {
+		nextQ := map[string]quarantinedDevice{}
+		for qid, q := range w.state.Quarantined {
+			if slices.Contains(p.Plan.Devices, qid) {
+				nextQ[qid] = q
+			}
+		}
+		if len(nextQ) > 0 {
+			ep := clonePlan(effectivePlan)
+			w.state.EffectivePlan = &ep
+			w.state.Quarantined = nextQ
+		} else {
+			w.state.EffectivePlan = nil
+			w.state.Quarantined = nil
+		}
+	} else {
+		w.state.EffectivePlan = nil
+		w.state.Quarantined = nil
+	}
 	if planHasAccess(p.Plan) {
 		w.state.LastPlan = nil
 	}
@@ -1100,9 +1249,14 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 	case "/api/workflow/propose", "/api/workflow/service-propose":
 		w.mu.RLock()
 		blocked := w.state.Blocked != ""
+		paused := w.state.WritesPaused
 		w.mu.RUnlock()
 		if blocked {
 			err = errors.New("workflow is blocked; reconcile first")
+			break
+		}
+		if paused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 			break
 		}
 		var nodes []approvalNode
@@ -1111,6 +1265,16 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			break
 		}
 		w.mu.Lock()
+		if w.state.Blocked != "" {
+			err = errors.New("workflow is blocked; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if w.state.WritesPaused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			w.mu.Unlock()
+			break
+		}
 		if in.Revision != w.state.Revision || in.Inventory != inventoryDigest(nodes) {
 			err = errors.New("inventory or revision changed; refresh before proposing")
 			w.mu.Unlock()
@@ -1132,7 +1296,20 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		if userAccess == nil && len(w.state.UserAccess) > 0 {
 			in.Plan = compileUserServices(in.Plan, w.state.UserAccess, nodes, w)
 		}
-		if err = validatePlan(&in.Plan, nodes, w); err != nil {
+		if r.URL.Path == "/api/workflow/service-propose" && len(w.state.Quarantined) > 0 {
+			if err = canonicalizePlan(&in.Plan); err != nil {
+				w.mu.Unlock()
+				break
+			}
+			effectiveCandidate := copyPlan(in.Plan)
+			for qid := range w.state.Quarantined {
+				effectiveCandidate = withoutDevice(effectiveCandidate, qid)
+			}
+			if err = validatePlan(&effectiveCandidate, nodes, w); err != nil {
+				w.mu.Unlock()
+				break
+			}
+		} else if err = validatePlan(&in.Plan, nodes, w); err != nil {
 			w.mu.Unlock()
 			break
 		}
@@ -1160,6 +1337,11 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		err = a.applyProposal(ctx, in.ID, actor(s))
 	case "/api/workflow/reject":
 		w.mu.Lock()
+		if w.state.WritesPaused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			w.mu.Unlock()
+			break
+		}
 		found := false
 		for i, p := range w.state.Proposals {
 			if p.ID == in.ID && p.Status == "pending" {
@@ -1239,6 +1421,10 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 		unique = append(unique, id)
 	}
 	w.mu.RLock()
+	if w.state.WritesPaused {
+		w.mu.RUnlock()
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+	}
 	var targets []string
 	for _, id := range unique {
 		if slices.Contains(w.state.Plan.Devices, id) {

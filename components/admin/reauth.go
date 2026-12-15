@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 )
@@ -130,20 +131,22 @@ func (a *app) restoreReauthenticatedDeclarative(ctx context.Context, nodes []app
 		return nodes, nil, nil
 	}
 	failures := map[string]string{}
-	restored := 0
+	latest := nodes
+	var restoredIDs []string
 	for _, id := range ids {
 		// Recheck the original identity immediately before each privileged mutation.
 		current, err := a.approvalInventory(ctx)
 		if err != nil {
-			return nodes, failures, err
+			return latest, failures, err
 		}
+		latest = current
 		w.mu.RLock()
 		tagErr := checkTagIntegrity(current, w.state.Receipts)
 		_, safe := w.reauthProjection(plan, current)
 		tag := w.state.Receipts[id].Tag
 		w.mu.RUnlock()
 		if tagErr != nil {
-			return nodes, failures, tagErr
+			return latest, failures, tagErr
 		}
 		if !slices.Contains(safe, id) {
 			failures[id] = "Reauthentication identity changed during restoration"
@@ -153,27 +156,35 @@ func (a *app) restoreReauthenticatedDeclarative(ctx context.Context, nodes []app
 			failures[id] = "Reauthentication approval tag could not be restored"
 			continue
 		}
-		w.mu.Lock()
-		w.record(who, "restored approval tag for device "+id, "")
-		w.mu.Unlock()
-		restored++
+		restoredIDs = append(restoredIDs, id)
 	}
-	if restored == 0 {
-		return nodes, failures, nil
+	if len(restoredIDs) == 0 {
+		return latest, failures, nil
 	}
 	result, err := a.approvalInventory(ctx)
 	if err != nil {
-		return nodes, failures, err
+		return latest, failures, err
 	}
 	w.mu.RLock()
 	tagErr := checkTagIntegrity(result, w.state.Receipts)
 	w.mu.RUnlock()
 	if tagErr != nil {
-		return nodes, failures, tagErr
+		return result, failures, tagErr
 	}
 	w.mu.Lock()
+	previous, snapErr := json.Marshal(w.state)
+	if snapErr != nil {
+		w.mu.Unlock()
+		return result, failures, snapErr
+	}
+	for _, id := range restoredIDs {
+		w.record(who, "restored approval tag for device "+id, "")
+	}
 	w.state.Revision++
 	persistErr := w.store.write(w.state)
+	if persistErr != nil {
+		_ = json.Unmarshal(previous, &w.state)
+	}
 	w.mu.Unlock()
 	if persistErr != nil {
 		return result, failures, persistErr
