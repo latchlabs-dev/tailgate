@@ -306,6 +306,9 @@ func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []ap
 				delete(endpoints[key], device)
 			}
 		}
+		if isPrivilegedService(w.state.Services, entry.Destination, entry.Port) {
+			continue
+		}
 		for _, id := range entry.Users {
 			for _, device := range devicesByIdentity[id] {
 				endpoints[key][device] = true

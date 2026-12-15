@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -632,5 +634,83 @@ func TestLegacyApprovalsJSONLoadsCleanlyWithBackwardCompatibleDefaults(t *testin
 	}
 	if isPrivilegedService(w.state.Services, "2", "tcp:443") {
 		t.Fatal("legacy service should default to non-privileged")
+	}
+}
+
+func TestPrivilegedServiceBlockedInCompanyAutoAccessAndCompiler(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	a := f.a
+	w := a.workflow
+
+	reqID := randomToken()
+	w.mu.Lock()
+	w.state.Services = append(w.state.Services, serviceDefinition{
+		Name:        "Controller SSH",
+		Destination: "2",
+		Port:        "tcp:22",
+		Privileged:  true,
+	})
+	w.state.UserAccess = append(w.state.UserAccess, userServiceAccess{
+		Destination: "2",
+		Port:        "tcp:22",
+		Users:       []string{},
+	})
+	w.state.Requests = append(w.state.Requests, companyRequest{
+		ID:          reqID,
+		Subject:     "subject-1",
+		Email:       "alice@example.com",
+		Reason:      "Need access",
+		Status:      "pending",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	})
+	if err := w.store.write(w.state); err != nil {
+		w.mu.Unlock()
+		t.Fatal(err)
+	}
+	w.mu.Unlock()
+
+	// 1. reviewRequest HTTP handler must reject AutoAccess targeting a privileged service (409).
+	body := `{"id":"` + reqID + `","decision":"approved","note":"test","auto_access":{"service":"Controller SSH","destination_id":"2","port":"tcp:22"}}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/requests/review", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	a.reviewRequest(rec, req, session{email: "admin@example.com", subject: "admin-sub"})
+	if rec.Code != 409 {
+		t.Fatalf("expected 409 for privileged AutoAccess in reviewRequest, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. saveCompanyRequests must not append user into UserAccess for a privileged service.
+	w.mu.Lock()
+	reqs := append([]companyRequest{}, w.state.Requests...)
+	reqs[len(reqs)-1].Status = "approved"
+	reqs[len(reqs)-1].AutoAccess = &companyAccess{Service: "Controller SSH", DestinationID: "2", Port: "tcp:22"}
+	if err := w.saveCompanyRequests(reqs, "admin@example.com", "company-approved", reqID); err != nil {
+		w.mu.Unlock()
+		t.Fatal(err)
+	}
+	for _, ua := range w.state.UserAccess {
+		if ua.Destination == "2" && ua.Port == "tcp:22" && len(ua.Users) > 0 {
+			w.mu.Unlock()
+			t.Fatalf("saveCompanyRequests leaked user into privileged UserAccess: %+v", ua)
+		}
+	}
+	// 3. Defense-in-depth: compileUserServices must never expand Users for a privileged service.
+	nodes, err := a.approvalInventory(context.Background())
+	if err != nil {
+		w.mu.Unlock()
+		t.Fatal(err)
+	}
+	aliceID := permissionIdentity("accounts.google.com/subject-1")
+	compiled := compileUserServices(w.state.Plan, []userServiceAccess{{
+		Destination: "2",
+		Port:        "tcp:22",
+		Users:       []string{aliceID},
+	}}, nodes, w)
+	w.mu.Unlock()
+	for _, g := range compiled.Grants {
+		if slices.Contains(g.Destinations, "2") && slices.Contains(g.Ports, "tcp:22") {
+			t.Fatalf("compileUserServices expanded privileged service into plan grants: %+v", g)
+		}
 	}
 }
