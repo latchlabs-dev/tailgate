@@ -1059,10 +1059,18 @@ dialog.drawer {
 .member-card-head h2, .member-card-pad h2 { margin:0; font-size:16px; font-weight:600; letter-spacing:-0.01em; color:#191c1d; }
 .member-count { font-size:11px; font-weight:600; letter-spacing:0.03em; color:#3f493f; }
 .member-list > * + * { border-top:1px solid #e1e3e4; }
-.member-service-row { padding:14px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px; transition:background 0.15s ease; }
+.member-service-row { padding:14px 20px; display:flex; flex-direction:column; gap:8px; transition:background 0.15s ease; }
 .member-service-row:hover { background:#f8f9fa; }
+.member-service-top { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .member-service-name { font-size:14px; font-weight:500; color:#191c1d; overflow-wrap:anywhere; }
 .member-port-pill { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; color:#3f493f; background:#f3f4f5; border:1px solid #becabc; border-radius:6px; padding:2px 8px; flex-shrink:0; }
+.member-service-connect { display:flex; align-items:center; justify-content:space-between; gap:10px; min-width:0; }
+.member-service-target { display:flex; align-items:center; gap:8px; min-width:0; flex:1; flex-wrap:wrap; }
+.member-service-host { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; color:#3f493f; overflow-wrap:anywhere; }
+.member-service-command { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; color:#191c1d; background:#f3f4f5; border:1px solid #d5dbd3; border-radius:6px; padding:3px 8px; overflow-wrap:anywhere; }
+.member-service-unavailable { font-size:12px; color:var(--text-muted); }
+.member-service-actions { display:flex; align-items:center; gap:6px; flex-shrink:0; }
+.member-service-action { display:inline-flex; align-items:center; justify-content:center; padding:4px 10px; min-height:28px; font-size:12px; font-weight:500; border-radius:6px; text-decoration:none; }
 .member-empty { padding:20px; font-size:13px; color:var(--text-muted); }
 .member-pending-head { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
 .member-pending-sub { font-size:13px; color:var(--text-muted); margin-bottom:12px; }
@@ -1138,6 +1146,7 @@ dialog.drawer {
   .member-page-head h1 { font-size:24px; }
   .member-confirm-controls { flex-direction:column; align-items:stretch; }
   .member-confirm-buttons { justify-content:flex-start; }
+  .member-service-connect { flex-wrap:wrap; }
   .onboarding-server-row { flex-direction: column; align-items: flex-start; }
   .onboarding-command-actions .primary,
   .member-panel .onboarding-command-actions .primary,
