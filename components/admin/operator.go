@@ -5,24 +5,33 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
 
+type operatorDeviceClass struct {
+	ID                string `json:"id"`
+	DeviceClass       string `json:"device_class,omitempty"`
+	ExcludeUserGrants *bool  `json:"exclude_user_grants,omitempty"`
+}
+
 // This mode has no HTTP listener. It requires existing private administrator
 // credentials and exclusive state locks; the public administrator must be stopped.
 type operatorRequest struct {
-	MigrateUserServices    bool               `json:"migrate_user_services"`
-	UserService            *userServiceAccess `json:"user_service,omitempty"`
-	Actor                  string             `json:"actor"`
-	Revision               uint64             `json:"revision"`
-	Inventory              string             `json:"inventory"`
-	Plan                   accessPlan         `json:"plan"`
-	Comment                string             `json:"comment"`
-	Reconcile              bool               `json:"reconcile"`
-	RestoreReauthenticated bool               `json:"restore_reauthenticated"`
+	MigrateUserServices    bool                 `json:"migrate_user_services"`
+	UserService            *userServiceAccess   `json:"user_service,omitempty"`
+	DeviceClass            *operatorDeviceClass `json:"device_class,omitempty"`
+	Actor                  string               `json:"actor"`
+	Revision               uint64               `json:"revision"`
+	Inventory              string               `json:"inventory"`
+	Plan                   accessPlan           `json:"plan"`
+	Comment                string               `json:"comment"`
+	Reconcile              bool                 `json:"reconcile"`
+	RestoreReauthenticated bool                 `json:"restore_reauthenticated"`
 }
 
 func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
@@ -53,6 +62,86 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 		return err
 	}
 	var userAccess []userServiceAccess
+	if request.DeviceClass != nil {
+		if request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated {
+			return errors.New("a device class change must be reviewed separately")
+		}
+		shared, err := parseDeviceClassRequest(request.DeviceClass.DeviceClass, request.DeviceClass.ExcludeUserGrants)
+		if err != nil {
+			return err
+		}
+		w.mu.RLock()
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			w.mu.RUnlock()
+			return errors.New("restore workflow before changing device class")
+		}
+		if w.state.WritesPaused || w.state.Degraded != "" {
+			w.mu.RUnlock()
+			return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+		}
+		r, ok := w.state.Receipts[request.DeviceClass.ID]
+		if !ok || r.Workload || !slices.Contains(w.effectiveBaselinePlan().Devices, request.DeviceClass.ID) || shared == r.excludesUserGrants() {
+			w.mu.RUnlock()
+			return errors.New("requires an active human device and a changed device class")
+		}
+		revision := w.state.Revision
+		blocked := w.state.Blocked
+		currentPlan := copyPlan(w.state.Plan)
+		projectedPlan := copyPlan(w.state.Plan)
+		if len(w.state.UserAccess) > 0 {
+			sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads}
+			sim.state.Receipts = maps.Clone(w.state.Receipts)
+			r.ExcludeUserGrants = shared
+			if shared {
+				r.DeviceClass = "shared"
+			} else {
+				r.DeviceClass = ""
+			}
+			sim.state.Receipts[request.DeviceClass.ID] = r
+			projectedPlan = compileUserServices(projectedPlan, w.state.UserAccess, nodes, sim)
+		}
+		w.mu.RUnlock()
+		inventory := inventoryDigest(nodes)
+		if !apply {
+			addedEdges, removedEdges := diffPlanEdges(currentPlan, projectedPlan)
+			nextClass := "personal"
+			if shared {
+				nextClass = "shared"
+			}
+			return json.NewEncoder(out).Encode(map[string]any{
+				"revision":            revision,
+				"inventory":           inventory,
+				"device_id":           request.DeviceClass.ID,
+				"device_class":        nextClass,
+				"exclude_user_grants": shared,
+				"plan":                projectedPlan,
+				"added_edges":         addedEdges,
+				"removed_edges":       removedEdges,
+				"blocked":             blocked,
+				"apply":               false,
+			})
+		}
+		if request.Revision != revision || request.Inventory != inventory {
+			return errors.New("operator request inventory or revision changed; review again")
+		}
+		if err := a.setDeviceClass(ctx, request.DeviceClass.ID, shared, request.Revision, request.Inventory, request.Actor); err != nil {
+			return err
+		}
+		w.mu.RLock()
+		finalRevision := w.state.Revision
+		finalPlan := copyPlan(w.state.Plan)
+		finalClass := w.state.Receipts[request.DeviceClass.ID].effectiveDeviceClass()
+		finalExcluded := w.state.Receipts[request.DeviceClass.ID].excludesUserGrants()
+		w.mu.RUnlock()
+		return json.NewEncoder(out).Encode(map[string]any{
+			"revision":            finalRevision,
+			"status":              "updated",
+			"device_id":           request.DeviceClass.ID,
+			"device_class":        finalClass,
+			"exclude_user_grants": finalExcluded,
+			"plan":                finalPlan,
+		})
+	}
 	w.mu.RLock()
 	if request.UserService != nil {
 		if request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated {
@@ -83,7 +172,7 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 			return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 		}
 		userAccess = w.effectiveUserAccess(nodes)
-		if err = validateUserAccess(userAccess); err != nil {
+		if err = validateUserAccessAgainstServices(userAccess, w.state.Services); err != nil {
 			w.mu.RUnlock()
 			return err
 		}
@@ -115,10 +204,21 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 	}
 	revision := w.state.Revision
 	blocked := w.state.Blocked
+	currentPlan := copyPlan(w.state.Plan)
 	w.mu.RUnlock()
 	inventory := inventoryDigest(nodes)
 	if !apply {
-		return json.NewEncoder(out).Encode(map[string]any{"revision": revision, "inventory": inventory, "plan": request.Plan, "user_access": userAccess, "blocked": blocked, "apply": false})
+		addedEdges, removedEdges := diffPlanEdges(currentPlan, request.Plan)
+		return json.NewEncoder(out).Encode(map[string]any{
+			"revision":      revision,
+			"inventory":     inventory,
+			"plan":          request.Plan,
+			"user_access":   userAccess,
+			"added_edges":   addedEdges,
+			"removed_edges": removedEdges,
+			"blocked":       blocked,
+			"apply":         false,
+		})
 	}
 	if request.Revision != revision || request.Inventory != inventory {
 		return errors.New("operator request inventory or revision changed; review again")

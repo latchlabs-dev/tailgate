@@ -64,12 +64,12 @@ func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) [
 	devices := slices.Sorted(slices.Values(plan.Devices))
 	for _, source := range devices {
 		receipt := receipts[source]
-		if receipt.Workload || expiredAt(receipt.effectiveExpiry()) || receipt.Original.Provider != "oidc" {
+		if receipt.excludesUserGrants() || expiredAt(receipt.effectiveExpiry()) || receipt.Original.Provider != "oidc" {
 			continue
 		}
 		rules := rulesByIdentity[sshIdentityKey{email: receipt.Original.Email, subject: googleSubject(receipt.ProviderID)}]
 		for _, rule := range rules {
-			if source == rule.Destination || !rule.matchesDestination(receipts[rule.Destination]) {
+			if source == rule.Destination || !rule.matchesDestination(receipts[rule.Destination]) || isPrivilegedService(w.state.Services, rule.Destination, "tcp:22") {
 				continue
 			}
 			pin := sshAccessPin{
@@ -93,7 +93,8 @@ func (w *workflow) canAdmitSSHIdentity(n approvalNode) bool {
 	for _, rule := range w.sshIdentityAccess {
 		if !rule.matches(n.UserIdentity.user, n.UserIdentity.ProviderID) ||
 			!slices.Contains(w.state.Plan.Devices, rule.Destination) ||
-			!rule.matchesDestination(w.state.Receipts[rule.Destination]) {
+			!rule.matchesDestination(w.state.Receipts[rule.Destination]) ||
+			isPrivilegedService(w.state.Services, rule.Destination, "tcp:22") {
 			continue
 		}
 		id := permissionIdentity(n.UserIdentity.ProviderID)

@@ -215,11 +215,15 @@ func (w *workflow) effectiveUserAccessWithServices(nodes []approvalNode, service
 		key := serviceKey(s)
 		entry := userServiceAccess{Destination: s.Destination, Port: s.Port, Users: []string{}}
 		if saved, managed := savedByService[key]; managed {
-			entry.Users = append(entry.Users, saved.Users...)
-		} else if set := grantUsersByService[key]; len(set) > 0 {
-			entry.Users = make([]string, 0, len(set))
-			for id := range set {
-				entry.Users = append(entry.Users, id)
+			if !s.Privileged {
+				entry.Users = append(entry.Users, saved.Users...)
+			}
+		} else if !s.Privileged {
+			if set := grantUsersByService[key]; len(set) > 0 {
+				entry.Users = make([]string, 0, len(set))
+				for id := range set {
+					entry.Users = append(entry.Users, id)
+				}
 			}
 		}
 		slices.Sort(entry.Users)
@@ -259,8 +263,33 @@ func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []ap
 	for _, device := range plan.Devices {
 		planDevices[device] = true
 		if id := identities[device]; id != "" {
+			if r, ok := w.state.Receipts[device]; ok && r.excludesUserGrants() {
+				continue
+			}
 			devicesByIdentity[id] = append(devicesByIdentity[id], device)
 		}
+	}
+	if len(plan.DeviceGrants) > 0 {
+		for _, dg := range plan.DeviceGrants {
+			if !planDevices[dg.Destination] {
+				continue
+			}
+			var devices []string
+			for _, d := range dg.Devices {
+				if planDevices[d] {
+					devices = append(devices, d)
+				}
+			}
+			if len(devices) > 0 {
+				slices.Sort(devices)
+				result.DeviceGrants = append(result.DeviceGrants, deviceServiceGrant{
+					Destination: dg.Destination,
+					Port:        dg.Port,
+					Devices:     devices,
+				})
+			}
+		}
+		canonicalizeDeviceGrants(result.DeviceGrants)
 	}
 	for _, entry := range access {
 		key := entry.Destination + "/" + entry.Port
@@ -332,6 +361,18 @@ func validateUserAccess(access []userServiceAccess) error {
 	}
 	return nil
 }
+func validateUserAccessAgainstServices(access []userServiceAccess, services []serviceDefinition) error {
+	if err := validateUserAccess(access); err != nil {
+		return err
+	}
+	for _, entry := range access {
+		if len(entry.Users) > 0 && isPrivilegedService(services, entry.Destination, entry.Port) {
+			return errors.New("privileged services cannot use user-wide access; assign explicit per-device grants instead")
+		}
+	}
+	return nil
+}
+
 // Caller must hold a.workflow.mu.
 func (a *app) servicePermissionPlan(nodes []approvalNode, destination, port string, ids []string) (accessPlan, []userServiceAccess, error) {
 	w := a.workflow
@@ -346,6 +387,9 @@ func (w *workflow) withUserService(nodes []approvalNode, prior []userServiceAcce
 		return serviceKey(service) == key
 	}) {
 		return accessPlan{}, nil, errors.New("choose a saved service")
+	}
+	if len(entry.Users) > 0 && isPrivilegedService(w.state.Services, entry.Destination, entry.Port) {
+		return accessPlan{}, nil, errors.New("privileged services cannot use user-wide access; assign explicit per-device grants instead")
 	}
 	known := map[string]bool{}
 	for _, u := range w.permissionUsers(nodes) {
@@ -368,7 +412,7 @@ func (w *workflow) withUserService(nodes []approvalNode, prior []userServiceAcce
 	} else {
 		access[index] = entry
 	}
-	if err := validateUserAccess(access); err != nil {
+	if err := validateUserAccessAgainstServices(access, w.state.Services); err != nil {
 		return accessPlan{}, nil, err
 	}
 	return compileUserServices(w.state.Plan, access, nodes, w), access, nil

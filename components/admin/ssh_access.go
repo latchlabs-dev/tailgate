@@ -146,6 +146,19 @@ func sshAccessStatusFor(plan accessPlan, receipts map[string]deviceReceipt, pins
 			}
 		}
 	}
+	for _, dg := range plan.DeviceGrants {
+		if dg.Port != "tcp:22" || len(dg.Devices) == 0 {
+			continue
+		}
+		sources := tcp22SourcesByDst[dg.Destination]
+		if sources == nil {
+			sources = make(map[string]bool, len(dg.Devices))
+			tcp22SourcesByDst[dg.Destination] = sources
+		}
+		for _, src := range dg.Devices {
+			sources[src] = true
+		}
+	}
 	for _, pin := range pins {
 		action, period := pin.action()
 		s := sshAccessStatus{Source: pin.Source, Destination: pin.Destination, User: pin.User, Action: action, CheckPeriod: period}

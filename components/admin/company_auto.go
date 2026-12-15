@@ -55,6 +55,9 @@ func copyPlan(p accessPlan) accessPlan {
 	for i, grant := range p.Grants {
 		result.Grants[i] = accessGrant{Team: grant.Team, Destinations: append([]string{}, grant.Destinations...), Ports: append([]string{}, grant.Ports...)}
 	}
+	if len(p.DeviceGrants) > 0 {
+		result.DeviceGrants = cloneDeviceGrants(p.DeviceGrants)
+	}
 	if len(p.Transport) > 0 {
 		result.Transport = make([]transportGrant, len(p.Transport))
 		for i, grant := range p.Transport {
@@ -123,11 +126,13 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 			continue
 		}
 		if receipt, prior := w.state.Receipts[node.ID]; prior {
-			if slices.Contains(plan.Devices, node.ID) {
+			if slices.Contains(plan.Devices, node.ID) && !receipt.excludesUserGrants() {
 				if request := w.approvedRequestForIdentity(receipt.Original.Email, receipt.ProviderID); request != nil {
-					if err := addCompanyService(&plan, *request, node.ID); err != nil {
-						w.mu.RUnlock()
-						return err
+					if request.AutoAccess == nil || !isPrivilegedService(w.state.Services, request.AutoAccess.DestinationID, request.AutoAccess.Port) {
+						if err := addCompanyService(&plan, *request, node.ID); err != nil {
+							w.mu.RUnlock()
+							return err
+						}
 					}
 				}
 			}
@@ -144,7 +149,7 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 			continue
 		}
 		plan.Devices = append(plan.Devices, node.ID)
-		if request != nil {
+		if request != nil && (request.AutoAccess == nil || !isPrivilegedService(w.state.Services, request.AutoAccess.DestinationID, request.AutoAccess.Port)) {
 			if err := addCompanyService(&plan, *request, node.ID); err != nil {
 				w.mu.RUnlock()
 				return err
