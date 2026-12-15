@@ -103,9 +103,13 @@ type workflowState struct {
 	Blocked             string                   `json:"blocked"`
 	BlockedDetail       string                   `json:"blocked_detail,omitempty"`
 	DenialVerified      bool                     `json:"denial_verified"`
-	LastPlan            *accessPlan              `json:"last_plan,omitempty"`
-	Requests            []companyRequest         `json:"requests,omitempty"`
-	AutoExcluded        map[string]string        `json:"auto_excluded,omitempty"`
+	LastPlan            *accessPlan                  `json:"last_plan,omitempty"`
+	EffectivePlan       *accessPlan                  `json:"effective_plan,omitempty"`
+	Quarantined         map[string]quarantinedDevice `json:"quarantined,omitempty"`
+	Degraded            string                       `json:"degraded,omitempty"`
+	WritesPaused        bool                         `json:"writes_paused,omitempty"`
+	Requests            []companyRequest             `json:"requests,omitempty"`
+	AutoExcluded        map[string]string            `json:"auto_excluded,omitempty"`
 }
 type workflow struct {
 	guardHeartbeat    string
@@ -123,12 +127,14 @@ type workflow struct {
 	state     workflowState
 }
 type pendingDevice struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Email    string `json:"email"`
-	Eligible bool   `json:"eligible"`
-	Reason   string `json:"reason"`
-	Approved bool   `json:"approved"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Email            string `json:"email"`
+	Eligible         bool   `json:"eligible"`
+	Reason           string `json:"reason"`
+	Approved         bool   `json:"approved"`
+	Quarantined      bool   `json:"quarantined,omitempty"`
+	QuarantineReason string `json:"quarantine_reason,omitempty"`
 }
 type workflowView struct {
 	InheritedUnverified  bool                  `json:"inherited_unverified,omitempty"`
@@ -147,9 +153,13 @@ type workflowView struct {
 	Blocked              string                `json:"blocked"`
 	BlockedDetail        string                `json:"blocked_detail,omitempty"`
 	DenialVerified       bool                  `json:"denial_verified"`
-	Plan                 accessPlan            `json:"plan"`
-	LastPlan             *accessPlan           `json:"last_plan,omitempty"`
-	Devices              []pendingDevice       `json:"devices"`
+	Plan                 accessPlan                   `json:"plan"`
+	LastPlan             *accessPlan                  `json:"last_plan,omitempty"`
+	EffectivePlan        *accessPlan                  `json:"effective_plan,omitempty"`
+	Quarantined          map[string]quarantinedDevice `json:"quarantined,omitempty"`
+	Degraded             string                       `json:"degraded,omitempty"`
+	WritesPaused         bool                         `json:"writes_paused,omitempty"`
+	Devices              []pendingDevice              `json:"devices"`
 	Proposals            []accessProposal      `json:"proposals"`
 	Audit                []workflowAudit       `json:"audit"`
 	Owners               map[string]user       `json:"original_owners"`
@@ -297,8 +307,21 @@ func loadWorkflow(path string) (*workflow, error) {
 		w.store.close()
 		return nil, errors.New("invalid approval policy fingerprint")
 	}
+	if len(w.state.Quarantined) > 512 {
+		w.store.close()
+		return nil, errors.New("invalid approval quarantine ledger")
+	}
+	for id, q := range w.state.Quarantined {
+		if !idPattern.MatchString(id) || q.ID != id {
+			w.store.close()
+			return nil, errors.New("invalid approval quarantine entry")
+		}
+	}
 	if w.state.Pending != "" {
-		w.state.Blocked = "An interrupted policy transition requires reconciliation"
+		if w.state.Blocked == "" {
+			w.state.Blocked = "An interrupted policy transition requires reconciliation"
+		}
+		w.state.Pending = ""
 	}
 	return w, nil
 }
@@ -616,7 +639,7 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
 	v.Inherited, v.InheritedUnverified = a.inventoryAudience(ctx)
 	usersByID := map[string]*permissionUser{}
 	for i := range v.Users {
@@ -648,8 +671,9 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 					v.InventoryCounts[tag]++
 				}
 			}
+			effectiveDevices := w.effectiveBaselinePlan().Devices
 			for external, b := range c.Bindings {
-				if snapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(w.state.Plan.Devices, b.Node) {
+				if snapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(effectiveDevices, b.Node) {
 					v.InventoryTags[b.Node] = snapshot.Devices[external]
 				}
 			}
@@ -666,9 +690,14 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 		if name == "" {
 			name = n.Name
 		}
-		v.Devices = append(v.Devices, pendingDevice{ID: n.ID, Name: name, Email: email, Eligible: ok, Reason: reason, Approved: planDevices[n.ID]})
+		pd := pendingDevice{ID: n.ID, Name: name, Email: email, Eligible: ok, Reason: reason, Approved: planDevices[n.ID]}
+		if q, isQ := w.state.Quarantined[n.ID]; isQ {
+			pd.Quarantined = true
+			pd.QuarantineReason = q.Reason
+		}
+		v.Devices = append(v.Devices, pd)
 	}
-	v.SSHAccess = w.sshAccessUnder(w.state.Plan)
+	v.SSHAccess = w.sshAccessUnder(w.effectiveBaselinePlan())
 	v.ProposalSSH = map[string][]sshAccessStatus{}
 	for _, p := range w.state.Proposals {
 		if p.Status == "pending" {
@@ -787,6 +816,10 @@ func (a *app) blockWorkflowWithDetail(reason, detail string) error {
 	}
 	w.mu.Lock()
 	w.state.Plan = emptyPlan()
+	w.state.EffectivePlan = nil
+	w.state.Quarantined = nil
+	w.state.Degraded = ""
+	w.state.WritesPaused = false
 	w.state.DenialVerified = true
 	w.state.PolicyHash, _ = canonicalPolicy(p)
 	w.state.Revision++
@@ -913,7 +946,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	var stage string
 	if len(toTag) > 0 {
-		stage, err = w.compileAccess(w.state.Plan)
+		stage, err = w.compileAccess(w.effectiveBaselinePlan())
 	}
 	w.mu.Unlock()
 	if len(toTag) > 0 {
@@ -998,6 +1031,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	w.mu.Lock()
 	w.state.Plan = p.Plan
+	w.state.EffectivePlan = nil
+	w.state.Quarantined = nil
+	w.state.Degraded = ""
+	w.state.WritesPaused = false
 	if planHasAccess(p.Plan) {
 		w.state.LastPlan = nil
 	}
@@ -1221,11 +1258,13 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 		return err
 	}
 	w.mu.Lock()
-	plan := w.state.Plan
+	plan := clonePlan(w.state.Plan)
+	effective := w.effectiveBaselinePlan()
 	for _, id := range targets {
 		plan = withoutDevice(plan, id)
+		effective = withoutDevice(effective, id)
 	}
-	p, err := w.compileAccess(plan)
+	p, err := w.compileAccess(effective)
 	if err != nil {
 		w.mu.Unlock()
 		return err
@@ -1243,6 +1282,16 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 	}
 	w.mu.Lock()
 	w.state.Plan = plan
+	for _, id := range targets {
+		delete(w.state.Quarantined, id)
+	}
+	if len(w.state.Quarantined) == 0 {
+		w.state.Quarantined = nil
+		w.state.EffectivePlan = nil
+	} else {
+		ep := clonePlan(effective)
+		w.state.EffectivePlan = &ep
+	}
 	w.state.PolicyHash, _ = canonicalPolicy(p)
 	w.state.Pending = ""
 	for _, id := range targets {
@@ -1259,74 +1308,6 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 	w.mu.Unlock()
 	if err != nil {
 		return a.blockWorkflow("Revocation persistence was uncertain")
-	}
-	return nil
-}
-func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) error {
-	w := a.workflow
-	w.mu.RLock()
-	blocked := w.state.Blocked
-	pending := w.state.Pending
-	denialVerified := w.state.DenialVerified
-	w.mu.RUnlock()
-	if blocked != "" || pending != "" {
-		if !explicit {
-			if denialVerified && pending == "" {
-				if err := a.policyGuard(ctx); err == nil {
-					return nil
-				}
-			}
-			reason := blocked
-			if reason == "" {
-				reason = "Interrupted approval transition"
-			}
-			return a.blockWorkflow(reason)
-		}
-		w.mu.RLock()
-		p, _ := w.compileAccess(emptyPlan())
-		w.mu.RUnlock()
-		if err := a.putPolicy(ctx, p); err != nil {
-			return errors.New("deny-all reconciliation could not be verified")
-		}
-		w.mu.Lock()
-		w.state.Plan = emptyPlan()
-		w.state.Pending = ""
-		w.state.Blocked = ""
-		w.state.BlockedDetail = ""
-		w.state.DenialVerified = false
-		w.state.PolicyHash, _ = canonicalPolicy(p)
-		w.state.Revision++
-		w.record(who, "reconciled deny-all", "")
-		err := w.store.write(w.state)
-		w.mu.Unlock()
-		return err
-	}
-	nodes, err := a.approvalInventory(ctx)
-	if err != nil {
-		return a.blockWorkflowWithDetail("Authoritative inventory unavailable; access cannot be verified", err.Error())
-	}
-	if err = a.policyGuard(ctx); err != nil {
-		return a.blockWorkflowWithDetail("Policy changed outside the approval workflow", err.Error())
-	}
-	w.mu.RLock()
-	currentPlan := copyPlan(w.state.Plan)
-	w.mu.RUnlock()
-	nodes, err = a.restoreReauthenticated(ctx, currentPlan, nodes, who)
-	if err != nil {
-		return a.blockWorkflowWithDetail("Approved identity restoration failed; review required", err.Error())
-	}
-	w.mu.RLock()
-	planCopy := copyPlan(w.state.Plan)
-	err = validatePlan(&planCopy, nodes, w)
-	w.mu.RUnlock()
-	if err != nil {
-		return a.blockWorkflowWithDetail("Approved inventory changed or expired; access withdrawn", err.Error())
-	}
-	if err = a.syncInventoryAccess(ctx); err != nil {
-		return err
-	}
-	if err = a.syncSSHAccess(ctx); err != nil {
-		return errors.New("SSH access configuration could not be applied: " + err.Error())
 	}
 	return nil
 }

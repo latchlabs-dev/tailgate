@@ -115,3 +115,68 @@ func (a *app) failReauthentication(reason string) error {
 	}
 	return errors.New(reason)
 }
+
+// restoreReauthenticatedDeclarative restores tags for eligible reauthenticated
+// human devices inside the declarative reconcile loop. Unlike the legacy
+// imperative path, a per-device restore failure quarantines only that device
+// (returned in failures) instead of blocking the entire fleet.
+func (a *app) restoreReauthenticatedDeclarative(ctx context.Context, nodes []approvalNode, who string) ([]approvalNode, map[string]string, error) {
+	w := a.workflow
+	w.mu.RLock()
+	plan := copyPlan(w.state.Plan)
+	_, ids := w.reauthProjection(plan, nodes)
+	w.mu.RUnlock()
+	if len(ids) == 0 {
+		return nodes, nil, nil
+	}
+	failures := map[string]string{}
+	restored := 0
+	for _, id := range ids {
+		// Recheck the original identity immediately before each privileged mutation.
+		current, err := a.approvalInventory(ctx)
+		if err != nil {
+			return nodes, failures, err
+		}
+		w.mu.RLock()
+		tagErr := checkTagIntegrity(current, w.state.Receipts)
+		_, safe := w.reauthProjection(plan, current)
+		tag := w.state.Receipts[id].Tag
+		w.mu.RUnlock()
+		if tagErr != nil {
+			return nodes, failures, tagErr
+		}
+		if !slices.Contains(safe, id) {
+			failures[id] = "Reauthentication identity changed during restoration"
+			continue
+		}
+		if err := a.upstreamContext(ctx, "POST", "/api/v1/node/"+id+"/tags", map[string][]string{"tags": {tag}}, nil); err != nil {
+			failures[id] = "Reauthentication approval tag could not be restored"
+			continue
+		}
+		w.mu.Lock()
+		w.record(who, "restored approval tag for device "+id, "")
+		w.mu.Unlock()
+		restored++
+	}
+	if restored == 0 {
+		return nodes, failures, nil
+	}
+	result, err := a.approvalInventory(ctx)
+	if err != nil {
+		return nodes, failures, err
+	}
+	w.mu.RLock()
+	tagErr := checkTagIntegrity(result, w.state.Receipts)
+	w.mu.RUnlock()
+	if tagErr != nil {
+		return nodes, failures, tagErr
+	}
+	w.mu.Lock()
+	w.state.Revision++
+	persistErr := w.store.write(w.state)
+	w.mu.Unlock()
+	if persistErr != nil {
+		return result, failures, persistErr
+	}
+	return result, failures, nil
+}

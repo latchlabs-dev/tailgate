@@ -54,8 +54,21 @@ func TestReauthenticationRestoresOnlyOriginalApprovedIdentity(t *testing.T) {
 				if f.a.workflow.state.Pending != "" {
 					t.Fatal("pending restoration remains")
 				}
-			} else if f.a.workflow.state.Blocked == "" {
-				t.Fatal("unsafe identity was accepted")
+			} else {
+				if err != nil {
+					t.Fatalf("unsafe reauth should quarantine device without erroring: %v", err)
+				}
+				if f.a.workflow.state.Blocked != "" {
+					t.Fatalf("single-device unsafe reauth should quarantine, not block fleet: %s", f.a.workflow.state.Blocked)
+				}
+				if _, q := f.a.workflow.state.Quarantined["1"]; !q {
+					t.Fatal("unsafe identity was not quarantined")
+				}
+				var p compiledPolicy
+				_ = json.Unmarshal([]byte(f.policy), &p)
+				if len(p.Grants) != 0 {
+					t.Fatal("quarantined device retained grants")
+				}
 			}
 		})
 	}

@@ -82,7 +82,7 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 		w.mu.RUnlock()
 		return errors.New("choose an approved destination device")
 	}
-	checked := copyPlan(w.state.Plan)
+	checked := w.effectiveBaselinePlan()
 	err = validatePlan(&checked, nodes, w)
 	w.mu.RUnlock()
 	if err != nil {

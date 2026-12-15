@@ -38,8 +38,14 @@ func TestPinnedWorkloadApprovalAndWithdrawal(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(f.a.workflow.workloads, "2")
-	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
-		t.Fatal("removed workload pin retained access")
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("removed workload pin should quarantine cleanly: %v", err)
+	}
+	if f.a.workflow.state.Blocked != "" {
+		t.Fatalf("removed workload pin should not block fleet: %s", f.a.workflow.state.Blocked)
+	}
+	if _, q := f.a.workflow.state.Quarantined["2"]; !q {
+		t.Fatal("removed workload pin was not quarantined")
 	}
 	var policy compiledPolicy
 	_ = json.Unmarshal([]byte(f.policy), &policy)
@@ -124,11 +130,11 @@ func TestOperatorRestoresValidPlanAfterVerifiedInventoryWithdrawal(t *testing.T)
 	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	// A newly approved node loses its tag. The monitor withdraws every grant,
-	// while the two earlier nodes and their exact grant remain eligible.
-	f.nodes[2].Tags = nil
+	// Out-of-band ACL tampering triggers fail-closed verified deny-all; operator
+	// reconciliation then restores the unaffected exact grant.
+	f.policy = `{"grants":[{"src":["*"],"dst":["*"],"ip":["*"]}]}`
 	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
-		t.Fatal("changed inventory did not withdraw access")
+		t.Fatal("tampered policy did not withdraw access")
 	}
 	w := f.a.workflow
 	if w.state.Blocked == "" || !w.state.DenialVerified || len(w.state.Plan.Devices) != 0 || len(w.state.Receipts) != 3 {
@@ -189,8 +195,11 @@ func TestWorkloadReceiptReload(t *testing.T) {
 	}
 	defer w.store.close()
 	f.a.workflow = w
-	if err = f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
-		t.Fatal("expired pin did not trigger withdrawal")
+	if err = f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("expired pin should quarantine cleanly after restart: %v", err)
+	}
+	if _, q := f.a.workflow.state.Quarantined["2"]; !q {
+		t.Fatal("expired pin was not quarantined after restart")
 	}
 	var policy compiledPolicy
 	_ = json.Unmarshal([]byte(f.policy), &policy)
