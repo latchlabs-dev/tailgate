@@ -348,10 +348,14 @@ function harness({ fakeTimers = false } = {}) {
         path,
         options,
         fail: reject,
-        reply: (value, status = 200) => resolve({
+        reply: (value, status = 200, headers = null) => resolve({
           status,
           ok: status >= 200 && status < 300,
-          json: async () => value,
+          ...(headers ? { headers: new Headers(headers) } : {}),
+          json: async () => {
+            if (status === 304) throw new Error("json() must not be called on 304 Not Modified");
+            return value;
+          },
         }),
       });
     }),
@@ -446,6 +450,7 @@ function assertSignedOut(h) {
   assertConsoleHidden(h);
   assert.ok(h.document.querySelector(".login"));
   assert.equal(h.run("data"), null);
+  assert.equal(h.run("snapshotETag"), "");
   assert.equal(h.run("csrf"), "");
   assert.equal(h.element("drawer").open, false);
   assert.equal(h.element("drawer").textContent, "");
@@ -3155,4 +3160,111 @@ test("group access is visible during direct service permission review", async ()
  assert.match(h.element('modal').textContent,/Inherited via support/);
  const bob=h.element('modal').querySelectorAll('input').find(i=>i.value==='person-bob');
  assert.equal(bob.checked,false);
+});
+
+test("304 background polls preserve #main node identity, skip /api/audit, recover from 502, and clear ETag on sign-out", async () => {
+  const h = harness({ fakeTimers: true });
+  h.take("/api/session").reply({ authenticated: true, demo: false, csrf: "etag-csrf", authMode: "token" });
+  await settle();
+
+  // Initial foreground refresh omits If-None-Match and stores ETag.
+  const initialReq = h.take("/api/snapshot");
+  assert.equal(initialReq.options.headers["If-None-Match"], undefined);
+  initialReq.reply(JSON.parse(JSON.stringify(privateSnapshot)), 200, { ETag: '"snap-v1"' });
+  await settle();
+  assert.equal(h.run("snapshotETag"), '"snap-v1"');
+
+  // Switch to #machines and record mounted child identity.
+  h.run("location.hash = '#machines'; render();");
+  const machinesRoot = h.element("main").children[0];
+  const initialUpdated = h.element("updated").textContent;
+
+  // Advance 30s: background poll sends If-None-Match and receives 304 Not Modified.
+  await h.advanceTimers(30000);
+  const poll304 = h.take("/api/snapshot");
+  assert.equal(poll304.options.headers["If-None-Match"], '"snap-v1"');
+  poll304.reply(null, 304, { ETag: '"snap-v1"' });
+  await settle();
+
+  assert.equal(h.element("main").children[0], machinesRoot, "304 background poll must not rebuild #main");
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+  assert.equal(h.element("freshness-label").className, "freshness");
+  assert.ok(h.element("updated").textContent.startsWith("Updated "));
+  assert.ok(initialUpdated.startsWith("Updated "));
+
+  // Switch to #audit: initial render fetches /api/audit once, then 304 background polls fire zero /api/audit requests.
+  h.run("location.hash = '#audit'; render();");
+  const initialAudit = h.requests.find((r) => r.path.startsWith("/api/audit"));
+  assert.ok(initialAudit, "initial #audit render loads /api/audit");
+  h.requests.splice(h.requests.indexOf(initialAudit), 1);
+  initialAudit.reply({ events: [], total: 0, offset: 0, limit: 25, actors: [] });
+  await settle();
+  const auditRoot = h.element("main").children[0];
+
+  for (let i = 0; i < 3; i++) {
+    await h.advanceTimers(30000);
+    const auditPoll = h.take("/api/snapshot");
+    assert.equal(auditPoll.options.headers["If-None-Match"], '"snap-v1"');
+    auditPoll.reply(null, 304, { ETag: '"snap-v1"' });
+    await settle();
+  }
+  assert.equal(
+    h.requests.filter((r) => r.path.startsWith("/api/audit")).length,
+    0,
+    "unchanged 304 background polls on #audit must not refetch /api/audit",
+  );
+  assert.equal(h.element("main").children[0], auditRoot, "audit DOM stays mounted across 304 polls");
+
+  // Manual #global-refresh omits If-None-Match, gets 200 OK, updates ETag, and reloads /api/audit.
+  h.element("global-refresh").dispatch("click");
+  const manualReq = h.take("/api/snapshot");
+  assert.equal(manualReq.options.headers["If-None-Match"], undefined, "foreground refresh must omit If-None-Match");
+  manualReq.reply(JSON.parse(JSON.stringify(privateSnapshot)), 200, { ETag: '"snap-v2"' });
+  await settle();
+  assert.equal(h.run("snapshotETag"), '"snap-v2"');
+  const reloadedAudit = h.requests.find((r) => r.path.startsWith("/api/audit"));
+  assert.ok(reloadedAudit, "manual foreground refresh on #audit reloads /api/audit");
+  h.requests.splice(h.requests.indexOf(reloadedAudit), 1);
+  reloadedAudit.reply({ events: [], total: 0, offset: 0, limit: 25, actors: [] });
+  await settle();
+
+  // Background 502 error sets Refresh failed; subsequent 304 clears error and restores Updated just now.
+  await h.advanceTimers(30000);
+  const failedPoll = h.take("/api/snapshot");
+  assert.equal(failedPoll.options.headers["If-None-Match"], '"snap-v2"');
+  failedPoll.reply({ error: "Upstream unavailable" }, 502);
+  await settle();
+  assert.equal(h.element("freshness-label").textContent, "Refresh failed");
+  assert.equal(h.element("freshness-label").className, "freshness error");
+
+  await h.advanceTimers(30000);
+  const recoveryPoll = h.take("/api/snapshot");
+  assert.equal(recoveryPoll.options.headers["If-None-Match"], '"snap-v2"');
+  recoveryPoll.reply(null, 304, { ETag: '"snap-v2"' });
+  await settle();
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+  assert.equal(h.element("freshness-label").className, "freshness");
+  assert.equal(h.requests.filter((r) => r.path.startsWith("/api/audit")).length, 0);
+
+  // In-flight 304 arriving while user is busy defers poll instead of updating freshness immediately.
+  await h.advanceTimers(30000);
+  const busyPoll = h.take("/api/snapshot");
+  h.run("showDialog('Busy', el('p', {}, 'hold'))");
+  busyPoll.reply(null, 304, { ETag: '"snap-v2"' });
+  await settle();
+  assert.equal(h.run("pollDeferred"), true, "304 arriving while modal is open respects isUserBusy deferral");
+  h.element("modal").close();
+  await settle();
+  const resumedPoll = h.take("/api/snapshot");
+  assert.equal(resumedPoll.options.headers["If-None-Match"], '"snap-v2"');
+  resumedPoll.reply(null, 304, { ETag: '"snap-v2"' });
+  await settle();
+  assert.equal(h.run("pollDeferred"), false);
+
+  // Sign-out clears stored snapshotETag.
+  const logout = h.element("signout").dispatch("click");
+  assertSignedOut(h);
+  assert.equal(h.run("snapshotETag"), "");
+  h.take("/api/logout").reply({ ok: true });
+  await logout;
 });
