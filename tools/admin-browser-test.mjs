@@ -3268,3 +3268,30 @@ test("304 background polls preserve #main node identity, skip /api/audit, recove
   h.take("/api/logout").reply({ ok: true });
   await logout;
 });
+
+test("device approval expiry requires confirmation and sends a bounded workflow request", async () => {
+  for (const disabled of [false, true]) {
+    const h = await signedIn();
+    h.run(`data.workflow = ${JSON.stringify(workflowFixture)};
+      Object.assign(data.workflow.devices[0], {id:data.nodes[0].id,
+        can_toggle_expiry:true, approval_expiry:"2027-02-01T00:00:00Z",
+        expiry_disabled:${disabled}});
+      showDevice(data.nodes[0]);`);
+    const label = disabled ? "Enable approval expiry" : "Disable approval expiry";
+    const button = (id, text) => h.element(id).querySelectorAll("button").find(b => b.textContent === text);
+    await button("drawer", label + "…").dispatch("click");
+    assert.equal(h.requests.length, 0);
+    assert.match(h.element("modal").textContent, /Headscale/);
+    const action = button("modal", label).dispatch("click");
+    const request = h.take("/api/workflow/expiry");
+    assert.equal(request.options.headers["X-CSRF-Token"], "original-csrf");
+    assert.deepEqual(JSON.parse(request.options.body), {
+      id: h.run("data.nodes[0].id"), disabled: !disabled, revision: 4,
+      inventory: workflowFixture.inventory,
+    });
+    request.reply({ok:true});
+    await settle();
+    h.take("/api/snapshot").reply(privateSnapshot);
+    await action;
+  }
+});

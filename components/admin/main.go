@@ -1205,7 +1205,7 @@ func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request, s session) {
 func (w *workflow) routeChangeAllowed(id string) (string, int) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	if w.state.Blocked != "" || w.state.Pending != "" {
+	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused {
 		return "Access changes are temporarily paused while an administrator reconciles the workflow", 409
 	}
 	if !slices.Contains(w.state.Plan.Devices, id) {

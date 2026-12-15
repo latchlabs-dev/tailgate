@@ -274,6 +274,9 @@ func TestLockedNativeApprovalRoundTrip(t *testing.T) {
 	}
 	// Model Headscale's documented OIDC reauthentication result in stopped,
 	// disposable state, then exercise repair through the real API.
+	expired := a.workflow.state.Receipts[src.ID]
+	expired.Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	a.workflow.state.Receipts[src.ID] = expired
 	l.stop()
 	reauth := `import sqlite3,sys
 with sqlite3.connect(sys.argv[1]) as db:
@@ -283,6 +286,9 @@ with sqlite3.connect(sys.argv[1]) as db:
 	l.start()
 	if err := a.reconcileWorkflow(ctx, false, "system"); err != nil {
 		t.Fatalf("native reauthentication repair failed: %v", err)
+	}
+	if expiredAt(a.workflow.state.Receipts[src.ID].Expiry) {
+		t.Fatal("native receipt was not renewed")
 	}
 	repaired, err := a.approvalInventory(ctx)
 	if err != nil {
