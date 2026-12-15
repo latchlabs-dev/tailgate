@@ -47,6 +47,9 @@ type approvalNode struct {
 	} `json:"user"`
 }
 type deviceReceipt struct {
+	// The containing receipt binds this pre-tag deadline to the original
+	// identity, exact machine, node ID and unique approval tag.
+	PendingRenewal string `json:"pending_renewal,omitempty"`
 	ExpiryDisabled bool   `json:"expiry_disabled,omitempty"`
 	ID             string `json:"id"`
 	Fingerprint    string `json:"fingerprint"`
@@ -303,6 +306,13 @@ func loadWorkflow(path string) (*workflow, error) {
 		if receipt.Workload {
 			identityValid = receipt.ProviderID == "" && receipt.Original.Provider == "" && receipt.Original.Email == "" && workloadTag.MatchString(receipt.EnrollmentTag) && !strings.HasPrefix(receipt.EnrollmentTag, "tag:tailgate-")
 		}
+		if receipt.PendingRenewal != "" {
+			deadline, err := time.Parse(time.RFC3339Nano, receipt.PendingRenewal)
+			if receipt.Workload || err != nil || deadline.IsZero() {
+				w.store.close()
+				return nil, errors.New("invalid pending human renewal")
+			}
+		}
 		if !idPattern.MatchString(id) || receipt.ID != id || !approvalTag.MatchString(receipt.Tag) || !sha256Hex.MatchString(receipt.Fingerprint) || !identityValid {
 			w.store.close()
 			return nil, errors.New("invalid original identity approval receipt")
@@ -542,7 +552,13 @@ func (w *workflow) eligible(n approvalNode) (bool, string) {
 		if r.Fingerprint != nodeFingerprint(n) || len(n.Tags) != 1 || n.Tags[0] != r.Tag {
 			return false, "Device key or approval tag changed"
 		}
+		if r.PendingRenewal != "" && n.projectedDeadline == "" {
+			return false, "Reauthentication verification pending"
+		}
 		if !r.Workload && n.projectedDeadline != "" {
+			if expiredAt(n.projectedDeadline) {
+				return false, "Reauthentication deadline expired"
+			}
 			r.Expiry = n.projectedDeadline
 		}
 		if expiredAt(r.effectiveExpiry()) || expiredAt(n.Expiry) {
@@ -806,7 +822,7 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 		if receipt, exists := w.state.Receipts[n.ID]; exists && pd.Approved {
 			pd.ApprovalExpiry = receipt.Expiry
 			pd.ExpiryDisabled = receipt.ExpiryDisabled
-			pd.CanToggleExpiry = ok && !receipt.Workload && !w.renewalDenied(receipt) && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
+			pd.CanToggleExpiry = ok && !receipt.Workload && (receipt.ExpiryDisabled || !w.renewalDenied(receipt)) && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
 		}
 		if q, isQ := w.state.Quarantined[n.ID]; isQ {
 			pd.CanToggleExpiry = false
@@ -1507,6 +1523,14 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 				w.state.AutoExcluded = map[string]string{}
 			}
 			w.state.AutoExcluded[id] = receipt.Fingerprint
+			// An exception belongs only to the approval that was withdrawn.
+			receipt.ExpiryDisabled = false
+			if receipt.PendingRenewal != "" {
+				// Never let reapproval fall back to a pre-reauthentication deadline.
+				receipt.Expiry = time.Now().UTC().Format(time.RFC3339Nano)
+				receipt.PendingRenewal = ""
+			}
+			w.state.Receipts[id] = receipt
 		}
 	}
 	w.state.Revision++

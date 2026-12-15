@@ -98,13 +98,11 @@ func (w *workflow) evaluateDesiredState(nodes []approvalNode, now time.Time, ext
 	nowRFC := now.UTC().Format(time.RFC3339)
 
 	for _, id := range w.state.Plan.Devices {
-		var reason string
-		if n, exists := nodeByID[id]; !exists {
-			reason = "Device is missing from Headscale inventory"
-		} else if ok, r := w.eligible(n); !ok {
-			if extra, hasExtra := extraReasons[id]; hasExtra && extra != "" {
-				reason = extra
-			} else {
+		reason := extraReasons[id]
+		if reason == "" {
+			if n, exists := nodeByID[id]; !exists {
+				reason = "Device is missing from Headscale inventory"
+			} else if ok, r := w.eligible(n); !ok {
 				reason = r
 			}
 		}
@@ -319,11 +317,28 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 
 	w.mu.RLock()
 	tagErr := checkTagIntegrity(nodes, w.state.Receipts)
+	// A tag may instantly activate an existing grant. First reconcile the
+	// untagged inventory so even a failed readback leaves these devices isolated.
+	_, activeRestores := w.reauthProjection(w.effectiveBaselinePlan(), nodes)
 	w.mu.RUnlock()
 	if tagErr != nil {
 		return a.blockWorkflowWithDetail("Approval tag integrity violation; access withdrawn", tagErr.Error())
 	}
 
+	if len(activeRestores) > 0 {
+		if err := a.convergePolicy(ctx, nodes, nil, livePolicy, liveHash, who); err != nil {
+			return err
+		}
+		livePolicy, polErr = a.currentPolicy(ctx)
+		if polErr != nil {
+			a.setDegraded("Cannot verify policy before reauthentication")
+			return polErr
+		}
+		liveHash, integrityErr = a.checkLivePolicyIntegrity(livePolicy)
+		if integrityErr != nil {
+			return a.blockWorkflowWithDetail("Policy changed before reauthentication", integrityErr.Error())
+		}
+	}
 	// Restore any safely reauthenticated devices without letting a single
 	// device's failure block the rest of the fleet.
 	nodes, restoreFailures, restoreErr := a.restoreReauthenticatedDeclarative(ctx, nodes, who)
@@ -332,7 +347,7 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 		if errors.As(restoreErr, &iv) {
 			return a.blockWorkflowWithDetail("Approval tag integrity violation; access withdrawn", restoreErr.Error())
 		}
-		a.setDegraded("Reauthentication inventory check failed: " + restoreErr.Error())
+		a.setDegraded("Reauthentication could not complete: " + restoreErr.Error())
 		return restoreErr
 	}
 
@@ -340,6 +355,11 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 		a.setDegraded("Workload renewal could not be saved")
 		return err
 	}
+	return a.convergePolicy(ctx, nodes, restoreFailures, livePolicy, liveHash, who)
+}
+
+func (a *app) convergePolicy(ctx context.Context, nodes []approvalNode, restoreFailures map[string]string, livePolicy, liveHash, who string) error {
+	w := a.workflow
 	// Perform disk reads for inventory access outside w.mu.
 	now := time.Now()
 	guardOK := false

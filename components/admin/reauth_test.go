@@ -104,13 +104,25 @@ func TestReauthenticationRestoresOnlyOriginalApprovedIdentity(t *testing.T) {
 }
 
 func TestOperatorCanReviewAndRestoreBlockedReauthentication(t *testing.T) {
+	testOperatorRestore(t, true)
+}
+
+func TestOperatorIsolatesActiveDeviceBeforeTagging(t *testing.T) {
+	testOperatorRestore(t, false)
+}
+
+func testOperatorRestore(t *testing.T, blocked bool) {
+	t.Helper()
 	f := newApprovalFixture(t)
 	original := f.nodes[0].UserIdentity
 	f.approve(t)
 	f.nodes[0].Tags = nil
 	f.nodes[0].UserIdentity = original
-	_ = f.a.blockWorkflow("Existing release paused after reauthentication")
-	req := operatorRequest{Actor: "operator:test", Plan: fixturePlan(), Reconcile: true, RestoreReauthenticated: true}
+	if blocked {
+		_ = f.a.blockWorkflow("Existing release paused after reauthentication")
+	}
+	f.mutations = nil
+	req := operatorRequest{Actor: "operator:test", Plan: fixturePlan(), Reconcile: blocked, RestoreReauthenticated: true}
 	b, _ := json.Marshal(req)
 	path := credential(t, "restore.json", string(b))
 	var output bytes.Buffer
@@ -136,6 +148,9 @@ func TestOperatorCanReviewAndRestoreBlockedReauthentication(t *testing.T) {
 	output.Reset()
 	if err := f.a.operatorApproval(path, true, &output); err != nil {
 		t.Fatal(err)
+	}
+	if !blocked && strings.Join(f.mutations, ",") != "policy,tag:1,policy" {
+		t.Fatalf("unexpected restoration sequence %v", f.mutations)
 	}
 	if f.a.workflow.state.Blocked != "" || len(f.a.workflow.state.Plan.Grants) != 1 || len(f.nodes[0].Tags) != 1 {
 		t.Fatal("reviewed recovery incomplete")

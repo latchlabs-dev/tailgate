@@ -123,7 +123,7 @@ func (a *app) setReceiptExpiry(ctx context.Context, id string, disabled bool, re
 		return err
 	}
 	r, ok := w.state.Receipts[id]
-	if !ok || r.Workload || w.renewalDenied(r) || !slices.Contains(w.effectiveBaselinePlan().Devices, id) || disabled == r.ExpiryDisabled {
+	if !ok || r.Workload || (disabled && w.renewalDenied(r)) || !slices.Contains(w.effectiveBaselinePlan().Devices, id) || disabled == r.ExpiryDisabled {
 		return errors.New("requires an active human device and a changed expiry setting")
 	}
 	for _, n := range nodes {

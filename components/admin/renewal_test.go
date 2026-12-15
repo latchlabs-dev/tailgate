@@ -64,9 +64,11 @@ func TestRenewalReadbackFailure(t *testing.T) {
 	f.approve(t)
 	w := f.a.workflow
 	before := w.state.Receipts["1"]
+	before.PendingRenewal = humanDeadline("")
+	w.state.Receipts["1"] = before
 	f.nodes[0].MachineKey = "replacement"
 	failures := map[string]string{}
-	if err := w.finishReauth(f.nodes, map[string]string{"1": humanDeadline("")}, "system", nil, failures); err != nil || failures["1"] == "" || w.state.Receipts["1"] != before {
+	if err := w.finishReauth(f.nodes, map[string]string{"1": before.PendingRenewal}, "system", nil, failures); err != nil || failures["1"] == "" || w.state.Receipts["1"] != before {
 		t.Fatal("wrong readback accepted")
 	}
 }
