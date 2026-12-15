@@ -1788,6 +1788,251 @@ test("approved member /start view renders shared 5-OS onboarding in setup drawer
   for (const id of timers) clearTimeout(id);
 });
 
+test("member /start shows Key expired badge and Re-authenticate drawer with pre-selected OS and --force-reauth commands", async () => {
+  const mountMemberPortal = async (memberPayload, userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)") => {
+    const root = new Element("body");
+    const document = {
+      title: "Get started · Tailgate",
+      body: root,
+      activeElement: root,
+      querySelector: (selector) => root.querySelector(selector),
+      querySelectorAll: (selector) => root.querySelectorAll(selector),
+      createElement: (tag) => {
+        const node = new Element(tag);
+        node._doc = document;
+        return node;
+      },
+      createTextNode: (text) => {
+        const node = new DOMNode();
+        node.textContent = text;
+        return node;
+      },
+      createRange: () => ({ selectNodeContents() {} }),
+    };
+    root._doc = document;
+    const memberHeader = document.createElement("div");
+    memberHeader.setAttribute("id", "member-header");
+    const memberMain = document.createElement("main");
+    memberMain.setAttribute("id", "member-main");
+    const toastEl = document.createElement("div");
+    toastEl.setAttribute("id", "toast");
+    toastEl.setAttribute("role", "status");
+    toastEl.hidden = true;
+    root.append(memberHeader, memberMain, toastEl);
+
+    const copied = [];
+    const requests = [];
+    const timers = new Set();
+    const context = createContext({
+      document,
+      Node: DOMNode,
+      window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+      location: { reload() {} },
+      navigator: {
+        userAgent,
+        clipboard: { writeText: async (value) => { copied.push(value); } },
+      },
+      AbortController,
+      setTimeout: (fn, ms) => {
+        const id = setTimeout(fn, ms);
+        timers.add(id);
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+        clearTimeout(id);
+      },
+      fetch: (path, options) => new Promise((resolve, reject) => {
+        requests.push({
+          path,
+          options,
+          fail: reject,
+          reply: (value, status = 200) => resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            json: async () => value,
+          }),
+        });
+      }),
+    });
+    runInContext(onboardingSource, context, { filename: "onboarding.js" });
+    runInContext(memberSource, context, { filename: "member.js" });
+
+    const take = (path) => {
+      const idx = requests.findIndex((r) => r.path === path);
+      assert.notEqual(idx, -1, `Expected ${path}`);
+      return requests.splice(idx, 1)[0];
+    };
+    take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+    await settle();
+    take("/api/member").reply(memberPayload);
+    await settle();
+    return {
+      root,
+      memberMain,
+      toastEl,
+      copied,
+      requests,
+      take,
+      cleanup: () => { for (const id of timers) clearTimeout(id); },
+    };
+  };
+
+  const now = Date.now();
+  const expiredISO = new Date(now - 2 * 86400000).toISOString();
+  const expiringSoonISO = new Date(now + 14 * 86400000).toISOString();
+  const healthyISO = new Date(now + 90 * 86400000).toISOString();
+
+  const portal = await mountMemberPortal({
+    email: "alex@example.com",
+    approved: true,
+    controlURL: "https://control.example.com",
+    requests: [{ id: "req-1", status: "approved" }],
+    services: [{ name: "Grafana", port: "tcp:3000" }],
+    devicesAvailable: true,
+    devices: [
+      { id: "dev-expired", name: "alex-macbook-pro", status: "approved", online: false, os: "macOS", osVersion: "15.2", ipAddresses: ["100.64.0.10"], lastSeen: new Date(now - 2 * 3600000).toISOString(), expiry: expiredISO },
+      { id: "dev-soon", name: "alex-linux-dev", status: "approved", online: true, os: "Linux", osVersion: "6.8", ipAddresses: ["100.64.0.14"], expiry: expiringSoonISO },
+      { id: "dev-unknown-os", name: "alex-workstation", status: "approved", online: true, os: "", ipAddresses: ["100.64.0.15"], expiry: expiringSoonISO },
+      { id: "dev-healthy", name: "alex-ipad", status: "approved", online: true, os: "iOS", ipAddresses: ["100.64.0.16"], expiry: healthyISO },
+    ],
+  });
+
+  try {
+    const rows = portal.memberMain.querySelectorAll(".member-device-row");
+    assert.equal(rows.length, 4);
+
+    // Expired row: Key expired badge + Re-authenticate beside Remove
+    assert.ok(rows[0].querySelector(".member-badge-expired"), "Expired row shows Key expired badge");
+    assert.equal(rows[0].querySelector(".member-badge-expired").textContent, "Key expired");
+    const expiredReauthBtn = rows[0].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    assert.ok(expiredReauthBtn, "Expired row shows Re-authenticate button");
+    assert.ok(rows[0].querySelector(".member-device-actions .member-remove-btn"), "Expired row keeps Remove button");
+
+    // Expiring-soon row: no Key expired badge, but shows Re-authenticate
+    assert.equal(rows[1].querySelector(".member-badge-expired"), null);
+    const soonReauthBtn = rows[1].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    assert.ok(soonReauthBtn, "Expiring-soon row shows Re-authenticate button");
+
+    // Healthy row: no Key expired badge and no Re-authenticate button
+    assert.equal(rows[3].querySelector(".member-badge-expired"), null);
+    assert.equal(rows[3].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate"), undefined);
+
+    // Open Re-authenticate drawer for macOS device (even though UA is Windows)
+    await expiredReauthBtn.dispatch("click");
+    const drawer = portal.root.querySelector("dialog");
+    assert.ok(drawer && drawer.open, "Re-authentication drawer opens");
+    assert.equal(drawer.attributes.get("aria-label"), "Re-authenticate alex-macbook-pro");
+    assert.equal(drawer.children.find((n) => n.tagName === "h2")?.textContent, "Re-authenticate alex-macbook-pro");
+    assert.ok(drawer.textContent.includes("restores your approval and service access automatically"));
+
+    const tabs = drawer.querySelectorAll('[role="tab"]');
+    assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
+    assert.equal(tabs[0].attributes.get("aria-selected"), "true", "Pre-selects macOS tab from device.os");
+    assert.equal(
+      drawer.querySelector(".onboarding-command").textContent,
+      "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth --login-server=https://control.example.com",
+    );
+
+    // Copy macOS --force-reauth command
+    await drawer.querySelector(".onboarding-copy-command").dispatch("click");
+    await settle();
+    assert.equal(
+      portal.copied.at(-1),
+      "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth --login-server=https://control.example.com",
+    );
+    assert.equal(portal.toastEl.hidden, false);
+
+    // Switch to Windows, Linux, iOS, and Android tabs in reauth mode
+    await tabs[1].dispatch("click");
+    assert.equal(drawer.querySelector(".onboarding-command").textContent, "tailscale up --force-reauth --login-server=https://control.example.com");
+    await tabs[2].dispatch("click");
+    assert.equal(drawer.querySelector(".onboarding-command").textContent, "sudo tailscale up --force-reauth --login-server=https://control.example.com");
+    await tabs[3].dispatch("click");
+    assert.equal(drawer.querySelector(".onboarding-mobile-steps").hidden, false);
+    assert.ok(drawer.querySelector(".onboarding-mobile-steps").textContent.includes("Re-authenticate"));
+    assert.equal(drawer.querySelector(".onboarding-command").textContent, "https://control.example.com");
+    await tabs[4].dispatch("click");
+    assert.equal(drawer.querySelector(".onboarding-mobile-steps").hidden, false);
+    assert.ok(drawer.querySelector(".onboarding-mobile-steps").textContent.includes("Android"));
+
+    // Check device status closes drawer and triggers /api/member refresh
+    const checkStatusBtn = drawer.querySelectorAll("button").find((b) => b.textContent === "Check device status");
+    assert.ok(checkStatusBtn, "Drawer renders Check device status button");
+    await checkStatusBtn.dispatch("click");
+    assert.equal(portal.root.querySelector("dialog"), null, "Check device status closes drawer");
+    portal.take("/api/member").reply({
+      email: "alex@example.com",
+      approved: true,
+      controlURL: "https://control.example.com",
+      requests: [{ id: "req-1", status: "approved" }],
+      services: [{ name: "Grafana", port: "tcp:3000" }],
+      devicesAvailable: true,
+      devices: [
+        { id: "dev-expired", name: "alex-macbook-pro", status: "approved", online: false, os: "macOS", ipAddresses: ["100.64.0.10"], expiry: expiredISO },
+        { id: "dev-soon", name: "alex-linux-dev", status: "approved", online: true, os: "Linux", ipAddresses: ["100.64.0.14"], expiry: expiringSoonISO },
+        { id: "dev-unknown-os", name: "alex-workstation", status: "approved", online: true, os: "", ipAddresses: ["100.64.0.15"], expiry: expiringSoonISO },
+      ],
+    });
+    await settle();
+
+    // Pre-selects Linux for Linux device and falls back to detectPlatform(UA=Windows) when device.os is empty
+    const refreshedRows = portal.memberMain.querySelectorAll(".member-device-row");
+    const linuxReauthBtn = refreshedRows[1].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    await linuxReauthBtn.dispatch("click");
+    let currentDrawer = portal.root.querySelector("dialog");
+    assert.equal(currentDrawer.querySelectorAll('[role="tab"]')[2].attributes.get("aria-selected"), "true");
+    assert.equal(currentDrawer.querySelector(".onboarding-command").textContent, "sudo tailscale up --force-reauth --login-server=https://control.example.com");
+
+    const unknownOsReauthBtn = refreshedRows[2].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    await unknownOsReauthBtn.dispatch("click");
+    currentDrawer = portal.root.querySelector("dialog");
+    assert.equal(currentDrawer.querySelectorAll('[role="tab"]')[1].attributes.get("aria-selected"), "true", "Falls back to Windows UA when device.os is empty");
+
+    // Existing Connect another device setup drawer stays in setup mode without --force-reauth
+    const connectBtn = portal.memberMain.querySelectorAll("button").find((b) => b.textContent === "Connect another device");
+    await connectBtn.dispatch("click");
+    currentDrawer = portal.root.querySelector("dialog");
+    assert.equal(currentDrawer.attributes.get("aria-label"), "Connect another device");
+    assert.equal(currentDrawer.children.find((n) => n.tagName === "h2")?.textContent, "Connect another device");
+    assert.equal(currentDrawer.querySelector(".onboarding-command").textContent, "tailscale login --login-server=https://control.example.com");
+    assert.ok(!currentDrawer.querySelector(".onboarding-command").textContent.includes("--force-reauth"));
+  } finally {
+    portal.cleanup();
+  }
+
+  // Edge cases: writes=false / deviceWrites=false / blocked=true keep Re-authenticate enabled, and empty controlURL shows fallback status
+  const readOnlyPortal = await mountMemberPortal({
+    email: "alex@example.com",
+    approved: true,
+    writes: false,
+    deviceWrites: false,
+    blocked: true,
+    controlURL: "",
+    requests: [{ id: "req-1", status: "approved" }],
+    services: [{ name: "Grafana", port: "tcp:3000" }],
+    devicesAvailable: true,
+    devices: [
+      { id: "dev-expired", name: "alex-macbook-pro", status: "approved", online: false, os: "macOS", ipAddresses: ["100.64.0.10"], expiry: expiredISO },
+    ],
+  });
+
+  try {
+    const row = readOnlyPortal.memberMain.querySelector(".member-device-row");
+    const reauthBtn = row.querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    const removeBtn = row.querySelector(".member-remove-btn");
+    assert.ok(reauthBtn && !reauthBtn.attributes.has("disabled"), "Re-authenticate stays enabled when writes are disabled or blocked");
+    assert.ok(removeBtn && removeBtn.attributes.has("disabled"), "Remove stays disabled when writes are disabled or blocked");
+
+    await reauthBtn.dispatch("click");
+    const drawer = readOnlyPortal.root.querySelector("dialog");
+    assert.ok(drawer && drawer.open);
+    assert.ok(drawer.textContent.includes("Your setup address is currently unavailable."));
+  } finally {
+    readOnlyPortal.cleanup();
+  }
+});
+
 test("Audit logs tab loads unified events, applies filters, and builds filtered CSV and JSON export URLs", async () => {
   const h = await signedIn();
   assert.ok(html.includes('<a href="#audit" data-page="audit">Audit logs</a>'));

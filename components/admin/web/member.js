@@ -96,9 +96,10 @@ function scheduleRefresh() {
 
 function closeDrawer() {
   if (openDrawer) {
-    openDrawer.close();
-    openDrawer.remove();
+    const drawer = openDrawer;
     openDrawer = null;
+    drawer.close();
+    drawer.remove();
   }
 }
 
@@ -120,8 +121,8 @@ function formatExpiry(iso) {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return null;
   const diffDays = Math.ceil((ts - Date.now()) / 86400000);
-  if (diffDays <= 0) return {text: "Key expired", soon: true};
-  return {text: "Expires in " + diffDays + (diffDays === 1 ? " day" : " days"), soon: diffDays <= 30};
+  if (diffDays <= 0) return {text: "Key expired", soon: true, expired: true};
+  return {text: "Expires in " + diffDays + (diffDays === 1 ? " day" : " days"), soon: diffDays <= 30, expired: false};
 }
 
 function formatPlatform(device) {
@@ -167,6 +168,34 @@ function openSetupDrawer(data) {
     body.push(el("p", {role: "status"}, "Your setup address is currently unavailable. Contact your administrator for the company server address before signing in through Tailscale."));
   }
   showMemberDrawer("Connect another device", body);
+}
+
+function openReauthDrawer(device, data) {
+  closeDrawer();
+  const deviceLabel = device?.name || "device";
+  const body = [];
+  if (data.controlURL) {
+    const onboarding = TailgateOnboarding.renderOnboardingPanel({
+      controlURL: data.controlURL,
+      mode: "reauth",
+      initialPlatform: TailgateOnboarding.platformForDevice(device?.os),
+      onStatus: showToast,
+    });
+    const signInHeading = data.email
+      ? "Sign in with " + data.email + "."
+      : "Sign in with your company Google account.";
+    body.push(
+      el("p", {}, "Renew this device's key without removing it. After you sign in with Google, Tailgate restores your approval and service access automatically."),
+      el("ol", {class: "member-steps"},
+        el("li", {}, el("strong", {}, "Run the re-authentication command."), onboarding),
+        el("li", {}, el("strong", {}, signInHeading), el("p", {}, "Complete the browser sign-in flow using your company Google account.")),
+        el("li", {}, el("strong", {}, "Confirm updated status."), el("p", {}, "Once sign-in finishes, verify that this device shows as Online."), button("Check device status", "secondary member-btn-sm", () => { closeDrawer(); void refresh(); }))
+      )
+    );
+  } else {
+    body.push(el("p", {role: "status"}, "Your setup address is currently unavailable. Contact your administrator for the company server address before signing in through Tailscale."));
+  }
+  showMemberDrawer("Re-authenticate " + deviceLabel, body);
 }
 
 function openRequestDrawer(data, pendingReq) {
@@ -366,6 +395,7 @@ function renderPendingRequestCard(req, data, standalone = false) {
 function renderDeviceRow(device, data) {
   const isConfirming = confirmingDeviceId === device.id;
   const writesDisabled = data.deviceWrites === false || data.writes === false || data.blocked;
+  const expiry = formatExpiry(device.expiry);
   const badges = [
     el("span", {class: "member-badge member-badge-neutral"}, device.status === "approved" ? "Approved" : "Finishing setup")
   ];
@@ -374,6 +404,9 @@ function renderDeviceRow(device, data) {
   } else if (device.lastSeen && !device.lastSeen.startsWith("0001-")) {
     const ago = formatRelativeAgo(device.lastSeen);
     badges.push(el("span", {class: "member-badge member-badge-neutral"}, ago ? "Offline (" + ago + ")" : "Offline"));
+  }
+  if (expiry?.expired) {
+    badges.push(el("span", {class: "member-badge member-badge-expired"}, "Key expired"));
   }
 
   const metaParts = [];
@@ -384,7 +417,6 @@ function renderDeviceRow(device, data) {
     if (metaParts.length) metaParts.push(el("span", {class: "member-meta-sep", "aria-hidden": "true"}, "·"));
     metaParts.push(el("span", {}, platform));
   }
-  const expiry = formatExpiry(device.expiry);
   if (expiry) {
     if (metaParts.length) metaParts.push(el("span", {class: "member-meta-sep", "aria-hidden": "true"}, "·"));
     metaParts.push(el("span", {class: expiry.soon ? "member-expiry-soon" : null}, expiry.text));
@@ -395,6 +427,11 @@ function renderDeviceRow(device, data) {
     renderPortal(lastData);
     scheduleRefresh();
   }, {disabled: writesDisabled, "aria-expanded": isConfirming ? "true" : "false"});
+  const actions = [];
+  if (expiry?.soon) {
+    actions.push(button("Re-authenticate", "secondary member-btn-sm", () => openReauthDrawer(device, data)));
+  }
+  actions.push(removeToggle);
 
   const rowChildren = [
     el("div", {class: "member-device-top"},
@@ -405,7 +442,7 @@ function renderDeviceRow(device, data) {
         ),
         metaParts.length ? el("div", {class: "member-device-meta"}, ...metaParts) : null
       ),
-      removeToggle
+      el("div", {class: "member-device-actions"}, ...actions)
     )
   ];
 
