@@ -1004,6 +1004,9 @@ dialog.drawer {
   box-shadow: -10px 0 40px #1f331b18;
   overflow-y: auto;
 }
+dialog.drawer.has-footer {
+  scroll-padding-bottom: calc(var(--drawer-footer-height, 88px) + 16px);
+}
 .drawer h2 {
   font-size: 21px;
   margin-top: 15px;
@@ -1820,6 +1823,7 @@ td.select-col {
   position: sticky;
   bottom: -29px;
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 10px;
   margin: 22px -29px -29px;
