@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -22,13 +23,41 @@ func TestReauthenticationRestoresOnlyOriginalApprovedIdentity(t *testing.T) {
 		{"different user", func(n *approvalNode, w *workflow) { n.UserIdentity.ID = "other" }, false},
 		{"foreign tag", func(n *approvalNode, w *workflow) { n.Tags = []string{"tag:other"} }, false},
 		{"expired device", func(n *approvalNode, w *workflow) { n.Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339) }, false},
-		{"expired approval", func(n *approvalNode, w *workflow) {
+		{"expired approval renewed via OIDC", func(n *approvalNode, w *workflow) {
 			r := w.state.Receipts[n.ID]
 			r.Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 			w.state.Receipts[n.ID] = r
-		}, false},
+		}, true},
 		{"excluded", func(n *approvalNode, w *workflow) {
 			w.state.AutoExcluded = map[string]string{n.ID: nodeFingerprint(*n)}
+		}, false},
+		{"revoked company request", func(n *approvalNode, w *workflow) {
+			r := w.state.Receipts[n.ID]
+			r.Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+			w.state.Receipts[n.ID] = r
+			w.state.Requests = append(w.state.Requests, companyRequest{
+				ID:         randomToken(),
+				Subject:    googleSubject(r.ProviderID),
+				Email:      r.Original.Email,
+				Reason:     "Revoked",
+				Status:     "revoked",
+				CreatedAt:  time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339),
+				ReviewedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+			})
+		}, false},
+		{"rejected company request", func(n *approvalNode, w *workflow) {
+			r := w.state.Receipts[n.ID]
+			r.Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+			w.state.Receipts[n.ID] = r
+			w.state.Requests = append(w.state.Requests, companyRequest{
+				ID:         randomToken(),
+				Subject:    googleSubject(r.ProviderID),
+				Email:      r.Original.Email,
+				Reason:     "Rejected",
+				Status:     "rejected",
+				CreatedAt:  time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339),
+				ReviewedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+			})
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,5 +139,84 @@ func TestOperatorCanReviewAndRestoreBlockedReauthentication(t *testing.T) {
 	}
 	if f.a.workflow.state.Blocked != "" || len(f.a.workflow.state.Plan.Grants) != 1 || len(f.nodes[0].Tags) != 1 {
 		t.Fatal("reviewed recovery incomplete")
+	}
+}
+
+func TestHumanOIDCInPlaceRenewalRecoversFromExpiredReceiptQuarantine(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.nodes = append(f.nodes, enrolledCompanyNode("3", "carol@example.com", "subject-3"))
+	origAlice := f.nodes[0].UserIdentity
+	plan := accessPlan{
+		Devices: []string{"1", "2", "3"},
+		Teams: []accessTeam{
+			{Name: "alice-team", Devices: []string{"1"}},
+			{Name: "carol-team", Devices: []string{"3"}},
+		},
+		Grants: []accessGrant{
+			{Team: "alice-team", Destinations: []string{"2"}, Ports: []string{"tcp:443"}},
+			{Team: "carol-team", Destinations: []string{"2"}, Ports: []string{"tcp:8443"}},
+		},
+	}
+	id := f.propose(t, plan)
+	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
+		t.Fatalf("approve failed: %d %s", r.Code, r.Body.String())
+	}
+	w := f.a.workflow
+
+	// 1. Expire device 1's approval receipt -> quarantined while carol keeps access.
+	r1 := w.state.Receipts["1"]
+	r1.Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	w.state.Receipts["1"] = r1
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("quarantine reconcile failed: %v", err)
+	}
+	if _, q := w.state.Quarantined["1"]; !q {
+		t.Fatal("expected device 1 quarantined after receipt expiry")
+	}
+	var live compiledPolicy
+	_ = json.Unmarshal([]byte(f.policy), &live)
+	if len(live.Grants) != 1 || live.Grants[0].Src[0] != w.state.Receipts["3"].Tag {
+		t.Fatalf("expected only carol's grant during quarantine, got %+v", live.Grants)
+	}
+
+	// 2. Device 1 reauthenticates via OIDC with fresh node expiry (bounded by 90d TTL).
+	f.nodes[0].Tags = nil
+	f.nodes[0].UserIdentity = origAlice
+	f.nodes[0].Expiry = time.Now().Add(180 * 24 * time.Hour).UTC().Format(time.RFC3339)
+
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("reconcile after OIDC reauth failed: %v", err)
+	}
+	if len(w.state.Quarantined) != 0 || w.state.EffectivePlan != nil {
+		t.Fatalf("expected device 1 un-quarantined after OIDC renewal, got q=%+v eff=%+v", w.state.Quarantined, w.state.EffectivePlan)
+	}
+	renewed := w.state.Receipts["1"]
+	if expiredAt(renewed.Expiry) {
+		t.Fatalf("receipt expiry was not renewed: %s", renewed.Expiry)
+	}
+	renewedTime, err := time.Parse(time.RFC3339Nano, renewed.Expiry)
+	if err != nil {
+		t.Fatalf("invalid renewed expiry %q: %v", renewed.Expiry, err)
+	}
+	// Must be bounded by humanReceiptTTL (90d), not 180d.
+	if renewedTime.After(time.Now().Add(humanReceiptTTL + time.Minute)) {
+		t.Fatalf("renewed expiry %s exceeded humanReceiptTTL", renewed.Expiry)
+	}
+	if len(f.nodes[0].Tags) != 1 || f.nodes[0].Tags[0] != renewed.Tag {
+		t.Fatalf("expected approval tag restored on device 1, got %v", f.nodes[0].Tags)
+	}
+	_ = json.Unmarshal([]byte(f.policy), &live)
+	if len(live.Grants) != 2 {
+		t.Fatalf("expected both grants restored after in-place OIDC renewal, got %+v", live.Grants)
+	}
+	foundAudit := false
+	for _, entry := range w.state.Audit {
+		if strings.Contains(entry.Action, "renewed approval receipt and restored tag for device 1") {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected renewal audit entry, got %+v", w.state.Audit)
 	}
 }

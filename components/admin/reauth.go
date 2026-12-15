@@ -5,7 +5,62 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"time"
 )
+
+func receiptNeedsRenewal(receiptExpiry, nodeExpiry string, now time.Time) (string, bool) {
+	next := humanReceiptExpiry(nodeExpiry, now)
+	if expiredAt(receiptExpiry) {
+		return next, true
+	}
+	curT, curErr := time.Parse(time.RFC3339Nano, receiptExpiry)
+	nextT, nextErr := time.Parse(time.RFC3339Nano, next)
+	if nextErr != nil {
+		return receiptExpiry, false
+	}
+	if curErr != nil || nextT.After(curT) {
+		return next, true
+	}
+	return receiptExpiry, false
+}
+
+// isSafeHumanReauth verifies whether an already-approved human device has
+// safely reauthenticated via OIDC with its exact original machine key and
+// Google subject, with no exclusion or revoked/rejected company request.
+// When allowExpiredReceipt is true, an expired human receipt may be renewed
+// in place as long as the Headscale node itself is unexpired.
+// Returns (eligible, needsTagRestore).
+func (w *workflow) isSafeHumanReauth(plan accessPlan, n approvalNode, allowExpiredReceipt bool, now time.Time) (bool, bool) {
+	r, exists := w.state.Receipts[n.ID]
+	if !exists || !slices.Contains(plan.Devices, n.ID) || r.Workload ||
+		r.Fingerprint != nodeFingerprint(n) || expiredAt(n.Expiry) ||
+		n.UserIdentity.Provider != "oidc" || n.UserIdentity.ID != r.Original.ID ||
+		n.UserIdentity.Email != r.Original.Email || googleSubject(n.UserIdentity.ProviderID) == "" ||
+		googleSubject(n.UserIdentity.ProviderID) != googleSubject(r.ProviderID) {
+		return false, false
+	}
+	if !allowExpiredReceipt && expiredAt(r.Expiry) {
+		return false, false
+	}
+	if _, excluded := w.state.AutoExcluded[n.ID]; excluded {
+		return false, false
+	}
+	sub := googleSubject(r.ProviderID)
+	for _, request := range w.state.Requests {
+		if request.Subject == sub && request.Email == r.Original.Email && (request.Status == "revoked" || request.Status == "rejected") {
+			return false, false
+		}
+	}
+	if len(n.Tags) == 0 {
+		return true, true
+	}
+	if allowExpiredReceipt && len(n.Tags) == 1 && n.Tags[0] == r.Tag {
+		if _, renew := receiptNeedsRenewal(r.Expiry, n.Expiry, now); renew {
+			return true, false
+		}
+	}
+	return false, false
+}
 
 // OIDC reauthentication deliberately converts a tagged Headscale node back to
 // user ownership. Restore only an existing, unexpired exact-machine approval
@@ -14,28 +69,13 @@ import (
 func (w *workflow) reauthProjection(plan accessPlan, nodes []approvalNode) ([]approvalNode, []string) {
 	projected := append([]approvalNode{}, nodes...)
 	ids := []string{}
+	now := time.Now()
 	for i, n := range projected {
-		r, exists := w.state.Receipts[n.ID]
-		if !exists || !slices.Contains(plan.Devices, n.ID) || r.Workload || len(n.Tags) != 0 ||
-			r.Fingerprint != nodeFingerprint(n) || expiredAt(r.Expiry) || expiredAt(n.Expiry) ||
-			n.UserIdentity.Provider != "oidc" || n.UserIdentity.ID != r.Original.ID ||
-			n.UserIdentity.Email != r.Original.Email || googleSubject(n.UserIdentity.ProviderID) == "" ||
-			googleSubject(n.UserIdentity.ProviderID) != googleSubject(r.ProviderID) {
+		ok, needsTag := w.isSafeHumanReauth(plan, n, false, now)
+		if !ok || !needsTag {
 			continue
 		}
-		if _, excluded := w.state.AutoExcluded[n.ID]; excluded {
-			continue
-		}
-		revoked := false
-		for _, request := range w.state.Requests {
-			if request.Subject == googleSubject(r.ProviderID) && request.Email == r.Original.Email && (request.Status == "revoked" || request.Status == "rejected") {
-				revoked = true
-			}
-		}
-		if revoked {
-			continue
-		}
-		projected[i].Tags = []string{r.Tag}
+		projected[i].Tags = []string{w.state.Receipts[n.ID].Tag}
 		ids = append(ids, n.ID)
 	}
 	return projected, ids
@@ -117,59 +157,100 @@ func (a *app) failReauthentication(reason string) error {
 	return errors.New(reason)
 }
 
-// restoreReauthenticatedDeclarative restores tags for eligible reauthenticated
-// human devices inside the declarative reconcile loop. Unlike the legacy
-// imperative path, a per-device restore failure quarantines only that device
-// (returned in failures) instead of blocking the entire fleet.
+// restoreReauthenticatedDeclarative restores tags and renews approval receipts
+// in place for eligible reauthenticated human devices inside the declarative
+// reconcile loop. Unlike the legacy imperative path, a per-device restore
+// failure quarantines only that device (returned in failures) instead of
+// blocking the entire fleet.
 func (a *app) restoreReauthenticatedDeclarative(ctx context.Context, nodes []approvalNode, who string) ([]approvalNode, map[string]string, error) {
 	w := a.workflow
+	now := time.Now()
 	w.mu.RLock()
 	plan := copyPlan(w.state.Plan)
-	_, ids := w.reauthProjection(plan, nodes)
+	var candidateIDs []string
+	for _, n := range nodes {
+		if ok, _ := w.isSafeHumanReauth(plan, n, true, now); ok {
+			candidateIDs = append(candidateIDs, n.ID)
+		}
+	}
 	w.mu.RUnlock()
-	if len(ids) == 0 {
+	if len(candidateIDs) == 0 {
 		return nodes, nil, nil
+	}
+	type appliedReauth struct {
+		id        string
+		restored  bool
+		renewed   bool
+		newExpiry string
 	}
 	failures := map[string]string{}
 	latest := nodes
-	var restoredIDs []string
-	for _, id := range ids {
+	var applied []appliedReauth
+	anyTagged := false
+	for _, id := range candidateIDs {
 		// Recheck the original identity immediately before each privileged mutation.
 		current, err := a.approvalInventory(ctx)
 		if err != nil {
 			return latest, failures, err
 		}
 		latest = current
+		var curNode approvalNode
+		foundNode := false
+		for _, n := range current {
+			if n.ID == id {
+				curNode = n
+				foundNode = true
+				break
+			}
+		}
+		now = time.Now()
 		w.mu.RLock()
 		tagErr := checkTagIntegrity(current, w.state.Receipts)
-		_, safe := w.reauthProjection(plan, current)
-		tag := w.state.Receipts[id].Tag
+		ok, needsTag := false, false
+		var r deviceReceipt
+		if foundNode {
+			ok, needsTag = w.isSafeHumanReauth(plan, curNode, true, now)
+			r = w.state.Receipts[id]
+		}
 		w.mu.RUnlock()
 		if tagErr != nil {
 			return latest, failures, tagErr
 		}
-		if !slices.Contains(safe, id) {
+		if !ok {
 			failures[id] = "Reauthentication identity changed during restoration"
 			continue
 		}
-		if err := a.upstreamContext(ctx, "POST", "/api/v1/node/"+id+"/tags", map[string][]string{"tags": {tag}}, nil); err != nil {
-			failures[id] = "Reauthentication approval tag could not be restored"
-			continue
+		if needsTag {
+			if err := a.upstreamContext(ctx, "POST", "/api/v1/node/"+id+"/tags", map[string][]string{"tags": {r.Tag}}, nil); err != nil {
+				failures[id] = "Reauthentication approval tag could not be restored"
+				continue
+			}
+			anyTagged = true
 		}
-		restoredIDs = append(restoredIDs, id)
+		newExpiry, renewed := receiptNeedsRenewal(r.Expiry, curNode.Expiry, now)
+		applied = append(applied, appliedReauth{
+			id:        id,
+			restored:  needsTag,
+			renewed:   renewed,
+			newExpiry: newExpiry,
+		})
 	}
-	if len(restoredIDs) == 0 {
+	if len(applied) == 0 {
 		return latest, failures, nil
 	}
-	result, err := a.approvalInventory(ctx)
-	if err != nil {
-		return latest, failures, err
-	}
-	w.mu.RLock()
-	tagErr := checkTagIntegrity(result, w.state.Receipts)
-	w.mu.RUnlock()
-	if tagErr != nil {
-		return result, failures, tagErr
+	result := latest
+	if anyTagged {
+		var err error
+		result, err = a.approvalInventory(ctx)
+		if err != nil {
+			return latest, failures, err
+		}
+		w.mu.RLock()
+		tagErr := checkTagIntegrity(result, w.state.Receipts)
+		w.mu.RUnlock()
+		if tagErr != nil {
+			return result, failures, tagErr
+		}
 	}
 	w.mu.Lock()
 	previous, snapErr := json.Marshal(w.state)
@@ -177,8 +258,20 @@ func (a *app) restoreReauthenticatedDeclarative(ctx context.Context, nodes []app
 		w.mu.Unlock()
 		return result, failures, snapErr
 	}
-	for _, id := range restoredIDs {
-		w.record(who, "restored approval tag for device "+id, "")
+	for _, item := range applied {
+		if item.renewed {
+			r := w.state.Receipts[item.id]
+			r.Expiry = item.newExpiry
+			w.state.Receipts[item.id] = r
+		}
+		switch {
+		case item.renewed && item.restored:
+			w.record(who, "renewed approval receipt and restored tag for device "+item.id, "")
+		case item.renewed:
+			w.record(who, "renewed approval receipt for device "+item.id, "")
+		default:
+			w.record(who, "restored approval tag for device "+item.id, "")
+		}
 	}
 	w.state.Revision++
 	persistErr := w.store.write(w.state)

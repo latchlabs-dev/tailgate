@@ -19,6 +19,17 @@ import (
 )
 
 const maxTagConcurrency = 4
+const humanReceiptTTL = 90 * 24 * time.Hour
+
+func humanReceiptExpiry(nodeExpiry string, now time.Time) string {
+	maxExpiry := now.Add(humanReceiptTTL).UTC()
+	if nodeExpiry != "" && !strings.HasPrefix(nodeExpiry, "0001-") {
+		if t, err := time.Parse(time.RFC3339Nano, nodeExpiry); err == nil && t.Before(maxExpiry) {
+			return nodeExpiry
+		}
+	}
+	return maxExpiry.Format(time.RFC3339)
+}
 
 // Every selector is an administrator-owned, unclaimable node tag. Never compile
 // email/IP selectors: Headscale can reuse addresses after a node is deleted.
