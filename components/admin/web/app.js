@@ -502,6 +502,13 @@ function deviceApproval(n, approvalById) {
     ? approvalById.get(n.id)
     : (data.workflow.devices || []).find((d) => d.id === n.id);
   if (!wf) return null;
+  if (wf.quarantined)
+    return {
+      status: "quarantined",
+      label: "Quarantined",
+      badgeClass: "badge amber",
+      reason: wf.quarantine_reason || wf.reason || "",
+    };
   if (wf.approved)
     return {
       status: "approved",
@@ -1038,8 +1045,30 @@ function actions(n) {
   details.append(menu);
   return details;
 }
+function changeApprovalExpiry(n, receipt, workflow) {
+  const disabled = !receipt.expiry_disabled;
+  const action = disabled ? "Disable approval expiry" : "Enable approval expiry";
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const confirm = button(action, disabled ? "danger" : "primary", () =>
+    workflowAction("expiry", {
+      id: n.id, disabled, revision: workflow.revision, inventory: workflow.inventory,
+    }, { errorEl: error, submitBtn: confirm }),
+  );
+  showDialog(action + " for " + deviceName(n) + "?",
+    el("p", {}, disabled
+      ? "Tailgate approval will have no deadline, even after sign-in. Headscale key expiry and revocation still apply."
+      : "Approval will expire in 90 days or when the current Headscale key expires, whichever comes first."),
+    error,
+    el("div", { class: "dialog-actions" },
+      button("Cancel", "secondary", () => modal.close()), confirm),
+  );
+}
+
 function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
   const approval = deviceApproval(n);
+  const workflow = data.workflow;
+  const receipt = workflow?.devices?.find((d) => d.id === n.id);
   const primaryRows = [
     ["Address", (n.ipAddresses || []).join("\n") || "Not reported"],
     [
@@ -1071,6 +1100,10 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     ["Last seen", n.online ? "Connected" : humanDate(n.lastSeen)],
     ["Key expires", noExpiry(n) ? "No expiry" : humanDate(n.expiry)],
   ];
+  if (receipt?.approval_expiry) {
+    detailRows.push(["Approval expires", receipt.expiry_disabled
+      ? "Disabled" : humanDate(receipt.approval_expiry)]);
+  }
   const primaryDl = el("dl", { class: "definition drawer-summary-dl" });
   for (const [k, v] of primaryRows) primaryDl.append(el("dt", {}, k), el("dd", {}, v));
   const detailDl = el("dl", { class: "definition" });
@@ -1280,6 +1313,10 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       routeSection,
       el("section", { class: "drawer-details-section" }, el("h3", {}, "Device details"), detailDl),
       copyRow,
+      workflow?.writes && receipt?.can_toggle_expiry
+        ? button(receipt.expiry_disabled ? "Enable approval expiry…" : "Disable approval expiry…",
+            "secondary", () => changeApprovalExpiry(n, receipt, workflow))
+        : null,
       lifecycleRow,
       routeFooter,
     ],
@@ -2760,7 +2797,7 @@ function inventoryAccessCard(w) {
   const configured = Boolean(status?.configured || w.inventory_rules?.length || w.inventory_unavailable);
   if (!configured) return null;
 
-  const canWrite = Boolean(w.writes && !w.blocked && status?.configured);
+  const canWrite = Boolean(w.writes && !w.blocked && !w.writes_paused && status?.configured);
   const rules = w.inventory_rules || [];
   const groupsMap = w.inventory_groups || {};
   const groupNames = Object.keys(groupsMap).sort();
@@ -3204,6 +3241,38 @@ function approvals() {
             ? "Open Propose changes and load the last approved plan to review and re-apply."
             : "Open Propose changes to recreate and review a fresh plan before restoring access."))),
       blockedActions.length ? el("div", {class: "blocked-actions"}, ...blockedActions) : null));
+  } else if (w.degraded || w.writes_paused) {
+    const degradedActions = [];
+    if (w.writes) {
+      degradedActions.push(
+        button("Retry reconcile", "primary", () => {
+          const error = el("div", {class: "modal-error", role: "alert"});
+          error.hidden = true;
+          const confirm = button("Reconcile now", "primary", () =>
+            workflowAction("reconcile", {}, {errorEl: error, submitBtn: confirm}));
+          showDialog("Retry workflow reconciliation",
+            el("p", {}, "Checks Headscale policy and inventory health and resumes access writes if the controller has recovered."),
+            error,
+            el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), confirm));
+        }, { "data-focus-key": "access-degraded-reconcile" }),
+      );
+    }
+    section.append(card("Access writes paused",
+      el("div", {class: "notice notice-warning", role: "alert"},
+        el("div", {},
+          el("strong", {}, "Transient controller error — live access remains intact"),
+          el("p", {}, "New access mutations are paused until Headscale recovers. Existing approved connectivity has not been withdrawn."))),
+      w.degraded
+        ? el("div", {class: "drift-detail"}, el("code", {class: "mono"}, "Detail: " + w.degraded))
+        : null,
+      degradedActions.length ? el("div", {class: "blocked-actions"}, ...degradedActions) : null));
+  }
+  const quarantinedList = Object.values(w.quarantined || {});
+  if (quarantinedList.length) {
+    section.append(el("div", {class: "notice notice-warning", role: "status"},
+      el("div", {},
+        el("strong", {}, `${quarantinedList.length} ${quarantinedList.length === 1 ? "device" : "devices"} quarantined`),
+        el("p", {}, "Quarantined devices are temporarily excluded from live grants until their identity or expiry is restored. Healthy devices remain unaffected."))));
   }
   const invCard = inventoryAccessCard(w);
   if (invCard) section.append(invCard);
@@ -3309,9 +3378,20 @@ function approvals() {
     );
   }
   section.append(companyCard);
-  section.append(card("Devices", el("p", {}, "Devices of approved company members are admitted after their verified Google identity is matched. Existing tagged servers still need a separate administrator enrollment process."), ...w.devices.map(n => el("div", {class:"rule-line"},
+  const deviceHeader = el("div", {class: "devices-card-header"},
+    el("p", {}, "Devices of approved company members are admitted after their verified Google identity is matched. Existing tagged servers still need a separate administrator enrollment process."),
+    quarantinedList.length
+      ? el("span", {class: "pill amber", title: `${quarantinedList.length} quarantined ${quarantinedList.length === 1 ? "device" : "devices"}`}, `${quarantinedList.length} quarantined`)
+      : null);
+  section.append(card("Devices", deviceHeader, ...w.devices.map(n => el("div", {class: "rule-line" + (n.quarantined ? " device-quarantined" : "")},
     el("span", {}, n.name + " · " + (n.email || "No original owner") + " (#" + n.id + ")"),
-    el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
+    n.quarantined
+      ? el("span", {class: "quarantine-status"},
+          el("span", {class: "pill amber", title: n.quarantine_reason || n.reason || "Device quarantined"}, "Quarantined"),
+          n.quarantine_reason || n.reason
+            ? el("span", {class: "quarantine-reason"}, n.quarantine_reason || n.reason)
+            : null)
+      : el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
     n.approved && w.writes ? button("Revoke access", "secondary", () => {
       const error = el("div", {class: "modal-error", role: "alert"});
       error.hidden = true;
@@ -3486,13 +3566,21 @@ function operationalAlerts() {
   const company = data.workflow?.requests?.filter(r => r.status === "pending").length || 0;
   const devices = data.workflow?.devices?.filter(n => !n.approved && n.eligible).length || 0;
   const blocked = data.workflow?.blocked;
-  if (!issues.length && !pending && !devices && !blocked && !company) return null;
+  const degraded = !blocked && (data.workflow?.degraded || data.workflow?.writes_paused);
+  const quarantined = Object.keys(data.workflow?.quarantined || {}).length;
+  if (!issues.length && !pending && !devices && !blocked && !degraded && !quarantined && !company) return null;
   const notices = el("div", {class: "notices", "aria-label": "Administrator notifications"});
   const notice = (title, message, href, label, severe = false) => el("div", {class: "notice" + (severe ? " notice-danger" : ""), role: severe ? "alert" : "status"},
     el("div", {}, el("strong", {}, title), el("p", {}, message)), el("a", {href, class: "notice-link"}, label));
   if (blocked) notices.append(notice("Access approvals paused",
     data.workflow.denial_verified ? "Deny-all verified. Review access before approving devices." : "denial unverified; existing connectivity may remain",
     "#access", "Review access", !data.workflow.denial_verified));
+  if (degraded) notices.append(notice("Access writes paused",
+    "Writes are paused due to a transient controller error while live access remains intact." + (data.workflow.degraded ? " " + data.workflow.degraded : ""),
+    "#access", "Review status"));
+  if (quarantined) notices.append(notice("Quarantined devices",
+    `${quarantined} ${quarantined === 1 ? "device is" : "devices are"} temporarily excluded from live grants; healthy devices remain unaffected.`,
+    "#access", "View devices"));
   if (issues.length) notices.append(notice("System needs attention", `${issues.length} ${issues.length === 1 ? "check needs" : "checks need"} review.`, "#settings", "View health", issues.some(c => c.status === "fail")));
   if (pending || devices) notices.append(notice("Awaiting approval", `${pending} pending access proposals · ${devices} devices awaiting approval`, "#access", "Review approvals"));
   if (company) notices.append(notice("Company access requested", `${company} ${company === 1 ? "person is" : "people are"} awaiting your review.`, "#access", "Review requests"));
@@ -3502,7 +3590,8 @@ function healthStatus() {
   const checks = data.operations?.checks || [];
   const passed = checks.filter(c => c.status === "pass").length;
   const checksHealthy = checks.length > 0 && passed === checks.length;
-  return {checks, passed, checksHealthy, healthy: checksHealthy && !data.workflow?.blocked};
+  const degraded = Boolean(data.workflow?.degraded || data.workflow?.writes_paused);
+  return {checks, passed, checksHealthy, degraded, healthy: checksHealthy && !data.workflow?.blocked && !degraded};
 }
 function systemHealth() {
   const {checks, passed, checksHealthy} = healthStatus();
@@ -4040,14 +4129,14 @@ function render() {
   document.querySelector("#network-name").textContent = data.demo
     ? "Example network"
     : data.settings.deviceDomain || "Your network";
-  const health = healthStatus(), paused = data.workflow?.blocked;
+  const health = healthStatus(), paused = data.workflow?.blocked, degraded = !paused && health.degraded;
   const healthLink = document.querySelector("#mode-badge");
   healthLink.textContent = data.demo
     ? "Local preview"
-    : paused ? data.workflow.denial_verified ? "Access paused" : "Access unverified" : health.healthy ? "System healthy" : health.checks.length ? "Needs attention" : "Health unknown";
-  healthLink.className = "local-badge health-summary" + (!data.demo && health.healthy ? " healthy" : !data.demo && (paused || health.checks.length) ? " attention" : "");
-  healthLink.setAttribute("href", paused ? "#access" : "#settings");
-  healthLink.setAttribute("aria-label", healthLink.textContent + (paused ? ". Review access approvals" : ". View system health"));
+    : paused ? data.workflow.denial_verified ? "Access paused" : "Access unverified" : degraded ? "Writes paused" : health.healthy ? "System healthy" : health.checks.length ? "Needs attention" : "Health unknown";
+  healthLink.className = "local-badge health-summary" + (!data.demo && health.healthy ? " healthy" : !data.demo && (paused || degraded || health.checks.length) ? " attention" : "");
+  healthLink.setAttribute("href", paused || degraded ? "#access" : "#settings");
+  healthLink.setAttribute("aria-label", healthLink.textContent + (paused || degraded ? ". Review access approvals" : ". View system health"));
   document.querySelector("#updated").textContent =
     "Updated " +
     new Date(data.updatedAt).toLocaleTimeString(undefined, {

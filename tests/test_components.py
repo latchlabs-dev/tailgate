@@ -104,6 +104,19 @@ class SafetyContract(unittest.TestCase):
             config = tailgate.read_json(Path(d)/'headscale.json')
             self.assertEqual([], config['derp']['urls'])
             self.assertFalse(config['derp']['server']['enabled'])
+            self.assertEqual(['/etc/tailgate/derp.yaml'], config['derp']['paths'])
+            header, *rows = (Path(d)/'derp.yaml').read_text().splitlines()
+            self.assertEqual('regions:', header)
+            self.assertEqual(2, len(rows))
+            for row, node in zip(rows, self.spec['relay']['nodes']):
+                key, value = row.split(': ', 1)
+                self.assertEqual(f"  {node['region_id']}", key)
+                region = json.loads(value)
+                self.assertEqual(node['region_id'], region['regionid'])
+                self.assertEqual(node['code'], region['regioncode'])
+                self.assertEqual([dict(name=node['code'], regionid=node['region_id'],
+                                       hostname=node['hostname'], ipv4=node['ipv4'],
+                                       ipv6='none', derpport=443, stunport=3478)], region['nodes'])
             self.assertEqual({'grants': self.spec['policy']['grants'],
                               'groups': self.spec['policy']['groups'],
                               'tagOwners': self.spec['policy']['tagOwners']},
