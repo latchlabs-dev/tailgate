@@ -287,10 +287,7 @@ func (a *app) admitCompanyDevicesWithQuarantine(ctx context.Context, nodes []app
 				w.mu.Unlock()
 				return errors.New("approval ledger device limit reached; deliberate archival is required")
 			}
-			expiry := n.Expiry
-			if expiry == "" || strings.HasPrefix(expiry, "0001-") {
-				expiry = time.Now().Add(90 * 24 * time.Hour).UTC().Format(time.RFC3339)
-			}
+			expiry := humanDeadline(n.Expiry)
 			tag := "tag:tailgate-" + digest(randomToken())[:32]
 			w.state.Receipts[n.ID] = deviceReceipt{
 				ID:          n.ID,

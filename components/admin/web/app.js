@@ -1043,8 +1043,30 @@ function actions(n) {
   details.append(menu);
   return details;
 }
+function changeApprovalExpiry(n, receipt, workflow) {
+  const disabled = !receipt.expiry_disabled;
+  const action = disabled ? "Disable approval expiry" : "Enable approval expiry";
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const confirm = button(action, disabled ? "danger" : "primary", () =>
+    workflowAction("expiry", {
+      id: n.id, disabled, revision: workflow.revision, inventory: workflow.inventory,
+    }, { errorEl: error, submitBtn: confirm }),
+  );
+  showDialog(action + " for " + deviceName(n) + "?",
+    el("p", {}, disabled
+      ? "Tailgate approval will have no deadline, even after sign-in. Headscale key expiry and revocation still apply."
+      : "Approval will expire in 90 days or when the current Headscale key expires, whichever comes first."),
+    error,
+    el("div", { class: "dialog-actions" },
+      button("Cancel", "secondary", () => modal.close()), confirm),
+  );
+}
+
 function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
   const approval = deviceApproval(n);
+  const workflow = data.workflow;
+  const receipt = workflow?.devices?.find((d) => d.id === n.id);
   const primaryRows = [
     ["Address", (n.ipAddresses || []).join("\n") || "Not reported"],
     [
@@ -1076,6 +1098,10 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     ["Last seen", n.online ? "Connected" : humanDate(n.lastSeen)],
     ["Key expires", noExpiry(n) ? "No expiry" : humanDate(n.expiry)],
   ];
+  if (receipt?.approval_expiry) {
+    detailRows.push(["Approval expires", receipt.expiry_disabled
+      ? "Disabled" : humanDate(receipt.approval_expiry)]);
+  }
   const primaryDl = el("dl", { class: "definition drawer-summary-dl" });
   for (const [k, v] of primaryRows) primaryDl.append(el("dt", {}, k), el("dd", {}, v));
   const detailDl = el("dl", { class: "definition" });
@@ -1285,6 +1311,10 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       routeSection,
       el("section", { class: "drawer-details-section" }, el("h3", {}, "Device details"), detailDl),
       copyRow,
+      workflow?.writes && receipt?.can_toggle_expiry
+        ? button(receipt.expiry_disabled ? "Enable approval expiry…" : "Disable approval expiry…",
+            "secondary", () => changeApprovalExpiry(n, receipt, workflow))
+        : null,
       lifecycleRow,
       routeFooter,
     ],

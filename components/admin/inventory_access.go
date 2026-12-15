@@ -131,13 +131,13 @@ func (w *workflow) inventoryGrantsFor(plan accessPlan, data inventorySnapshot) (
 		var src, dst []string
 		for _, id := range plan.Devices {
 			r := w.state.Receipts[id]
-			if !r.Workload && r.Original.Provider == "oidc" && !expiredAt(r.Expiry) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(c.Groups[rule.Group], googleSubject(r.ProviderID)) {
+			if !r.Workload && r.Original.Provider == "oidc" && !expiredAt(r.effectiveExpiry()) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(c.Groups[rule.Group], googleSubject(r.ProviderID)) {
 				src = append(src, r.Tag)
 			}
 		}
 		for external, b := range c.Bindings {
 			r := w.state.Receipts[b.Node]
-			if data.Identities[external] == b.ExternalFingerprint && r.Fingerprint == b.Fingerprint && slices.Contains(plan.Devices, b.Node) && !expiredAt(r.Expiry) && slices.Contains(data.Devices[external], rule.Tag) {
+			if data.Identities[external] == b.ExternalFingerprint && r.Fingerprint == b.Fingerprint && slices.Contains(plan.Devices, b.Node) && !expiredAt(r.effectiveExpiry()) && slices.Contains(data.Devices[external], rule.Tag) {
 				dst = append(dst, r.Tag)
 			}
 		}
@@ -164,7 +164,7 @@ func (w *workflow) activeInventoryGrantsFor(plan accessPlan, grants []compiledGr
 	sources := map[string]bool{}
 	for _, id := range plan.Devices {
 		r := w.state.Receipts[id]
-		active[r.Tag] = !expiredAt(r.Expiry)
+		active[r.Tag] = !expiredAt(r.effectiveExpiry())
 		sources[r.Tag] = active[r.Tag] && !r.Workload && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil
 	}
 	filter := func(tags []string, allowed map[string]bool) []string {
@@ -236,7 +236,7 @@ func (w *workflow) computeInventoryState(effective accessPlan, guardOK, loaded b
 				if !tags[r.Tag] {
 					continue
 				}
-				if until, err := time.Parse(time.RFC3339Nano, r.Expiry); err == nil && !until.IsZero() && until.Unix() < deadline {
+				if until, err := time.Parse(time.RFC3339Nano, r.effectiveExpiry()); err == nil && !until.IsZero() && until.Unix() < deadline {
 					deadline = until.Unix()
 				}
 			}

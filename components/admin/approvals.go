@@ -19,17 +19,6 @@ import (
 )
 
 const maxTagConcurrency = 4
-const humanReceiptTTL = 90 * 24 * time.Hour
-
-func humanReceiptExpiry(nodeExpiry string, now time.Time) string {
-	maxExpiry := now.Add(humanReceiptTTL).UTC()
-	if nodeExpiry != "" && !strings.HasPrefix(nodeExpiry, "0001-") {
-		if t, err := time.Parse(time.RFC3339Nano, nodeExpiry); err == nil && t.Before(maxExpiry) {
-			return nodeExpiry
-		}
-	}
-	return maxExpiry.Format(time.RFC3339)
-}
 
 // Every selector is an administrator-owned, unclaimable node tag. Never compile
 // email/IP selectors: Headscale can reuse addresses after a node is deleted.
@@ -49,6 +38,7 @@ type accessPlan struct {
 	Transport []transportGrant `json:"transport_grants,omitempty"`
 }
 type approvalNode struct {
+	projectedDeadline string // internal only, never decoded from inventory
 	node
 	MachineKey   string `json:"machineKey"`
 	UserIdentity struct {
@@ -57,15 +47,16 @@ type approvalNode struct {
 	} `json:"user"`
 }
 type deviceReceipt struct {
-	ID            string `json:"id"`
-	Fingerprint   string `json:"fingerprint"`
-	Tag           string `json:"tag"`
-	Original      user   `json:"original"`
-	ProviderID    string `json:"provider_id"`
-	Expiry        string `json:"expiry"`
-	ApprovedAt    string `json:"approved_at"`
-	Workload      bool   `json:"workload,omitempty"`
-	EnrollmentTag string `json:"enrollment_tag,omitempty"`
+	ExpiryDisabled bool   `json:"expiry_disabled,omitempty"`
+	ID             string `json:"id"`
+	Fingerprint    string `json:"fingerprint"`
+	Tag            string `json:"tag"`
+	Original       user   `json:"original"`
+	ProviderID     string `json:"provider_id"`
+	Expiry         string `json:"expiry"`
+	ApprovedAt     string `json:"approved_at"`
+	Workload       bool   `json:"workload,omitempty"`
+	EnrollmentTag  string `json:"enrollment_tag,omitempty"`
 }
 
 // Workload admission is an operator-installed, exact-key pin, never a tag-wide grant.
@@ -95,25 +86,25 @@ type workflowAudit struct {
 	Detail   string `json:"detail,omitempty"`
 }
 type workflowState struct {
-	InventoryGeneration string                   `json:"inventory_generation,omitempty"`
-	InventoryDigest     string                   `json:"inventory_digest,omitempty"`
-	InventoryExpires    int64                    `json:"inventory_expires,omitempty"`
-	InventoryOrigins    []inventoryAccessRule    `json:"inventory_origins,omitempty"`
-	InventoryGrants     []compiledGrant          `json:"inventory_grants,omitempty"`
-	UserAccess          []userServiceAccess      `json:"user_access,omitempty"`
-	Services            []serviceDefinition      `json:"services,omitempty"`
-	Version             int                      `json:"version"`
-	Revision            uint64                   `json:"revision"`
-	Plan                accessPlan               `json:"plan"`
-	Receipts            map[string]deviceReceipt `json:"receipts"`
-	Proposals           []accessProposal         `json:"proposals"`
-	Audit               []workflowAudit          `json:"audit"`
-	MemberAudit         []workflowAudit          `json:"member_audit,omitempty"`
-	PolicyHash          string                   `json:"policy_hash"`
-	Pending             string                   `json:"pending"`
-	Blocked             string                   `json:"blocked"`
-	BlockedDetail       string                   `json:"blocked_detail,omitempty"`
-	DenialVerified      bool                     `json:"denial_verified"`
+	InventoryGeneration string                       `json:"inventory_generation,omitempty"`
+	InventoryDigest     string                       `json:"inventory_digest,omitempty"`
+	InventoryExpires    int64                        `json:"inventory_expires,omitempty"`
+	InventoryOrigins    []inventoryAccessRule        `json:"inventory_origins,omitempty"`
+	InventoryGrants     []compiledGrant              `json:"inventory_grants,omitempty"`
+	UserAccess          []userServiceAccess          `json:"user_access,omitempty"`
+	Services            []serviceDefinition          `json:"services,omitempty"`
+	Version             int                          `json:"version"`
+	Revision            uint64                       `json:"revision"`
+	Plan                accessPlan                   `json:"plan"`
+	Receipts            map[string]deviceReceipt     `json:"receipts"`
+	Proposals           []accessProposal             `json:"proposals"`
+	Audit               []workflowAudit              `json:"audit"`
+	MemberAudit         []workflowAudit              `json:"member_audit,omitempty"`
+	PolicyHash          string                       `json:"policy_hash"`
+	Pending             string                       `json:"pending"`
+	Blocked             string                       `json:"blocked"`
+	BlockedDetail       string                       `json:"blocked_detail,omitempty"`
+	DenialVerified      bool                         `json:"denial_verified"`
 	LastPlan            *accessPlan                  `json:"last_plan,omitempty"`
 	EffectivePlan       *accessPlan                  `json:"effective_plan,omitempty"`
 	Quarantined         map[string]quarantinedDevice `json:"quarantined,omitempty"`
@@ -138,6 +129,9 @@ type workflow struct {
 	state     workflowState
 }
 type pendingDevice struct {
+	ApprovalExpiry   string `json:"approval_expiry,omitempty"`
+	ExpiryDisabled   bool   `json:"expiry_disabled,omitempty"`
+	CanToggleExpiry  bool   `json:"can_toggle_expiry,omitempty"`
 	ID               string `json:"id"`
 	Name             string `json:"name"`
 	Email            string `json:"email"`
@@ -148,22 +142,22 @@ type pendingDevice struct {
 	QuarantineReason string `json:"quarantine_reason,omitempty"`
 }
 type workflowView struct {
-	InheritedUnverified  bool                  `json:"inherited_unverified,omitempty"`
-	Inherited            []inventoryAudience   `json:"inherited_access,omitempty"`
-	InventoryRules       []inventoryAccessRule `json:"inventory_rules,omitempty"`
-	InventoryUnavailable bool                  `json:"inventory_unavailable,omitempty"`
-	InventoryCounts      map[string]int        `json:"inventory_counts,omitempty"`
-	InventoryTags        map[string][]string   `json:"inventory_tags,omitempty"`
-	InventoryLabels      map[string]string     `json:"inventory_labels,omitempty"`
-	Users                []permissionUser      `json:"users"`
-	ServiceAccess        []userServiceAccess   `json:"service_access"`
-	Services             []serviceDefinition   `json:"services"`
-	Revision             uint64                `json:"revision"`
-	Inventory            string                `json:"inventory"`
-	Writes               bool                  `json:"writes"`
-	Blocked              string                `json:"blocked"`
-	BlockedDetail        string                `json:"blocked_detail,omitempty"`
-	DenialVerified       bool                  `json:"denial_verified"`
+	InheritedUnverified  bool                         `json:"inherited_unverified,omitempty"`
+	Inherited            []inventoryAudience          `json:"inherited_access,omitempty"`
+	InventoryRules       []inventoryAccessRule        `json:"inventory_rules,omitempty"`
+	InventoryUnavailable bool                         `json:"inventory_unavailable,omitempty"`
+	InventoryCounts      map[string]int               `json:"inventory_counts,omitempty"`
+	InventoryTags        map[string][]string          `json:"inventory_tags,omitempty"`
+	InventoryLabels      map[string]string            `json:"inventory_labels,omitempty"`
+	Users                []permissionUser             `json:"users"`
+	ServiceAccess        []userServiceAccess          `json:"service_access"`
+	Services             []serviceDefinition          `json:"services"`
+	Revision             uint64                       `json:"revision"`
+	Inventory            string                       `json:"inventory"`
+	Writes               bool                         `json:"writes"`
+	Blocked              string                       `json:"blocked"`
+	BlockedDetail        string                       `json:"blocked_detail,omitempty"`
+	DenialVerified       bool                         `json:"denial_verified"`
 	Plan                 accessPlan                   `json:"plan"`
 	LastPlan             *accessPlan                  `json:"last_plan,omitempty"`
 	EffectivePlan        *accessPlan                  `json:"effective_plan,omitempty"`
@@ -171,10 +165,10 @@ type workflowView struct {
 	Degraded             string                       `json:"degraded,omitempty"`
 	WritesPaused         bool                         `json:"writes_paused,omitempty"`
 	Devices              []pendingDevice              `json:"devices"`
-	Proposals            []accessProposal      `json:"proposals"`
-	Audit                []workflowAudit       `json:"audit"`
-	Owners               map[string]user       `json:"original_owners"`
-	Requests             []companyRequest      `json:"requests"`
+	Proposals            []accessProposal             `json:"proposals"`
+	Audit                []workflowAudit              `json:"audit"`
+	Owners               map[string]user              `json:"original_owners"`
+	Requests             []companyRequest             `json:"requests"`
 	// SSH logins the applied plan activates, and those each pending proposal
 	// would activate, so reviewers see host-account access before approving.
 	SSHAccess   []sshAccessStatus            `json:"ssh_access"`
@@ -538,6 +532,9 @@ func (w *workflow) eligible(n approvalNode) (bool, string) {
 	if r, ok := w.state.Receipts[n.ID]; ok {
 		if r.Workload {
 			pin, exists := w.workloads[n.ID]
+			if expiry, ok := w.extendedPin(n, r); ok {
+				r.Expiry = expiry
+			}
 			if !exists || pin.Fingerprint != r.Fingerprint || pin.Tag != r.EnrollmentTag || pin.Expiry != r.Expiry || expiredAt(pin.Expiry) {
 				return false, "Workload admission changed or expired"
 			}
@@ -545,8 +542,11 @@ func (w *workflow) eligible(n approvalNode) (bool, string) {
 		if r.Fingerprint != nodeFingerprint(n) || len(n.Tags) != 1 || n.Tags[0] != r.Tag {
 			return false, "Device key or approval tag changed"
 		}
-		if expiredAt(r.Expiry) || expiredAt(n.Expiry) {
-			return false, "Approval or device has expired; delete and re-enroll"
+		if !r.Workload && n.projectedDeadline != "" {
+			r.Expiry = n.projectedDeadline
+		}
+		if expiredAt(r.effectiveExpiry()) || expiredAt(n.Expiry) {
+			return false, "Approval or device has expired; reauthenticate or renew the workload pin"
 		}
 		return true, ""
 	}
@@ -803,7 +803,13 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			name = n.Name
 		}
 		pd := pendingDevice{ID: n.ID, Name: name, Email: email, Eligible: ok, Reason: reason, Approved: planDevices[n.ID]}
+		if receipt, exists := w.state.Receipts[n.ID]; exists && pd.Approved {
+			pd.ApprovalExpiry = receipt.Expiry
+			pd.ExpiryDisabled = receipt.ExpiryDisabled
+			pd.CanToggleExpiry = ok && !receipt.Workload && !w.renewalDenied(receipt) && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
+		}
 		if q, isQ := w.state.Quarantined[n.ID]; isQ {
+			pd.CanToggleExpiry = false
 			pd.Quarantined = true
 			pd.QuarantineReason = q.Reason
 		}
@@ -1054,10 +1060,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 				w.mu.Unlock()
 				return err
 			}
-			expiry := n.Expiry
-			if expiry == "" || strings.HasPrefix(expiry, "0001-") {
-				expiry = time.Now().Add(90 * 24 * time.Hour).UTC().Format(time.RFC3339)
-			}
+			expiry := humanDeadline(n.Expiry)
 			w.state.Receipts[n.ID] = deviceReceipt{ID: n.ID, Fingerprint: nodeFingerprint(n), Tag: "tag:tailgate-" + hex.EncodeToString(b), Original: n.UserIdentity.user, ProviderID: n.UserIdentity.ProviderID, Expiry: expiry, ApprovedAt: time.Now().UTC().Format(time.RFC3339)}
 			if pin, ok := w.workloads[n.ID]; ok && len(n.Tags) == 1 {
 				r := w.state.Receipts[n.ID]
@@ -1234,6 +1237,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		return
 	}
 	var in struct {
+		Disabled    *bool             `json:"disabled"`
 		Destination string            `json:"destination_id"`
 		Port        string            `json:"port"`
 		UserIDs     []string          `json:"user_ids"`
@@ -1255,6 +1259,12 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 	var err error
 	response := map[string]any{"ok": true}
 	switch r.URL.Path {
+	case "/api/workflow/expiry":
+		if in.Disabled == nil {
+			err = errors.New("choose an expiry setting")
+		} else {
+			err = a.setReceiptExpiry(ctx, in.ID, *in.Disabled, in.Revision, in.Inventory, actor(s))
+		}
 	case "/api/workflow/service-save":
 		err = a.saveService(ctx, in.Service, in.Revision, in.Inventory, actor(s))
 	case "/api/workflow/propose", "/api/workflow/service-propose":

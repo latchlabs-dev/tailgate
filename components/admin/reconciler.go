@@ -336,14 +336,12 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 		return restoreErr
 	}
 
-	// Renew workload receipts in place when an operator extends the pin expiry
-	// for an unchanged, exact-key workload node.
-	now := time.Now()
-	if err := a.renewWorkloadReceipts(nodes, now, who); err != nil {
+	if err := w.renewWorkloads(nodes, who); err != nil {
+		a.setDegraded("Workload renewal could not be saved")
 		return err
 	}
-
 	// Perform disk reads for inventory access outside w.mu.
+	now := time.Now()
 	guardOK := false
 	var invSnap inventorySnapshot
 	var invLoadErr error
@@ -484,73 +482,5 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 		a.setDegraded("Approval state persistence failed: " + writeErr.Error())
 		return writeErr
 	}
-	return nil
-}
-
-// renewWorkloadReceipts renews workload approval receipts in place when the
-// operator extends a workload pin's Expiry in configuration while fingerprint,
-// enrollment tag, and live approval tag all remain unchanged and unexpired.
-func (a *app) renewWorkloadReceipts(nodes []approvalNode, now time.Time, who string) error {
-	nodeByID := make(map[string]approvalNode, len(nodes))
-	for _, n := range nodes {
-		nodeByID[n.ID] = n
-	}
-	w := a.workflow
-	w.mu.Lock()
-	ids := append([]string(nil), w.state.Plan.Devices...)
-	slices.Sort(ids)
-	var toRenew []string
-	for _, id := range ids {
-		r, exists := w.state.Receipts[id]
-		if !exists || !r.Workload {
-			continue
-		}
-		n, hasNode := nodeByID[id]
-		if !hasNode {
-			continue
-		}
-		pin, hasPin := w.workloads[id]
-		if !hasPin {
-			continue
-		}
-		if pin.Fingerprint != r.Fingerprint || pin.Tag != r.EnrollmentTag ||
-			r.Fingerprint != nodeFingerprint(n) || len(n.Tags) != 1 || n.Tags[0] != r.Tag ||
-			expiredAt(pin.Expiry) || expiredAt(n.Expiry) || pin.Expiry == r.Expiry {
-			continue
-		}
-		pinTime, err := time.Parse(time.RFC3339Nano, pin.Expiry)
-		if err != nil || pinTime.IsZero() || !now.Before(pinTime) {
-			continue
-		}
-		receiptTime, rErr := time.Parse(time.RFC3339Nano, r.Expiry)
-		if rErr == nil && !pinTime.After(receiptTime) {
-			continue
-		}
-		toRenew = append(toRenew, id)
-	}
-	if len(toRenew) == 0 {
-		w.mu.Unlock()
-		return nil
-	}
-	previous, snapErr := json.Marshal(w.state)
-	if snapErr != nil {
-		w.mu.Unlock()
-		return snapErr
-	}
-	for _, id := range toRenew {
-		r := w.state.Receipts[id]
-		r.Expiry = w.workloads[id].Expiry
-		w.state.Receipts[id] = r
-		w.record(who, "renewed workload receipt for device "+id, "")
-	}
-	w.state.Revision++
-	writeErr := w.store.write(w.state)
-	if writeErr != nil {
-		_ = json.Unmarshal(previous, &w.state)
-		w.mu.Unlock()
-		a.setDegraded("Approval state persistence failed: " + writeErr.Error())
-		return writeErr
-	}
-	w.mu.Unlock()
 	return nil
 }
