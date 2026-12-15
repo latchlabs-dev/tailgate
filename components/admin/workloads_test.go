@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,8 +39,14 @@ func TestPinnedWorkloadApprovalAndWithdrawal(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(f.a.workflow.workloads, "2")
-	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
-		t.Fatal("removed workload pin retained access")
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("removed workload pin should quarantine cleanly: %v", err)
+	}
+	if f.a.workflow.state.Blocked != "" {
+		t.Fatalf("removed workload pin should not block fleet: %s", f.a.workflow.state.Blocked)
+	}
+	if _, q := f.a.workflow.state.Quarantined["2"]; !q {
+		t.Fatal("removed workload pin was not quarantined")
 	}
 	var policy compiledPolicy
 	_ = json.Unmarshal([]byte(f.policy), &policy)
@@ -124,11 +131,11 @@ func TestOperatorRestoresValidPlanAfterVerifiedInventoryWithdrawal(t *testing.T)
 	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	// A newly approved node loses its tag. The monitor withdraws every grant,
-	// while the two earlier nodes and their exact grant remain eligible.
-	f.nodes[2].Tags = nil
+	// Out-of-band ACL tampering triggers fail-closed verified deny-all; operator
+	// reconciliation then restores the unaffected exact grant.
+	f.policy = `{"grants":[{"src":["*"],"dst":["*"],"ip":["*"]}]}`
 	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
-		t.Fatal("changed inventory did not withdraw access")
+		t.Fatal("tampered policy did not withdraw access")
 	}
 	w := f.a.workflow
 	if w.state.Blocked == "" || !w.state.DenialVerified || len(w.state.Plan.Devices) != 0 || len(w.state.Receipts) != 3 {
@@ -189,12 +196,109 @@ func TestWorkloadReceiptReload(t *testing.T) {
 	}
 	defer w.store.close()
 	f.a.workflow = w
-	if err = f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
-		t.Fatal("expired pin did not trigger withdrawal")
+	if err = f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("expired pin should quarantine cleanly after restart: %v", err)
+	}
+	if _, q := f.a.workflow.state.Quarantined["2"]; !q {
+		t.Fatal("expired pin was not quarantined after restart")
 	}
 	var policy compiledPolicy
 	_ = json.Unmarshal([]byte(f.policy), &policy)
 	if len(policy.Grants) != 0 {
 		t.Fatal("expired pin retained grants after restart")
+	}
+}
+
+func TestWorkloadPinRenewalInPlaceAndNegativeChecks(t *testing.T) {
+	f := newApprovalFixture(t)
+	pin := pinFixtureWorkload(f)
+	plan := fixturePlan()
+	id := f.propose(t, plan)
+	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
+		t.Fatalf("approve failed: %d %s", r.Code, r.Body.String())
+	}
+	w := f.a.workflow
+
+	// 1. Extending an active workload pin's expiry renews the receipt in place without dropping access.
+	extended := pin
+	extended.Expiry = time.Now().Add(10 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	w.workloads["2"] = extended
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("reconcile on extended workload pin failed: %v", err)
+	}
+	if w.state.Receipts["2"].Expiry != extended.Expiry {
+		t.Fatalf("expected receipt expiry updated to %s, got %s", extended.Expiry, w.state.Receipts["2"].Expiry)
+	}
+	if len(w.state.Quarantined) != 0 {
+		t.Fatalf("extended workload pin should not quarantine: %+v", w.state.Quarantined)
+	}
+	foundAudit := false
+	for _, entry := range w.state.Audit {
+		if strings.Contains(entry.Action, "renewed workload receipt for device 2") {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected workload renewal audit entry, got %+v", w.state.Audit)
+	}
+
+	// 2. Expiring the pin quarantines the workload; extending it recovers automatically on next tick.
+	expiredPin := extended
+	expiredPin.Expiry = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	w.workloads["2"] = expiredPin
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("reconcile on expired workload pin failed: %v", err)
+	}
+	if _, q := w.state.Quarantined["2"]; !q {
+		t.Fatal("expected expired workload quarantined")
+	}
+	renewedPin := extended
+	renewedPin.Expiry = time.Now().Add(30 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	w.workloads["2"] = renewedPin
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("reconcile on renewed workload pin failed: %v", err)
+	}
+	if len(w.state.Quarantined) != 0 || w.state.Receipts["2"].Expiry != renewedPin.Expiry {
+		t.Fatalf("workload did not recover on pin renewal: q=%+v expiry=%s", w.state.Quarantined, w.state.Receipts["2"].Expiry)
+	}
+	var live compiledPolicy
+	_ = json.Unmarshal([]byte(f.policy), &live)
+	if len(live.Grants) != 1 {
+		t.Fatalf("expected workload grant restored after pin renewal, got %+v", live.Grants)
+	}
+
+	// 3. Negative checks: wrong fingerprint or wrong tag must NEVER renew (must quarantine).
+	for _, tc := range []struct {
+		name   string
+		mutate func(*workloadPin)
+	}{
+		{"wrong fingerprint", func(p *workloadPin) {
+			p.Fingerprint = strings.Repeat("f", 64)
+			p.Expiry = time.Now().Add(60 * 24 * time.Hour).UTC().Format(time.RFC3339)
+		}},
+		{"wrong enrollment tag", func(p *workloadPin) {
+			p.Tag = "tag:other-server"
+			p.Expiry = time.Now().Add(60 * 24 * time.Hour).UTC().Format(time.RFC3339)
+		}},
+		{"earlier expiry", func(p *workloadPin) {
+			p.Expiry = time.Now().Add(5 * 24 * time.Hour).UTC().Format(time.RFC3339)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badPin := renewedPin
+			tc.mutate(&badPin)
+			w.workloads["2"] = badPin
+			beforeExpiry := w.state.Receipts["2"].Expiry
+			if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+				t.Fatalf("reconcile failed: %v", err)
+			}
+			if w.state.Receipts["2"].Expiry != beforeExpiry {
+				t.Fatalf("%s unexpectedly renewed receipt expiry from %s to %s", tc.name, beforeExpiry, w.state.Receipts["2"].Expiry)
+			}
+			if _, q := w.state.Quarantined["2"]; !q {
+				t.Fatalf("%s should have quarantined workload 2", tc.name)
+			}
+		})
 	}
 }

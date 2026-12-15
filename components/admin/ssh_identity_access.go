@@ -40,7 +40,7 @@ func (rule sshIdentityAccess) matches(owner user, providerID string) bool {
 }
 
 func (rule sshIdentityAccess) matchesDestination(receipt deviceReceipt) bool {
-	return receipt.Fingerprint == rule.DestinationFingerprint && !expiredAt(receipt.Expiry)
+	return receipt.Fingerprint == rule.DestinationFingerprint && !expiredAt(receipt.effectiveExpiry())
 }
 
 func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) []sshAccessPin {
@@ -64,7 +64,7 @@ func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) [
 	devices := slices.Sorted(slices.Values(plan.Devices))
 	for _, source := range devices {
 		receipt := receipts[source]
-		if receipt.Workload || expiredAt(receipt.Expiry) || receipt.Original.Provider != "oidc" {
+		if receipt.Workload || expiredAt(receipt.effectiveExpiry()) || receipt.Original.Provider != "oidc" {
 			continue
 		}
 		rules := rulesByIdentity[sshIdentityKey{email: receipt.Original.Email, subject: googleSubject(receipt.ProviderID)}]

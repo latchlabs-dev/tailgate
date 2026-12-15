@@ -139,7 +139,7 @@ func (f *approvalFixture) serve(w http.ResponseWriter, r *http.Request) {
 		if receipt.Workload {
 			identityRecorded = receipt.Original.Email == "" && receipt.ProviderID == "" && receipt.EnrollmentTag != "" && receipt.Fingerprint != ""
 		}
-		if !ok || !identityRecorded || receipt.Tag != input.Tags[0] || ledger.Pending == "" {
+		if !ok || !identityRecorded || receipt.Tag != input.Tags[0] {
 			w.WriteHeader(500)
 			return
 		}
@@ -386,8 +386,20 @@ func TestExpiryKeyDriftAndTagReassignmentWithdrawAllGrants(t *testing.T) {
 				f.nodes = append(f.nodes, copy)
 			}
 			err := f.a.reconcileWorkflow(context.Background(), false, "system")
-			if err == nil || f.a.workflow.state.Blocked == "" {
-				t.Fatal("drift did not block access")
+			if kind == "reassigned" {
+				if err == nil || f.a.workflow.state.Blocked == "" {
+					t.Fatal("tag hijacking did not block access")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("device-scoped %s drift should quarantine instead of failing: %v", kind, err)
+				}
+				if f.a.workflow.state.Blocked != "" {
+					t.Fatalf("device-scoped %s drift should not block workflow: %s", kind, f.a.workflow.state.Blocked)
+				}
+				if _, q := f.a.workflow.state.Quarantined["1"]; !q {
+					t.Fatalf("device 1 was not quarantined on %s drift", kind)
+				}
 			}
 			var p compiledPolicy
 			_ = json.Unmarshal([]byte(f.policy), &p)
@@ -433,9 +445,9 @@ func TestWorkflowBootstrapRequiresExplicitEmptyGrantArray(t *testing.T) {
 func TestUnverifiedDenialRetriesAfterUpstreamRecovery(t *testing.T) {
 	f := newApprovalFixture(t)
 	f.approve(t)
-	receipt := f.a.workflow.state.Receipts["1"]
-	receipt.Expiry = time.Now().Add(-time.Second).UTC().Format(time.RFC3339)
-	f.a.workflow.state.Receipts["1"] = receipt
+	// Simulate out-of-band ACL tampering (security integrity violation) while
+	// Headscale rejects the deny-all write, verifying retry on recovery.
+	f.policy = `{"grants":[{"src":["*"],"dst":["*"],"ip":["*"]}]}`
 	f.failDeny = true
 	if f.a.reconcileWorkflow(context.Background(), false, "system") == nil || f.a.workflow.state.Blocked == "" || f.a.workflow.state.DenialVerified {
 		t.Fatal("failed denial was reported as verified")
@@ -621,18 +633,21 @@ func TestDriftProjectsBlockedDetailAndPreservesLastPlanAcrossReconciliation(t *t
 	f.approve(t)
 	expectedPlan := f.a.workflow.state.Plan
 
-	// Expire device 1's receipt to trigger validatePlan drift.
-	r := f.a.workflow.state.Receipts["1"]
-	r.Expiry = time.Now().Add(-time.Second).UTC().Format(time.RFC3339)
-	f.a.workflow.state.Receipts["1"] = r
-	f.nodes[0].Expiry = ""
+	// Simulate cross-node tag hijacking (security integrity violation) to trigger
+	// fail-closed lockdown with BlockedDetail and preserved LastPlan.
+	hijack := f.nodes[0]
+	hijack.ID = "3"
+	hijack.MachineKey = "hijack-key"
+	f.nodes = append(f.nodes, hijack)
 
 	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err == nil {
-		t.Fatal("expected drift error")
+		t.Fatal("expected integrity violation error")
 	}
-	if !strings.Contains(f.a.workflow.state.BlockedDetail, "device 1:") {
-		t.Fatalf("expected concrete validatePlan detail, got %q", f.a.workflow.state.BlockedDetail)
+	if !strings.Contains(f.a.workflow.state.BlockedDetail, "approval tag") {
+		t.Fatalf("expected concrete tag integrity detail, got %q", f.a.workflow.state.BlockedDetail)
 	}
+	// Remove the hijacked node before recovery approval.
+	f.nodes = f.nodes[:2]
 	if f.a.workflow.state.LastPlan == nil || len(f.a.workflow.state.LastPlan.Devices) != len(expectedPlan.Devices) {
 		t.Fatalf("expected LastPlan to preserve previous approved plan, got %+v", f.a.workflow.state.LastPlan)
 	}

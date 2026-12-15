@@ -63,6 +63,10 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 			w.mu.RUnlock()
 			return errors.New("restore workflow before changing user permissions")
 		}
+		if w.state.WritesPaused {
+			w.mu.RUnlock()
+			return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+		}
 		request.Plan, userAccess, err = w.withUserService(nodes, w.state.UserAccess, *request.UserService)
 		if err != nil {
 			w.mu.RUnlock()
@@ -73,6 +77,10 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 		if w.state.Blocked != "" || w.state.Pending != "" {
 			w.mu.RUnlock()
 			return errors.New("restore workflow before migrating user permissions")
+		}
+		if w.state.WritesPaused {
+			w.mu.RUnlock()
+			return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 		}
 		userAccess = w.effectiveUserAccess(nodes)
 		if err = validateUserAccess(userAccess); err != nil {
@@ -88,7 +96,20 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 	if request.RestoreReauthenticated {
 		validationNodes, _ = w.reauthProjection(request.Plan, nodes)
 	}
-	if err = validatePlan(&request.Plan, validationNodes, w); err != nil {
+	if (request.UserService != nil || request.MigrateUserServices) && len(w.state.Quarantined) > 0 {
+		if err = canonicalizePlan(&request.Plan); err != nil {
+			w.mu.RUnlock()
+			return err
+		}
+		effectiveCandidate := copyPlan(request.Plan)
+		for qid := range w.state.Quarantined {
+			effectiveCandidate = withoutDevice(effectiveCandidate, qid)
+		}
+		if err = validatePlan(&effectiveCandidate, validationNodes, w); err != nil {
+			w.mu.RUnlock()
+			return err
+		}
+	} else if err = validatePlan(&request.Plan, validationNodes, w); err != nil {
 		w.mu.RUnlock()
 		return err
 	}
@@ -131,6 +152,10 @@ func (a *app) operatorApproval(path string, apply bool, out io.Writer) error {
 	if w.state.Blocked != "" || w.state.Pending != "" {
 		w.mu.Unlock()
 		return errors.New("workflow is blocked; explicit reconciliation is required")
+	}
+	if w.state.WritesPaused {
+		w.mu.Unlock()
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 	}
 	if len(w.state.Proposals) >= 128 {
 		w.mu.Unlock()

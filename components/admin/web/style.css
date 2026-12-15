@@ -640,6 +640,13 @@ tbody tr:hover {
 .notice-link {display:inline-flex;align-items:center;min-height:24px;font-size:12px;font-weight:600;white-space:nowrap;text-underline-offset:3px}
 .notice-danger {background:#fff5f4;border-color:#ecc6c3;color:#95463d}
 .notice-danger strong {color:#863f37}
+.notice-warning {background:#fff8eb;border-color:#e7cfa0;color:#785216}
+.notice-warning strong {color:#5c3d0d}
+.devices-card-header {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.devices-card-header p {margin:0;flex:1 1 260px}
+.quarantine-status {display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
+.quarantine-reason {font-size:12px;color:#785216}
+.device-quarantined {background:#fffdf7;border-radius:6px;padding-left:8px;padding-right:8px}
 .health-overview {display:flex;align-items:center;gap:12px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin:14px 0}
 .health-updated,.health-note {font-size:11px;color:var(--muted)}
 .health-note {margin:16px 0 0}

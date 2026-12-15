@@ -68,6 +68,10 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 		w.mu.RUnlock()
 		return errors.New("restore network access before changing services")
 	}
+	if w.state.WritesPaused {
+		w.mu.RUnlock()
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+	}
 	w.mu.RUnlock()
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
@@ -82,7 +86,7 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 		w.mu.RUnlock()
 		return errors.New("choose an approved destination device")
 	}
-	checked := copyPlan(w.state.Plan)
+	checked := w.effectiveBaselinePlan()
 	err = validatePlan(&checked, nodes, w)
 	w.mu.RUnlock()
 	if err != nil {
