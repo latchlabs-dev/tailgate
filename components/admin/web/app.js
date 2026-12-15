@@ -14,6 +14,7 @@ let data = null,
   sortBy = "name",
   sortDir = "asc",
   inventoryTag = "",
+  inventoryTab = "rules",
   userQuery = "",
   userStatus = "all",
   requestQuery = "",
@@ -387,6 +388,7 @@ function clearProtectedState() {
   sortBy = "name";
   sortDir = "asc";
   inventoryTag = "";
+  inventoryTab = "rules";
   userQuery = "";
   userStatus = "all";
   requestQuery = "";
@@ -2300,6 +2302,866 @@ function sshAccessCard(title, rows, names) {
     el("span", {}, s.active ? "Active" : "Inactive: " + s.reason)));
   return card(title, el("p", {}, "Host-account SSH logins are pinned by administrators outside proposals. A pin activates whenever the plan grants tcp:22 from a team containing its source device to its destination."), ...(lines.length ? lines : [el("p", {}, "No SSH login pins configured.")]));
 }
+function formatDurationShort(totalSeconds) {
+  const s = Math.max(0, Math.round(totalSeconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM ? `${h}h ${remM}m` : `${h}h`;
+}
+function formatAgeShort(iso) {
+  if (!iso) return "";
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  if (ms < 0) return "in the future";
+  return `${formatDurationShort(ms / 1000)} ago`;
+}
+function shortFingerprint(fp) {
+  if (!fp) return "—";
+  return fp.length > 14 ? `${fp.slice(0, 12)}…` : fp;
+}
+function verifiedCompanyMembers(w) {
+  const latest = new Map();
+  for (const r of w.requests || []) {
+    if (!r.subject || !["approved", "revoked", "rejected"].includes(r.status)) continue;
+    const prev = latest.get(r.subject);
+    if (prev && (r.reviewed_at || "") < (prev.reviewed_at || "")) continue;
+    latest.set(r.subject, r);
+  }
+  return [...latest.values()]
+    .filter((r) => r.status === "approved")
+    .sort((a, b) => (a.email || "").localeCompare(b.email || ""));
+}
+function currentInventoryPolicy(w) {
+  const groups = {};
+  for (const [name, subjects] of Object.entries(w.inventory_groups || {})) {
+    groups[name] = [...(subjects || [])];
+  }
+  const bindings = {};
+  for (const b of w.inventory_bindings || []) {
+    bindings[b.external_id] = {
+      node_id: b.node_id,
+      fingerprint: b.fingerprint,
+      external_fingerprint: b.external_fingerprint,
+    };
+  }
+  const rules = (w.inventory_rules || []).map((r) => ({
+    group: r.group,
+    tag: r.tag,
+    ports: [...(r.ports || [])],
+  }));
+  return { groups, bindings, rules };
+}
+function bindingStatusMeta(status) {
+  switch (status) {
+    case "matched":
+      return { label: "Matched", cls: "badge green" };
+    case "external_mismatch":
+      return { label: "External mismatch", cls: "badge pending" };
+    case "missing_external":
+      return { label: "Missing from snapshot", cls: "badge pending" };
+    case "node_mismatch":
+      return { label: "Node mismatch", cls: "badge pending" };
+    case "node_unapproved":
+      return { label: "Node unapproved", cls: "badge amber" };
+    case "node_expired":
+      return { label: "Node expired", cls: "badge pending" };
+    case "missing_receipt":
+      return { label: "Missing receipt", cls: "badge pending" };
+    case "snapshot_unavailable":
+      return { label: "Snapshot unavailable", cls: "badge amber" };
+    default:
+      return { label: status || "Unknown", cls: "badge muted" };
+  }
+}
+function inventoryErrorLabel(category) {
+  switch (category) {
+    case "expired":
+      return "Snapshot expired";
+    case "missing":
+      return "Snapshot missing";
+    case "untrusted":
+      return "Untrusted snapshot";
+    case "invalid":
+      return "Invalid snapshot";
+    case "rollback":
+      return "Snapshot rollback";
+    case "conflict":
+      return "Snapshot conflict";
+    case "guard_unready":
+      return "Guard heartbeat unready";
+    case "capacity":
+      return "Ledger capacity exceeded";
+    default:
+      return "Inventory sync error";
+  }
+}
+async function proposeInventoryPolicy(policy, comment, summaryNodes, { errorEl, submitBtn } = {}) {
+  const epoch = authEpoch;
+  if (submitBtn) submitBtn.disabled = true;
+  if (errorEl) {
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+  }
+  try {
+    const current = data.workflow;
+    const result = await request("/api/workflow/inventory-propose", {
+      revision: current.revision,
+      inventory: current.inventory,
+      inventory_policy: policy,
+      comment: comment || "Update inventory access policy",
+    });
+    if (epoch !== authEpoch) return;
+    await refresh();
+    if (epoch !== authEpoch || !data) return;
+    const reviewError = el("div", { class: "modal-error", role: "alert" });
+    reviewError.hidden = true;
+    const cancelProposal = button("Cancel proposal", "secondary", () =>
+      workflowAction("reject", { id: result.proposal_id }, { errorEl: reviewError, submitBtn: cancelProposal }),
+    );
+    const applyPolicy = button("Approve and apply", "primary", () =>
+      workflowAction("approve", { id: result.proposal_id }, { errorEl: reviewError, submitBtn: applyPolicy }),
+    );
+    showDialog(
+      "Review inventory policy change",
+      ...summaryNodes,
+      el("pre", { class: "code" }, JSON.stringify(policy, null, 2)),
+      el("p", {}, "Approving commits this policy to the approval ledger and syncs Headscale grants immediately without restarting the console."),
+      reviewError,
+      el("div", { class: "dialog-actions" }, cancelProposal, applyPolicy),
+    );
+  } catch (e) {
+    if (epoch !== authEpoch || e instanceof StaleRequest) return;
+    if (errorEl) {
+      errorEl.textContent = e.message;
+      errorEl.hidden = false;
+    } else {
+      toast(e.message, { error: true });
+    }
+    await refresh();
+    if (epoch === authEpoch && submitBtn) submitBtn.disabled = false;
+  }
+}
+function inventoryRuleDialog(existingIndex = -1) {
+  const w = data.workflow;
+  const policy = currentInventoryPolicy(w);
+  const groupNames = Object.keys(policy.groups).sort();
+  const existing = existingIndex >= 0 ? policy.rules[existingIndex] : null;
+  const groupSelect = el(
+    "select",
+    {},
+    ...groupNames.map((g) => el("option", { value: g }, g)),
+  );
+  if (existing && groupNames.includes(existing.group)) groupSelect.value = existing.group;
+  else if (groupNames.length) groupSelect.value = groupNames[0];
+  const tagInput = el("input", {
+    type: "text",
+    placeholder: "folder:west",
+    maxlength: "256",
+    value: existing?.tag || "",
+  });
+  const knownTags = Object.keys(w.inventory_counts || {});
+  const tagHint = knownTags.length
+    ? "Known snapshot tags: " + knownTags.slice(0, 8).join(", ")
+    : "Enter an external inventory tag selector (for example folder:west or device:kiosk-17).";
+  const isWildcard = existing ? existing.ports.includes("*") : false;
+  const portsInput = el("input", {
+    type: "text",
+    placeholder: "tcp:22, tcp:443",
+    value: existing && !isWildcard ? existing.ports.join(", ") : "",
+  });
+  portsInput.disabled = isWildcard;
+  const fullAccess = el("input", { type: "checkbox" });
+  fullAccess.checked = isWildcard;
+  fullAccess.addEventListener("change", () => {
+    portsInput.disabled = fullAccess.checked;
+  });
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Reason for this rule change",
+    maxlength: "512",
+    value: existing ? `Update inventory rule for ${existing.group}` : "",
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const setError = (msg) => {
+    error.textContent = msg;
+    error.hidden = !msg;
+  };
+  const submit = button("Review changes", "primary", () => {
+    const group = groupSelect.value;
+    const tag = tagInput.value.trim();
+    const ports = fullAccess.checked
+      ? ["*"]
+      : portsInput.value.split(",").map((p) => p.trim()).filter(Boolean);
+    if (!group) { setError("Create an inventory group before adding a rule."); return; }
+    if (!tag) { setError("Enter an inventory tag."); return; }
+    if (!ports.length) { setError("Enter at least one port (e.g. tcp:22, tcp:443) or select full network access."); return; }
+    const next = currentInventoryPolicy(data.workflow || w);
+    const rule = { group, tag, ports };
+    if (existingIndex >= 0 && existingIndex < next.rules.length) {
+      next.rules[existingIndex] = rule;
+    } else {
+      next.rules.push(rule);
+    }
+    const reason = comment.value.trim() || `${existing ? "Update" : "Add"} inventory rule: ${group} → ${tag}`;
+    return proposeInventoryPolicy(
+      next,
+      reason,
+      [el("p", {}, `${existing ? "Updating" : "Adding"} rule: `, el("strong", {}, group), ` → ${tag} (${ports.includes("*") ? "Full network access" : ports.join(", ")})`)],
+      { errorEl: error, submitBtn: submit },
+    );
+  });
+  submit.disabled = !groupNames.length;
+  showDialog(
+    existing ? "Edit inventory rule" : "Add inventory rule",
+    el("p", {}, "Grant an inventory group access to devices carrying a verified snapshot tag."),
+    !groupNames.length ? el("p", { class: "error" }, "Add at least one inventory group on the Groups tab before creating a rule.") : null,
+    labeledField("inv-rule-group", "Group", groupSelect),
+    labeledField("inv-rule-tag", "Inventory tag", tagInput, tagHint),
+    el("label", { class: "checkbox-row" }, fullAccess, el("span", {}, "Full network access (*)")),
+    labeledField("inv-rule-ports", "Allowed ports", portsInput, "Comma-separated concrete ports such as tcp:22, tcp:443, udp:53."),
+    labeledField("inv-rule-comment", "Change reason", comment),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
+}
+function inventoryGroupDialog(existingName = "") {
+  const w = data.workflow;
+  const policy = currentInventoryPolicy(w);
+  const existingSubjects = new Set(existingName ? (policy.groups[existingName] || []) : []);
+  const members = verifiedCompanyMembers(w);
+  const selected = new Set(existingSubjects);
+  const nameInput = el("input", {
+    type: "text",
+    placeholder: "support",
+    maxlength: "32",
+    value: existingName || "",
+  });
+  if (existingName) nameInput.disabled = true;
+  const list = el("div", { class: "approval-picker service-picker" });
+  const count = el("p", { class: "selection-count", role: "status" });
+  const updateCount = () => {
+    count.textContent = `${selected.size} ${selected.size === 1 ? "member" : "members"} selected`;
+  };
+  const rows = members.map((m) => {
+    const input = el("input", {
+      type: "checkbox",
+      value: m.subject,
+      "aria-label": "Include " + m.email,
+      onchange: () => {
+        if (input.checked) selected.add(m.subject);
+        else selected.delete(m.subject);
+        updateCount();
+      },
+    });
+    input.checked = selected.has(m.subject);
+    const row = el("label", {}, input, el("span", {}, el("strong", {}, m.email), el("small", { class: "mono" }, m.subject)));
+    list.append(row);
+    return { row, text: `${m.email} ${m.subject}`.toLowerCase() };
+  });
+  const search = el("input", {
+    type: "search",
+    placeholder: "Filter verified users by email…",
+    "aria-label": "Filter verified users",
+    oninput: () => {
+      const q = search.value.trim().toLowerCase();
+      rows.forEach((r) => { r.row.hidden = !r.text.includes(q); });
+    },
+  });
+  updateCount();
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Reason for this group change",
+    maxlength: "512",
+    value: existingName ? `Update inventory group ${existingName}` : "",
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const setError = (msg) => {
+    error.textContent = msg;
+    error.hidden = !msg;
+  };
+  const submit = button("Review changes", "primary", () => {
+    const groupName = (existingName || nameInput.value).trim();
+    if (!/^[a-z][a-z0-9-]{0,31}$/.test(groupName)) {
+      setError("Group name must be lowercase letters, numbers, or hyphens starting with a letter.");
+      return;
+    }
+    const next = currentInventoryPolicy(data.workflow || w);
+    if (!existingName && Object.prototype.hasOwnProperty.call(next.groups, groupName)) {
+      setError(`Group "${groupName}" already exists.`);
+      return;
+    }
+    next.groups[groupName] = [...selected].sort();
+    const reason = comment.value.trim() || `${existingName ? "Update" : "Create"} inventory group: ${groupName}`;
+    return proposeInventoryPolicy(
+      next,
+      reason,
+      [el("p", {}, `${existingName ? "Updating" : "Creating"} group `, el("strong", {}, groupName), ` with ${selected.size} verified ${selected.size === 1 ? "member" : "members"}.`)],
+      { errorEl: error, submitBtn: submit },
+    );
+  });
+  showDialog(
+    existingName ? `Edit group ${existingName}` : "Add inventory group",
+    el("p", {}, "Select verified company Google members for this inventory group."),
+    labeledField("inv-group-name", "Group name", nameInput, "Lowercase identifier such as support or operators."),
+    members.length ? search : el("p", { class: "secondary-text" }, "Approve a company access request before adding members."),
+    count,
+    members.length ? list : null,
+    labeledField("inv-group-comment", "Change reason", comment),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
+}
+function inventoryBindingDialog(existingExternalID = "") {
+  const w = data.workflow;
+  const status = w.inventory_status || {};
+  const approvedNodes = status.approved_nodes || [];
+  const snapDevices = status.snapshot_devices || [];
+  const existing = existingExternalID
+    ? (w.inventory_bindings || []).find((b) => b.external_id === existingExternalID)
+    : null;
+
+  const nodeSelect = el(
+    "select",
+    {},
+    ...approvedNodes.map((n) => el("option", { value: n.node_id }, `${n.name} (#${n.node_id})`)),
+  );
+  if (existing && approvedNodes.some((n) => n.node_id === existing.node_id)) {
+    nodeSelect.value = existing.node_id;
+  } else if (approvedNodes.length) {
+    nodeSelect.value = approvedNodes[0].node_id;
+  }
+  const extSelect = el(
+    "select",
+    {},
+    ...snapDevices.map((d) =>
+      el("option", { value: d.external_id }, d.tags?.length ? `${d.external_id} (${d.tags.join(", ")})` : d.external_id),
+    ),
+  );
+  if (existing && snapDevices.some((d) => d.external_id === existing.external_id)) {
+    extSelect.value = existing.external_id;
+  } else if (snapDevices.length) {
+    extSelect.value = snapDevices[0].external_id;
+  }
+  if (existingExternalID) extSelect.disabled = true;
+
+  const nodeFpBox = el("div", { class: "fp-box" }, "");
+  const extFpBox = el("div", { class: "fp-box" }, "");
+  const updateFingerprints = () => {
+    const nodeObj = approvedNodes.find((n) => n.node_id === nodeSelect.value);
+    const extObj = snapDevices.find((d) => d.external_id === extSelect.value);
+    nodeFpBox.textContent = nodeObj ? nodeObj.fingerprint : "No approved node selected";
+    extFpBox.textContent = extObj ? extObj.external_fingerprint : "No snapshot device selected";
+  };
+  nodeSelect.addEventListener("change", updateFingerprints);
+  extSelect.addEventListener("change", updateFingerprints);
+  updateFingerprints();
+
+  const verifiedCheck = el("input", { type: "checkbox" });
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Reason for this device binding",
+    maxlength: "512",
+    value: existingExternalID ? `Update binding for ${existingExternalID}` : "",
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const setError = (msg) => {
+    error.textContent = msg;
+    error.hidden = !msg;
+  };
+  const submit = button("Review changes", "primary", () => {
+    const nodeObj = approvedNodes.find((n) => n.node_id === nodeSelect.value);
+    const extObj = snapDevices.find((d) => d.external_id === extSelect.value);
+    if (!nodeObj || !extObj) {
+      setError("Select both an approved Tailgate node and an external snapshot device.");
+      return;
+    }
+    if (!verifiedCheck.checked) {
+      setError("Confirm that you verified both SHA-256 fingerprints out of band.");
+      return;
+    }
+    const next = currentInventoryPolicy(data.workflow || w);
+    next.bindings[extObj.external_id] = {
+      node_id: nodeObj.node_id,
+      fingerprint: nodeObj.fingerprint,
+      external_fingerprint: extObj.external_fingerprint,
+    };
+    const reason = comment.value.trim() || `Bind ${extObj.external_id} to ${nodeObj.name} (#${nodeObj.node_id})`;
+    return proposeInventoryPolicy(
+      next,
+      reason,
+      [
+        el("p", {}, "Binding external device ", el("strong", {}, extObj.external_id), ` to approved node ${nodeObj.name} (#${nodeObj.node_id}).`),
+        el("p", { class: "secondary-text mono" }, `Node fingerprint: ${nodeObj.fingerprint}`),
+        el("p", { class: "secondary-text mono" }, `External fingerprint: ${extObj.external_fingerprint}`),
+      ],
+      { errorEl: error, submitBtn: submit },
+    );
+  });
+  submit.disabled = !approvedNodes.length || !snapDevices.length;
+  showDialog(
+    existingExternalID ? `Edit binding ${existingExternalID}` : "Bind external device",
+    el("p", {}, "Link an approved Tailgate node to an external inventory device from the latest snapshot. Verify both SHA-256 fingerprints out of band before submitting."),
+    !snapDevices.length ? el("p", { class: "error" }, "No live snapshot devices are available. Resolve snapshot health before creating a binding.") : null,
+    !approvedNodes.length ? el("p", { class: "error" }, "Approve at least one Tailgate device before creating a binding.") : null,
+    labeledField("inv-bind-node", "Approved Tailgate node", nodeSelect),
+    el("div", { class: "secondary-text" }, "Approved node receipt SHA-256 fingerprint"),
+    nodeFpBox,
+    labeledField("inv-bind-external", "External inventory device", extSelect),
+    el("div", { class: "secondary-text" }, "Snapshot external SHA-256 fingerprint"),
+    extFpBox,
+    el("label", { class: "checkbox-row" }, verifiedCheck, el("span", {}, "I verified both SHA-256 fingerprints out of band")),
+    labeledField("inv-bind-comment", "Change reason", comment),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
+}
+function inventoryRemoveDialog(title, description, buildNextPolicy, defaultComment) {
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Reason for removal",
+    maxlength: "512",
+    value: defaultComment,
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const setError = (msg) => {
+    error.textContent = msg;
+    error.hidden = !msg;
+  };
+  const submit = button("Review removal", "danger", () => {
+    const res = buildNextPolicy(currentInventoryPolicy(data.workflow));
+    if (res.error) {
+      setError(res.error);
+      return;
+    }
+    return proposeInventoryPolicy(
+      res.policy,
+      comment.value.trim() || defaultComment,
+      [el("p", {}, description)],
+      { errorEl: error, submitBtn: submit },
+    );
+  });
+  showDialog(
+    title,
+    el("p", {}, description),
+    labeledField("inv-remove-comment", "Change reason", comment),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
+}
+function inventoryAccessCard(w) {
+  const status = w.inventory_status;
+  const configured = Boolean(status?.configured || w.inventory_rules?.length || w.inventory_unavailable);
+  if (!configured) return null;
+
+  const canWrite = Boolean(w.writes && !w.blocked && status?.configured);
+  const rules = w.inventory_rules || [];
+  const groupsMap = w.inventory_groups || {};
+  const groupNames = Object.keys(groupsMap).sort();
+  const bindings = w.inventory_bindings || status?.bindings || [];
+  const labels = w.inventory_labels || {};
+  const memberEmails = new Map(verifiedCompanyMembers(w).map((m) => [m.subject, m.email]));
+  for (const r of w.requests || []) {
+    if (r.subject && !memberEmails.has(r.subject)) memberEmails.set(r.subject, r.email);
+  }
+
+  const cardEl = el("section", { class: "card inventory-card", id: "inventory-access" });
+  const primaryActionBtn = canWrite
+    ? button(
+        inventoryTab === "groups" ? "Add group" : inventoryTab === "bindings" ? "Bind device" : "Add rule",
+        "primary",
+        () => {
+          if (inventoryTab === "groups") inventoryGroupDialog("");
+          else if (inventoryTab === "bindings") inventoryBindingDialog("");
+          else inventoryRuleDialog(-1);
+        },
+        { "data-focus-key": "inventory-primary-action" },
+      )
+    : null;
+  const syncBtn = canWrite
+    ? button(
+        "Sync now",
+        "secondary",
+        () => workflowAction("inventory-sync", {}, { submitBtn: syncBtn }),
+        { "data-focus-key": "inventory-sync-now" },
+      )
+    : null;
+
+  cardEl.append(
+    el(
+      "div",
+      { class: "inventory-card-head" },
+      el("h2", {}, "Inventory access"),
+      canWrite ? el("div", { class: "inventory-card-actions" }, syncBtn, primaryActionBtn) : null,
+    ),
+  );
+
+  // Sync Health Strip
+  const lastError = status?.last_error || null;
+  const mismatchedBindings = bindings.filter((b) => b.status && b.status !== "matched");
+  const isDegraded = Boolean(w.inventory_unavailable || lastError || (status && !status.guard_ready));
+
+  const snapAgeText = status?.generated_at
+    ? `Updated ${formatAgeShort(status.generated_at)}${status.max_age_seconds ? ` (max age ${formatDurationShort(status.max_age_seconds)})` : ""}`
+    : "Snapshot unavailable";
+  const snapBadge = w.inventory_unavailable
+    ? el("span", { class: "badge pending" }, lastError?.category === "expired" ? "Expired" : lastError?.category === "conflict" ? "Conflict" : lastError?.category === "rollback" ? "Rollback" : "Unavailable")
+    : el("span", { class: "badge green" }, "Fresh");
+
+  const guardReady = status ? Boolean(status.guard_ready) : !w.inventory_unavailable;
+  const guardText = guardReady
+    ? `Guard active${status?.guard_heartbeat_at ? ` (${formatAgeShort(status.guard_heartbeat_at)})` : ""}`
+    : "Guard heartbeat missing or stale";
+  const guardBadge = guardReady
+    ? el("span", { class: "badge green" }, "Healthy")
+    : el("span", { class: "badge pending" }, "Unready");
+
+  let leaseText = "No active lease";
+  if (status?.expires_at) {
+    const remSec = (Date.parse(status.expires_at) - Date.now()) / 1000;
+    leaseText = Number.isFinite(remSec) && remSec > 0 ? `Expires in ${formatDurationShort(remSec)}` : "Expired";
+  }
+
+  cardEl.append(
+    el(
+      "div",
+      { class: "inventory-health-strip" + (isDegraded ? " degraded" : "") },
+      el("div", { class: "inventory-health-item" }, el("span", { class: "inventory-health-label" }, "Snapshot:"), el("span", {}, snapAgeText), snapBadge),
+      el("span", { class: "inventory-health-sep", "aria-hidden": "true" }, "|"),
+      el("div", { class: "inventory-health-item" }, el("span", { class: "inventory-health-label" }, "Guard heartbeat:"), el("span", {}, guardText), guardBadge),
+      el("span", { class: "inventory-health-sep", "aria-hidden": "true" }, "|"),
+      el("div", { class: "inventory-health-item" }, el("span", { class: "inventory-health-label" }, "Lease:"), el("span", {}, leaseText)),
+    ),
+  );
+
+  // Diagnostic Alert for exact error cause & affected bindings
+  if (lastError || w.inventory_unavailable || mismatchedBindings.length) {
+    const diag = el("div", { class: "inventory-diagnostics", role: "alert" });
+    if (lastError) {
+      diag.append(el("p", {}, el("strong", {}, inventoryErrorLabel(lastError.category) + ": "), lastError.message));
+    } else if (w.inventory_unavailable) {
+      diag.append(el("p", {}, el("strong", {}, "Snapshot unavailable: "), "The inventory snapshot is unavailable or expired."));
+    }
+    if (mismatchedBindings.length) {
+      diag.append(
+        el("p", {}, el("strong", {}, `${mismatchedBindings.length} affected ${mismatchedBindings.length === 1 ? "binding" : "bindings"}:`)),
+        el(
+          "ul",
+          {},
+          ...mismatchedBindings.map((b) =>
+            el("li", {}, `${b.external_id} → ${b.node_name || "device"} (#${b.node_id}): ${b.detail || bindingStatusMeta(b.status).label}`),
+          ),
+        ),
+      );
+    }
+    cardEl.append(diag);
+  }
+
+  // 3-Tab Bar
+  const panelContainer = el("div", { class: "inventory-panel" });
+  const renderTabPanel = () => {
+    if (primaryActionBtn) {
+      primaryActionBtn.textContent =
+        inventoryTab === "groups" ? "Add group" : inventoryTab === "bindings" ? "Bind device" : "Add rule";
+    }
+    if (inventoryTab === "rules") {
+      if (!rules.length) {
+        panelContainer.replaceChildren(el("p", { class: "inventory-empty" }, "No inventory rules configured."));
+        return;
+      }
+      const rows = rules.map((rule, idx) => {
+        const audience = (w.inherited_access || []).find(
+          (a) =>
+            a.rule?.group === rule.group &&
+            a.rule?.tag === rule.tag &&
+            JSON.stringify(a.rule?.ports || []) === JSON.stringify(rule.ports || []),
+        );
+        const uCount = audience?.users?.length || 0;
+        const dCount = audience?.destinations?.length || 0;
+        const reachText = `${uCount} ${uCount === 1 ? "user" : "users"} → ${dCount} ${dCount === 1 ? "device" : "devices"}`;
+        const humanLabel = labels[rule.tag];
+        const portsCell = rule.ports.includes("*")
+          ? el("span", {}, "Full network access")
+          : el("span", { class: "port-chip" }, rule.ports.join(", "));
+        return el(
+          "tr",
+          {},
+          el("td", {}, el("strong", {}, rule.group)),
+          el(
+            "td",
+            {},
+            humanLabel ? el("div", {}, humanLabel) : null,
+            el("div", { class: "mono secondary-text" }, rule.tag),
+          ),
+          el("td", {}, portsCell),
+          el("td", { class: "secondary-text" }, reachText),
+          canWrite
+            ? el(
+                "td",
+                { class: "inventory-actions-col" },
+                el(
+                  "div",
+                  { class: "inventory-row-actions" },
+                  button("Edit", "secondary inventory-edit-btn", () => inventoryRuleDialog(idx), { "data-focus-key": `inv-rule-edit:${idx}` }),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      class: "inventory-remove-btn",
+                      "data-focus-key": `inv-rule-remove:${idx}`,
+                      onclick: () =>
+                        inventoryRemoveDialog(
+                          "Remove inventory rule",
+                          `Remove rule granting ${rule.group} access to ${rule.tag}?`,
+                          (next) => {
+                            next.rules.splice(idx, 1);
+                            return { policy: next };
+                          },
+                          `Remove inventory rule: ${rule.group} → ${rule.tag}`,
+                        ),
+                    },
+                    "Remove",
+                  ),
+                ),
+              )
+            : null,
+        );
+      });
+      panelContainer.replaceChildren(
+        el(
+          "div",
+          { class: "table-scroll" },
+          el(
+            "table",
+            {},
+            el(
+              "thead",
+              {},
+              el(
+                "tr",
+                {},
+                el("th", { scope: "col" }, "Group"),
+                el("th", { scope: "col" }, "Inventory tag"),
+                el("th", { scope: "col" }, "Allowed ports"),
+                el("th", { scope: "col" }, "Active reach"),
+                canWrite ? el("th", { scope: "col", class: "inventory-actions-col" }, "Actions") : null,
+              ),
+            ),
+            el("tbody", {}, ...rows),
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (inventoryTab === "groups") {
+      if (!groupNames.length) {
+        panelContainer.replaceChildren(el("p", { class: "inventory-empty" }, "No inventory groups configured."));
+        return;
+      }
+      const rows = groupNames.map((name) => {
+        const subjects = groupsMap[name] || [];
+        const emails = subjects.map((s) => memberEmails.get(s) || s);
+        const ruleCount = rules.filter((r) => r.group === name).length;
+        return el(
+          "tr",
+          {},
+          el("td", {}, el("strong", {}, name)),
+          el(
+            "td",
+            {},
+            el("div", {}, emails.length ? emails.join(", ") : "No members"),
+            el("div", { class: "secondary-text" }, `${subjects.length} ${subjects.length === 1 ? "member" : "members"}`),
+          ),
+          el("td", { class: "secondary-text" }, `${ruleCount} ${ruleCount === 1 ? "rule" : "rules"}`),
+          canWrite
+            ? el(
+                "td",
+                { class: "inventory-actions-col" },
+                el(
+                  "div",
+                  { class: "inventory-row-actions" },
+                  button("Edit", "secondary inventory-edit-btn", () => inventoryGroupDialog(name), { "data-focus-key": `inv-group-edit:${name}` }),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      class: "inventory-remove-btn",
+                      "data-focus-key": `inv-group-remove:${name}`,
+                      onclick: () =>
+                        inventoryRemoveDialog(
+                          `Remove group ${name}`,
+                          `Remove inventory group ${name}?`,
+                          (next) => {
+                            const refs = next.rules.filter((r) => r.group === name);
+                            if (refs.length) {
+                              return { error: `Remove ${refs.length} rule(s) referencing "${name}" before deleting this group.` };
+                            }
+                            delete next.groups[name];
+                            return { policy: next };
+                          },
+                          `Remove inventory group: ${name}`,
+                        ),
+                    },
+                    "Remove",
+                  ),
+                ),
+              )
+            : null,
+        );
+      });
+      panelContainer.replaceChildren(
+        el(
+          "div",
+          { class: "table-scroll" },
+          el(
+            "table",
+            {},
+            el(
+              "thead",
+              {},
+              el(
+                "tr",
+                {},
+                el("th", { scope: "col" }, "Group"),
+                el("th", { scope: "col" }, "Members"),
+                el("th", { scope: "col" }, "Rules"),
+                canWrite ? el("th", { scope: "col", class: "inventory-actions-col" }, "Actions") : null,
+              ),
+            ),
+            el("tbody", {}, ...rows),
+          ),
+        ),
+      );
+      return;
+    }
+
+    // Bindings tab
+    if (!bindings.length) {
+      panelContainer.replaceChildren(el("p", { class: "inventory-empty" }, "No device bindings configured."));
+      return;
+    }
+    const rows = bindings.map((b) => {
+      const meta = bindingStatusMeta(b.status);
+      return el(
+        "tr",
+        {},
+        el(
+          "td",
+          {},
+          el("strong", {}, b.external_id),
+          el("div", { class: "mono secondary-text", title: b.external_fingerprint }, shortFingerprint(b.external_fingerprint)),
+        ),
+        el(
+          "td",
+          {},
+          el("div", {}, `${b.node_name || "device"} (#${b.node_id})`),
+          el("div", { class: "mono secondary-text", title: b.fingerprint }, shortFingerprint(b.fingerprint)),
+        ),
+        el("td", {}, b.tags?.length ? el("span", { class: "port-chip" }, b.tags.join(", ")) : el("span", { class: "secondary-text" }, "—")),
+        el(
+          "td",
+          {},
+          el("span", { class: meta.cls }, meta.label),
+          b.detail ? el("div", { class: "secondary-text" }, b.detail) : null,
+        ),
+        canWrite
+          ? el(
+              "td",
+              { class: "inventory-actions-col" },
+              el(
+                "div",
+                { class: "inventory-row-actions" },
+                button("Edit", "secondary inventory-edit-btn", () => inventoryBindingDialog(b.external_id), { "data-focus-key": `inv-bind-edit:${b.external_id}` }),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "inventory-remove-btn",
+                    "data-focus-key": `inv-bind-remove:${b.external_id}`,
+                    onclick: () =>
+                      inventoryRemoveDialog(
+                        `Remove binding ${b.external_id}`,
+                        `Unbind external device ${b.external_id} from ${b.node_name || "device"} (#${b.node_id})?`,
+                        (next) => {
+                          delete next.bindings[b.external_id];
+                          return { policy: next };
+                        },
+                        `Remove device binding: ${b.external_id}`,
+                      ),
+                  },
+                  "Remove",
+                ),
+              ),
+            )
+          : null,
+      );
+    });
+    panelContainer.replaceChildren(
+      el(
+        "div",
+        { class: "table-scroll" },
+        el(
+          "table",
+          {},
+          el(
+            "thead",
+            {},
+            el(
+              "tr",
+              {},
+              el("th", { scope: "col" }, "External device"),
+              el("th", { scope: "col" }, "Approved node"),
+              el("th", { scope: "col" }, "Tags"),
+              el("th", { scope: "col" }, "Status"),
+              canWrite ? el("th", { scope: "col", class: "inventory-actions-col" }, "Actions") : null,
+            ),
+          ),
+          el("tbody", {}, ...rows),
+        ),
+      ),
+    );
+  };
+
+  const tabDefs = [
+    { id: "rules", label: `Rules (${rules.length})` },
+    { id: "groups", label: `Groups (${groupNames.length})` },
+    { id: "bindings", label: `Device bindings (${bindings.length})` },
+  ];
+  const tabButtons = tabDefs.map((t) =>
+    el(
+      "button",
+      {
+        type: "button",
+        role: "tab",
+        class: "inventory-tab",
+        "data-tab": t.id,
+        "aria-selected": inventoryTab === t.id ? "true" : "false",
+        onclick: () => {
+          inventoryTab = t.id;
+          for (const btn of tabButtons) {
+            btn.setAttribute("aria-selected", btn.getAttribute("data-tab") === inventoryTab ? "true" : "false");
+          }
+          renderTabPanel();
+        },
+      },
+      t.label,
+    ),
+  );
+  cardEl.append(
+    el("div", { class: "inventory-tabs", role: "tablist", "aria-label": "Inventory access sections" }, ...tabButtons),
+    panelContainer,
+    el("p", { class: "inventory-footer-note" }, "Changes create a pending proposal and apply immediately after approval without restarting the console."),
+  );
+  renderTabPanel();
+  return cardEl;
+}
 function approvals() {
   const w = data.workflow;
   const section = el("section", {}, heading("Access approvals", "Approve devices, select team members and grant exact services. Revision " + w.revision,
@@ -2343,13 +3205,8 @@ function approvals() {
             : "Open Propose changes to recreate and review a fresh plan before restoring access."))),
       blockedActions.length ? el("div", {class: "blocked-actions"}, ...blockedActions) : null));
   }
-  if (w.inventory_unavailable) section.append(el("p", {class: "notice"}, "The inventory snapshot is unavailable or expired."));
-  if (w.inventory_rules?.length) {
-    const rules = w.inventory_rules.map(rule => el("p", {},
-      el("strong", {}, rule.group), " → ", w.inventory_labels?.[rule.tag] || rule.tag,
-      " · ", rule.ports.includes("*") ? "Full network access" : rule.ports.join(", ")));
-    section.append(card("Configured inventory access", ...rules));
-  }
+  const invCard = inventoryAccessCard(w);
+  if (invCard) section.append(invCard);
   const company = w.requests || [];
   const reviewed = company.filter(r => r.status !== "pending").slice().reverse();
   const companyCard = card("Company access requests", el("p", {}, "Review new users before they begin device setup."),
@@ -2467,18 +3324,21 @@ function approvals() {
     }, { "data-focus-key": `approval-device-revoke:${n.id}` }) : null))));
   const deviceNames = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
   section.append(card("Pending proposals", ...(w.proposals || []).filter(p => p.status === "pending").map(p => el("div", {class:"card"},
-    el("p", {}, p.comment || "Access change"), el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
-    el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
-    sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
+    el("p", {}, p.comment || (p.inventory_policy ? "Inventory access policy change" : "Access change")),
+    el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
+    el("pre", {class:"code"}, JSON.stringify(p.inventory_policy || p.plan, null, 2)),
+    p.inventory_policy ? null : sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
     w.writes && !w.blocked ? button("Review and approve", "primary", () => {
       const error = el("div", {class: "modal-error", role: "alert"});
       error.hidden = true;
       const approve = button("Approve and apply", "primary", () =>
         workflowAction("approve", {id: p.id}, {errorEl: error, submitBtn: approve}));
-      showDialog("Approve complete access plan",
-        el("p", {}, "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."),
-        el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
-        sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
+      showDialog(p.inventory_policy ? "Approve inventory access policy" : "Approve complete access plan",
+        el("p", {}, p.inventory_policy
+          ? "Approval commits this inventory policy to the approval ledger and syncs Headscale grants immediately without restarting the console."
+          : "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."),
+        el("pre", {class:"code"}, JSON.stringify(p.inventory_policy || p.plan, null, 2)),
+        p.inventory_policy ? null : sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
         error,
         el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), approve));
     }, { "data-focus-key": `proposal-approve:${p.id}` }) : null,
@@ -2583,7 +3443,19 @@ function manageService(service) {
   updateCount();
   review.disabled = !candidates.length;
   showDialog("Access to "+service.name, el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
-    el("p", {}, "Select people for direct access. Group access is managed by the inventory rules."), ...inheritanceDetails(service), search, count, list, noMatches,
+    el("p", {}, "Select people for direct access. Group access is managed by ",
+      el("a", {
+        href: "#access",
+        class: "inline-link",
+        onclick: (e) => {
+          e.preventDefault();
+          modal.close();
+          location.hash = "#access";
+          render();
+          document.querySelector("#inventory-access")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        },
+      }, "Inventory access rules"),
+      "."), ...inheritanceDetails(service), search, count, list, noMatches,
     !candidates.length ? el("p", {}, "Approve a company member before assigning service access.") : null, error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), review));
 }

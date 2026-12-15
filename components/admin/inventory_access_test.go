@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -165,5 +166,319 @@ func TestRestoredEmptyLedgerCannotAttestInstalledGrants(t *testing.T) {
 	_ = verifier.withdrawFromLedger(context.Background(), f.ledgerPath)
 	if err := json.Unmarshal([]byte(f.policy), &policy); err != nil || len(policy.Grants) != 0 {
 		t.Fatal("unverified installed access survived emergency withdrawal")
+	}
+}
+
+func TestInventoryPolicyProposeApproveAndSync(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-console.json")
+	externalFP := digest("kiosk-17-hw")
+	seed := &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 900,
+		Groups:        map[string][]string{"seedgroup": {"subject-1"}},
+		Bindings:      map[string]inventoryBinding{},
+		Rules:         []inventoryAccessRule{},
+	}
+	if err := seed.validate(); err != nil {
+		t.Fatal(err)
+	}
+	w.inventoryAccess = seed
+
+	snap := inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Labels:     map[string]string{"folder:west": "West office"},
+		Identities: map[string]string{"kiosk-17": externalFP},
+		Devices:    map[string][]string{"kiosk-17": {"folder:west"}},
+	}
+	writeSnap := func(s inventorySnapshot) {
+		t.Helper()
+		b, _ := json.Marshal(s)
+		if err := os.WriteFile(snapPath, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSnap(snap)
+
+	// Before any console proposal, GET /api/workflow falls back to workflow.json seed values.
+	getWorkflow := func() (workflowView, string) {
+		t.Helper()
+		res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+		if res.Code != 200 {
+			t.Fatalf("GET /api/workflow failed: %d %s", res.Code, res.Body.String())
+		}
+		var v workflowView
+		if err := json.Unmarshal(res.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		return v, res.Body.String()
+	}
+
+	view, rawJSON := getWorkflow()
+	if view.InventoryStatus == nil || !view.InventoryStatus.Configured || view.InventoryStatus.Source != "config" {
+		t.Fatalf("expected config source, got %+v", view.InventoryStatus)
+	}
+	if len(view.InventoryGroups["seedgroup"]) != 1 || view.InventoryGroups["seedgroup"][0] != "subject-1" {
+		t.Fatalf("expected seedgroup fallback, got %+v", view.InventoryGroups)
+	}
+	// Ensure raw machine keys are never exposed.
+	if bytes.Contains([]byte(rawJSON), []byte("mkey:")) {
+		t.Fatal("raw machine key leaked in /api/workflow response")
+	}
+
+	// Propose a new group, device binding, and tag rule via /api/workflow/inventory-propose.
+	proposed := inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-17": {
+				Node:                "2",
+				Fingerprint:         w.state.Receipts["2"].Fingerprint,
+				ExternalFingerprint: externalFP,
+			},
+		},
+		Rules: []inventoryAccessRule{
+			{Group: "support", Tag: "folder:west", Ports: []string{"tcp:443", "tcp:22"}},
+		},
+	}
+	proposeBody, _ := json.Marshal(map[string]any{
+		"revision":         view.Revision,
+		"inventory":        view.Inventory,
+		"inventory_policy": proposed,
+		"comment":          "Grant support team SSH and HTTPS to West office",
+	})
+	res := call(f.a, "POST", "/api/workflow/inventory-propose", string(proposeBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 200 {
+		t.Fatalf("inventory-propose failed: %d %s", res.Code, res.Body.String())
+	}
+	var propResp struct {
+		OK         bool   `json:"ok"`
+		ProposalID string `json:"proposal_id"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &propResp); err != nil || propResp.ProposalID == "" {
+		t.Fatalf("unexpected propose response: %s", res.Body.String())
+	}
+
+	// Approve the proposal without restarting; active session f.cookie stays valid.
+	approveBody, _ := json.Marshal(map[string]string{"id": propResp.ProposalID})
+	res = call(f.a, "POST", "/api/workflow/approve", string(approveBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 200 {
+		t.Fatalf("approve inventory proposal failed: %d %s", res.Code, res.Body.String())
+	}
+
+	// Verify Headscale policy immediately contains the derived grant.
+	var livePolicy compiledPolicy
+	if err := json.Unmarshal([]byte(f.policy), &livePolicy); err != nil {
+		t.Fatal(err)
+	}
+	lastGrant := livePolicy.Grants[len(livePolicy.Grants)-1]
+	if len(lastGrant.Src) != 1 || lastGrant.Src[0] != w.state.Receipts["1"].Tag ||
+		len(lastGrant.Dst) != 1 || lastGrant.Dst[0] != w.state.Receipts["2"].Tag ||
+		len(lastGrant.IP) != 2 || lastGrant.IP[0] != "tcp:22" || lastGrant.IP[1] != "tcp:443" {
+		t.Fatalf("unexpected derived grant after approve: %+v", lastGrant)
+	}
+
+	// Verify approvals.json persisted inventory_policy and GET /api/workflow reports ledger source.
+	var persisted workflowState
+	if ok, err := w.store.read(&persisted); err != nil || !ok || persisted.InventoryPolicy == nil || len(persisted.InventoryPolicy.Rules) != 1 {
+		t.Fatalf("expected persisted inventory_policy in approvals.json, got %+v", persisted.InventoryPolicy)
+	}
+	view, _ = getWorkflow()
+	if view.InventoryStatus.Source != "ledger" || !view.InventoryStatus.GuardReady || view.InventoryStatus.ExpiresAt == "" {
+		t.Fatalf("unexpected inventory status after approve: %+v", view.InventoryStatus)
+	}
+	if len(view.InventoryBindings) != 1 || view.InventoryBindings[0].Status != "matched" {
+		t.Fatalf("expected matched binding diagnostic, got %+v", view.InventoryBindings)
+	}
+
+	// Verify /api/workflow/inventory-sync works after snapshot update.
+	time.Sleep(2 * time.Millisecond)
+	snap.Generated = time.Now().UTC()
+	snap.Devices["kiosk-17"] = []string{"folder:east"}
+	writeSnap(snap)
+	res = call(f.a, "POST", "/api/workflow/inventory-sync", `{}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 200 {
+		t.Fatalf("inventory-sync failed: %d %s", res.Code, res.Body.String())
+	}
+	if len(w.state.InventoryGrants) != 0 {
+		t.Fatalf("expected grants withdrawn after tag change and sync, got %+v", w.state.InventoryGrants)
+	}
+	if w.inventoryLastError != nil {
+		t.Fatalf("expected no inventory error after valid sync, got %+v", w.inventoryLastError)
+	}
+}
+
+func TestInventoryPolicyValidationAndDiagnostics(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-diag.json")
+	externalFP := digest("device-diag-hw")
+	w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 300,
+		Groups:        map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: externalFP},
+		},
+		Rules: []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+	}
+	snap := inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Identities: map[string]string{"kiosk-1": externalFP},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}},
+	}
+	writeSnap := func(s inventorySnapshot) {
+		b, _ := json.Marshal(s)
+		if err := os.WriteFile(snapPath, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSnap(snap)
+
+	res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	var view workflowView
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+
+	postPropose := func(p inventoryPolicy, rev uint64, inv string) int {
+		body, _ := json.Marshal(map[string]any{
+			"revision":         rev,
+			"inventory":        inv,
+			"inventory_policy": p,
+			"comment":          "test",
+		})
+		r := call(f.a, "POST", "/api/workflow/inventory-propose", string(body), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+		return r.Code
+	}
+
+	// 1. Reject unverified Google subject
+	if code := postPropose(inventoryPolicy{
+		Groups: map[string][]string{"support": {"unverified-subject"}},
+	}, view.Revision, view.Inventory); code != 409 {
+		t.Fatalf("expected 409 for unverified subject, got %d", code)
+	}
+
+	// 2. Reject mismatched node receipt fingerprint
+	if code := postPropose(inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "2", Fingerprint: digest("wrong-node"), ExternalFingerprint: externalFP},
+		},
+	}, view.Revision, view.Inventory); code != 409 {
+		t.Fatalf("expected 409 for mismatched node fingerprint, got %d", code)
+	}
+
+	// 3. Reject mismatched live snapshot external fingerprint
+	if code := postPropose(inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: digest("wrong-ext")},
+		},
+	}, view.Revision, view.Inventory); code != 409 {
+		t.Fatalf("expected 409 for mismatched external fingerprint, got %d", code)
+	}
+
+	// 4. Reject rule with undefined group or invalid port
+	if code := postPropose(inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+		Rules:  []inventoryAccessRule{{Group: "missing", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+	}, view.Revision, view.Inventory); code != 409 {
+		t.Fatalf("expected 409 for undefined group, got %d", code)
+	}
+	if code := postPropose(inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+		Rules:  []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"*", "tcp:22"}}},
+	}, view.Revision, view.Inventory); code != 409 {
+		t.Fatalf("expected 409 for wildcard mixed with port, got %d", code)
+	}
+
+	// 5. Reject stale revision
+	if code := postPropose(inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+	}, view.Revision+1, view.Inventory); code != 409 {
+		t.Fatalf("expected 409 for stale revision, got %d", code)
+	}
+
+	// 6. Diagnostics: external fingerprint mismatch
+	snap.Identities["kiosk-1"] = digest("rotated-hardware")
+	writeSnap(snap)
+	res = call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+	if len(view.InventoryBindings) != 1 || view.InventoryBindings[0].Status != "external_mismatch" {
+		t.Fatalf("expected external_mismatch diagnostic, got %+v", view.InventoryBindings)
+	}
+
+	// 7. Diagnostics: expired snapshot
+	snap.Generated = time.Now().UTC().Add(-time.Hour)
+	writeSnap(snap)
+	res = call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+	if view.InventoryStatus.LastError == nil || view.InventoryStatus.LastError.Category != "expired" {
+		t.Fatalf("expected expired error category, got %+v", view.InventoryStatus.LastError)
+	}
+
+	// 8. Diagnostics: missing guard heartbeat
+	_ = os.Remove(w.guardHeartbeat)
+	snap.Generated = time.Now().UTC()
+	snap.Identities["kiosk-1"] = externalFP
+	writeSnap(snap)
+	res = call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+	if view.InventoryStatus.GuardReady || view.InventoryStatus.LastError == nil || view.InventoryStatus.LastError.Category != "guard_unready" {
+		t.Fatalf("expected guard_unready diagnostic, got %+v", view.InventoryStatus)
+	}
+}
+
+func TestInventoryPolicyLedgerCapacityLimit(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-cap.json")
+	w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 300,
+	}
+	b, _ := json.Marshal(inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Identities: map[string]string{},
+		Devices:    map[string][]string{},
+	})
+	if err := os.WriteFile(snapPath, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Fill existing audit entries close to the 2 MiB ledger cap so an inventory proposal exceeds maxResponse-4096.
+	bigDetail := string(bytes.Repeat([]byte("x"), 4000))
+	w.mu.Lock()
+	for len(w.state.Audit) < 510 {
+		w.state.Audit = append(w.state.Audit, workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: "test", Action: "pad", Detail: bigDetail})
+	}
+	w.mu.Unlock()
+
+	res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	var view workflowView
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+
+	body, _ := json.Marshal(map[string]any{
+		"revision":  view.Revision,
+		"inventory": view.Inventory,
+		"inventory_policy": inventoryPolicy{
+			Groups: map[string][]string{"support": {"subject-1"}},
+			Rules:  []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+		},
+		"comment": "capacity test",
+	})
+	res = call(f.a, "POST", "/api/workflow/inventory-propose", string(body), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 when exceeding ledger capacity, got %d %s", res.Code, res.Body.String())
 	}
 }

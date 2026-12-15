@@ -302,7 +302,7 @@ An exporter publishes this format with its actual UTC collection time. Place the
 }
 ```
 
-The normal approval monitor checks the snapshot every 30 seconds. Membership and binding changes in private configuration take effect after the administrator service reloads its configuration on restart. Expiry, an unreadable snapshot, deletion, or a fingerprint mismatch withdraws the affected inventory-derived grants. The controller checks and reads back policy updates through its existing single-writer workflow. Removing this configuration withdraws its saved grants on reconciliation. A stopped controller cannot push revocations.
+The normal approval monitor checks the snapshot every 30 seconds. Administrators with `--allow-access-changes` can also add, edit, and remove inventory groups, device bindings, and tag rules directly from the Inventory access card on `#access` through reviewed approval proposals without restarting `tailgate-admin` or dropping active sessions. When a console-approved policy is saved in `approvals.json` (`inventory_policy`), it takes precedence over the seed groups, bindings, and rules in `workflow.json`, while `snapshot`, `max_age_seconds`, and `publisher_uid` remain host-managed in private `workflow.json`. Expiry, an unreadable snapshot, deletion, or a fingerprint mismatch withdraws the affected inventory-derived grants and surfaces diagnostics in `#access`. The controller checks and reads back policy updates through its existing single-writer workflow. Removing this configuration withdraws its saved grants on reconciliation. A stopped controller cannot push revocations.
 
 ### Independent inventory expiry
 
