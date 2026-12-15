@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -29,6 +31,25 @@ type inventoryAccessConfig struct {
 		Fingerprint         string `json:"fingerprint"`
 	} `json:"bindings"`
 	Rules []inventoryAccessRule `json:"rules"`
+
+	cacheMu     sync.RWMutex
+	cache       *cachedInventorySnapshot
+	cacheParses atomic.Int64
+}
+
+type inventoryFileKey struct {
+	path    string
+	dev     uint64
+	ino     uint64
+	size    int64
+	modSec  int64
+	modNsec int64
+}
+
+type cachedInventorySnapshot struct {
+	key      inventoryFileKey
+	snapshot inventorySnapshot
+	digest   string
 }
 
 type inventoryAccessRule struct {
@@ -92,31 +113,68 @@ type inventorySnapshot struct {
 }
 
 func (c *inventoryAccessConfig) load(now time.Time) (inventorySnapshot, error) {
+	data, _, err := c.loadCached(now)
+	return data, err
+}
+
+func (c *inventoryAccessConfig) loadCached(now time.Time) (inventorySnapshot, string, error) {
 	var data inventorySnapshot
 	f, err := os.OpenFile(c.Snapshot, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return data, err
+		return data, "", err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return data, err
+		return data, "", err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	publisher := ok && c.PublisherUID != nil && stat.Uid == *c.PublisherUID && info.Mode().IsRegular() && info.Mode().Perm()&0027 == 0
 	if !publisher && !trustedWorkloadConfig(info) {
-		return data, errors.New("untrusted inventory snapshot")
+		return data, "", errors.New("untrusted inventory snapshot")
+	}
+	var key inventoryFileKey
+	if ok {
+		mod := info.ModTime()
+		key = inventoryFileKey{
+			path:    c.Snapshot,
+			dev:     uint64(stat.Dev),
+			ino:     uint64(stat.Ino),
+			size:    info.Size(),
+			modSec:  mod.Unix(),
+			modNsec: int64(mod.Nanosecond()),
+		}
+		c.cacheMu.RLock()
+		cached := c.cache
+		c.cacheMu.RUnlock()
+		if cached != nil && cached.key == key {
+			if cached.snapshot.Generated.After(now) || now.Sub(cached.snapshot.Generated) > time.Duration(c.MaxAgeSeconds)*time.Second {
+				return data, "", errors.New("invalid or expired inventory snapshot")
+			}
+			return cached.snapshot, cached.digest, nil
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxResponse+1))
 	if err != nil || len(raw) > maxResponse || uniqueJSON(raw) != nil {
-		return data, errors.New("invalid inventory snapshot")
+		return data, "", errors.New("invalid inventory snapshot")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&data); err != nil || data.Version != 1 || data.Devices == nil || data.Generated.After(now) || now.Sub(data.Generated) > time.Duration(c.MaxAgeSeconds)*time.Second {
-		return data, errors.New("invalid or expired inventory snapshot")
+		return data, "", errors.New("invalid or expired inventory snapshot")
 	}
-	return data, nil
+	hash := digest(data)
+	c.cacheParses.Add(1)
+	if ok {
+		c.cacheMu.Lock()
+		c.cache = &cachedInventorySnapshot{
+			key:      key,
+			snapshot: data,
+			digest:   hash,
+		}
+		c.cacheMu.Unlock()
+	}
+	return data, hash, nil
 }
 
 func (w *workflow) inventoryGrants(data inventorySnapshot) ([]compiledGrant, []inventoryAccessRule) {
@@ -185,10 +243,9 @@ func (a *app) syncInventoryAccess(ctx context.Context) error {
 	var origins []inventoryAccessRule
 	updated := false
 	if c := w.inventoryAccess; c != nil && w.guardReady(time.Now()) {
-		data, err := c.load(time.Now())
+		data, hash, err := c.loadCached(time.Now())
 		if err == nil {
 			prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-			hash := digest(data)
 			if data.Generated.Before(prior) || (data.Generated.Equal(prior) && hash != w.state.InventoryDigest) {
 				if data.Generated.Equal(prior) && w.state.InventoryDigest != "conflict" {
 					// Neither version can reauthorize the device until a newer source read.
@@ -313,16 +370,30 @@ type inventoryAudience struct {
 	Destinations []string            `json:"destinations"`
 }
 
-func (a *app) inventoryAudience(ctx context.Context) ([]inventoryAudience, bool) {
-	w := a.workflow
+type parsedLivePolicy struct {
+	ok   bool
+	hash string
+	live compiledPolicy
+}
+
+func parseLivePolicy(raw string) parsedLivePolicy {
+	hash, err := canonicalPolicy(raw)
+	if err != nil {
+		return parsedLivePolicy{}
+	}
+	var live compiledPolicy
+	if json.Unmarshal([]byte(raw), &live) != nil {
+		return parsedLivePolicy{}
+	}
+	return parsedLivePolicy{ok: true, hash: hash, live: live}
+}
+
+func (w *workflow) inventoryAudience(policy parsedLivePolicy) ([]inventoryAudience, bool) {
 	if len(w.state.InventoryGrants) == 0 {
 		return nil, w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
 	}
-	raw, err := a.currentPolicy(ctx)
-	hash, hashErr := canonicalPolicy(raw)
-	var live compiledPolicy
 	base := len(w.state.Plan.Grants) + len(w.state.Plan.Transport)
-	if err != nil || hashErr != nil || hash != w.state.PolicyHash || json.Unmarshal([]byte(raw), &live) != nil || base > len(live.Grants) {
+	if !policy.ok || policy.hash != w.state.PolicyHash || base > len(policy.live.Grants) {
 		return nil, true
 	}
 	includes := func(all, subset []string) bool {
@@ -334,7 +405,7 @@ func (a *app) inventoryAudience(ctx context.Context) ([]inventoryAudience, bool)
 		return true
 	}
 	var out []inventoryAudience
-	for _, g := range live.Grants[base:] {
+	for _, g := range policy.live.Grants[base:] {
 		row := inventoryAudience{Rule: inventoryAccessRule{Ports: g.IP}}
 		for i, saved := range w.state.InventoryGrants {
 			if i < len(w.state.InventoryOrigins) && slices.Equal(g.IP, saved.IP) && includes(saved.Src, g.Src) && includes(saved.Dst, g.Dst) {

@@ -600,15 +600,49 @@ func actor(s session) string {
 	}
 	return "private operator"
 }
+type prefetchedPolicy struct {
+	raw string
+	err error
+}
+
 func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return a.workflowSnapshotFromNodes(ctx, nodes)
+	return a.workflowSnapshotFromNodes(ctx, nodes, nil)
 }
-func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode) (*workflowView, error) {
+func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode, prefetched *prefetchedPolicy) (*workflowView, error) {
 	w := a.workflow
+	w.mu.RLock()
+	needPolicy := len(w.state.InventoryGrants) > 0
+	invConfig := w.inventoryAccess
+	w.mu.RUnlock()
+
+	var parsedPolicy parsedLivePolicy
+	if needPolicy {
+		var raw string
+		var err error
+		if prefetched != nil {
+			raw, err = prefetched.raw, prefetched.err
+		} else {
+			raw, err = a.currentPolicy(ctx)
+		}
+		if err == nil {
+			parsedPolicy = parseLivePolicy(raw)
+		}
+	}
+
+	var (
+		invSnap   inventorySnapshot
+		invDigest string
+		invErr    error
+	)
+	if invConfig != nil {
+		invSnap, invDigest, invErr = invConfig.loadCached(time.Now())
+	}
+	inventory := inventoryDigest(nodes)
+
 	w.mu.RLock()
 	services := serviceInventory(w.state)
 	access := w.effectiveUserAccessWithServices(nodes, services)
@@ -616,8 +650,8 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
-	v.Inherited, v.InheritedUnverified = a.inventoryAudience(ctx)
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventory, Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	v.Inherited, v.InheritedUnverified = w.inventoryAudience(parsedPolicy)
 	usersByID := map[string]*permissionUser{}
 	for i := range v.Users {
 		usersByID[v.Users[i].ID] = &v.Users[i]
@@ -634,23 +668,22 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			}
 		}
 	}
-	if c := w.inventoryAccess; c != nil {
-		v.InventoryRules = c.Rules
-		snapshot, err := c.load(time.Now())
+	if invConfig != nil {
+		v.InventoryRules = invConfig.Rules
 		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-		v.InventoryUnavailable = err != nil || snapshot.Generated.Before(prior) || (snapshot.Generated.Equal(prior) && digest(snapshot) != w.state.InventoryDigest)
+		v.InventoryUnavailable = invErr != nil || invSnap.Generated.Before(prior) || (invSnap.Generated.Equal(prior) && invDigest != w.state.InventoryDigest)
 		if !v.InventoryUnavailable {
 			v.InventoryTags = make(map[string][]string)
-			v.InventoryLabels = snapshot.Labels
+			v.InventoryLabels = invSnap.Labels
 			v.InventoryCounts = make(map[string]int)
-			for _, tags := range snapshot.Devices {
+			for _, tags := range invSnap.Devices {
 				for _, tag := range tags {
 					v.InventoryCounts[tag]++
 				}
 			}
-			for external, b := range c.Bindings {
-				if snapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(w.state.Plan.Devices, b.Node) {
-					v.InventoryTags[b.Node] = snapshot.Devices[external]
+			for external, b := range invConfig.Bindings {
+				if invSnap.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(w.state.Plan.Devices, b.Node) {
+					v.InventoryTags[b.Node] = invSnap.Devices[external]
 				}
 			}
 		}
