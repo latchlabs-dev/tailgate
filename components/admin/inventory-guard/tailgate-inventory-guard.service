@@ -2,10 +2,8 @@
 Description=Verify the installed Tailgate inventory grant lease
 
 [Service]
-Type=simple
+Type=oneshot
 ExecStart=/usr/bin/python3 /opt/tailgate/lib/inventory-guard.py
-Restart=always
-RestartSec=5
 StateDirectory=tailgate-inventory-guard
 StateDirectoryMode=0700
 RuntimeDirectory=tailgate-inventory-guard
@@ -17,6 +15,3 @@ ProtectHome=true
 PrivateTmp=true
 RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
-
-[Install]
-WantedBy=multi-user.target
