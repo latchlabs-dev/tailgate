@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1017,8 +1018,8 @@ func TestCompanyInviteLifecycleAndSubjectBoundRedemption(t *testing.T) {
 		CreatedAt: expiredAt.Add(-inviteTTL).Format(time.RFC3339),
 		ExpiresAt: expiredAt.Format(time.RFC3339),
 	}}
-	if f.a.redeemCompanyInvite("maya@example.com", "maya-subject") {
-		t.Fatal("expired invite was redeemed")
+	if redeemed, err := f.a.redeemCompanyInvite("maya@example.com", "maya-subject"); redeemed || err != nil {
+		t.Fatalf("expired invite was redeemed or errored: redeemed=%v err=%v", redeemed, err)
 	}
 
 	// Re-invite and redeem through verified Google sign-in at /start.
@@ -1067,3 +1068,55 @@ func TestCompanyInviteLifecycleAndSubjectBoundRedemption(t *testing.T) {
 	}
 }
 
+func TestCompanyInviteRejectsPendingRevokedAndRequestCap(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	admin, adminCSRF := memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+
+	pendingReq := approvedCompanyRequest("pending@example.com", "pending-subject", nil)
+	pendingReq.Status = "pending"
+	pendingReq.ReviewedAt = ""
+	pendingReq.Reviewer = ""
+	revokedReq := approvedCompanyRequest("revoked@example.com", "revoked-subject", nil)
+	revokedReq.Status = "revoked"
+	f.a.workflow.state.Requests = []companyRequest{pendingReq, revokedReq}
+
+	// Reject inviting an email with an existing pending request.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"pending@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("invite allowed for pending request: %d %s", w.Code, w.Body.String())
+	}
+	// Reject inviting an email with an existing revoked request (must use Re-approve).
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"revoked@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("invite allowed for revoked request: %d %s", w.Code, w.Body.String())
+	}
+
+	// Create an invite while under the 512-request cap, then fill Requests to 512.
+	w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"capped@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("invite before cap: %d %s", w.Code, w.Body.String())
+	}
+	for len(f.a.workflow.state.Requests) < 512 {
+		n := len(f.a.workflow.state.Requests)
+		f.a.workflow.state.Requests = append(f.a.workflow.state.Requests, approvedCompanyRequest(fmt.Sprintf("user%d@example.com", n), fmt.Sprintf("sub-%d", n), nil))
+	}
+
+	// Creating a new invite at the 512-request cap must fail with 429.
+	if capped := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"another@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); capped.Code != 429 {
+		t.Fatalf("invite allowed at 512-request cap: %d %s", capped.Code, capped.Body.String())
+	}
+
+	// Redeeming the existing invite via GET /api/member at the 512-request cap must surface a 429 error and record an audit entry.
+	memberCookie, _ := memberSession(t, f.a, "capped@example.com", "capped-subject", true)
+	resp := call(f.a, http.MethodGet, "/api/member", "", memberCookie, "", "", "127.0.0.1:18100")
+	if resp.Code != 429 || !strings.Contains(resp.Body.String(), "request limit") {
+		t.Fatalf("expected 429 user-visible error on invite redemption at 512-request cap, got %d %s", resp.Code, resp.Body.String())
+	}
+	if len(f.a.workflow.state.Invites) != 1 {
+		t.Fatalf("invite should remain unconsumed when redemption fails at cap: %+v", f.a.workflow.state.Invites)
+	}
+	lastAudit := f.a.workflow.state.Audit[len(f.a.workflow.state.Audit)-1]
+	if lastAudit.Action != "company-invite-redemption-failed" {
+		t.Fatalf("expected company-invite-redemption-failed audit entry, got %+v", lastAudit)
+	}
+}

@@ -202,3 +202,80 @@ func TestRevokedCompanyUserCanBeReapprovedAndDevicesReadmitted(t *testing.T) {
 	}
 }
 
+func TestCompanyReapprovalPreservesPerDeviceExclusionsAndSkipsSharedDevices(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.workflow.state.Services = []serviceDefinition{{Name: "Satellite", Destination: "2", Port: "tcp:8443"}}
+	f.a.workflow.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", &companyAccess{Service: "Satellite", DestinationID: "2", Port: "tcp:8443"})}
+	// Device "3": personal device that will be revoked individually before company revocation.
+	// Device "4": personal device that stays admitted until company revocation.
+	// Device "5": shared device (device_class == "shared", exclude_user_grants == true).
+	f.nodes = append(f.nodes,
+		enrolledCompanyNode("3", "alice@example.com", "subject-1"),
+		enrolledCompanyNode("4", "alice@example.com", "subject-1"),
+		enrolledCompanyNode("5", "alice@example.com", "subject-1"),
+	)
+	runAutomaticAdmission(t, f)
+	for _, devID := range []string{"3", "4", "5"} {
+		if !slices.Contains(f.a.workflow.state.Plan.Devices, devID) {
+			t.Fatalf("expected device %s admitted initially: %+v", devID, f.a.workflow.state.Plan.Devices)
+		}
+	}
+	// Mark device "5" as a shared device.
+	r5 := f.a.workflow.state.Receipts["5"]
+	r5.DeviceClass = "shared"
+	r5.ExcludeUserGrants = true
+	f.a.workflow.state.Receipts["5"] = r5
+
+	// Individually revoke device "3" via /api/workflow/revoke.
+	if w := call(f.a, "POST", "/api/workflow/revoke", `{"id":"3"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("individual revoke device 3: %d %s", w.Code, w.Body.String())
+	}
+	if _, excluded := f.a.workflow.state.AutoExcluded["3"]; !excluded {
+		t.Fatalf("expected AutoExcluded for individually revoked device 3")
+	}
+	if _, companyExcluded := f.a.workflow.state.CompanyRevokedExcluded["3"]; companyExcluded {
+		t.Fatalf("individually revoked device 3 must not be marked CompanyRevokedExcluded")
+	}
+
+	// Now revoke Alice's company access: withdraws devices "1", "4", and "5".
+	reqID := f.a.workflow.state.Requests[0].ID
+	if w := call(f.a, "POST", "/api/requests/review", `{"id":"`+reqID+`","decision":"revoked"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("company revoke: %d %s", w.Code, w.Body.String())
+	}
+	if _, companyExcluded := f.a.workflow.state.CompanyRevokedExcluded["4"]; !companyExcluded {
+		t.Fatalf("expected CompanyRevokedExcluded for company-revoked device 4")
+	}
+
+	// Re-approve Alice's company access.
+	body := `{"id":"` + reqID + `","decision":"approved","auto_access":{"service":"Satellite","destination_id":"2","port":"tcp:8443"}}`
+	if w := call(f.a, "POST", "/api/requests/review", body, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("company re-approve: %d %s", w.Code, w.Body.String())
+	}
+
+	// Device "3" (individually excluded) and device "5" (shared) must keep their AutoExcluded entries.
+	if _, excluded := f.a.workflow.state.AutoExcluded["3"]; !excluded {
+		t.Fatalf("per-device AutoExcluded entry for device 3 was wiped on re-approval")
+	}
+	if _, excluded := f.a.workflow.state.AutoExcluded["5"]; !excluded {
+		t.Fatalf("shared device 5 AutoExcluded entry was wiped on re-approval")
+	}
+	// Device "4" (personal, company-revoked) must have its exclusion cleared.
+	if _, excluded := f.a.workflow.state.AutoExcluded["4"]; excluded {
+		t.Fatalf("company-revoked device 4 AutoExcluded entry was not cleared on re-approval")
+	}
+
+	// Also test admitApprovedCompanyDevices directly when shared device "5" has NO AutoExcluded entry.
+	delete(f.a.workflow.state.AutoExcluded, "5")
+
+	runAutomaticAdmission(t, f)
+	if slices.Contains(f.a.workflow.state.Plan.Devices, "3") {
+		t.Fatalf("individually revoked device 3 was silently re-admitted: %+v", f.a.workflow.state.Plan.Devices)
+	}
+	if !slices.Contains(f.a.workflow.state.Plan.Devices, "4") {
+		t.Fatalf("company-revoked personal device 4 was not re-admitted: %+v", f.a.workflow.state.Plan.Devices)
+	}
+	if slices.Contains(f.a.workflow.state.Plan.Devices, "5") {
+		t.Fatalf("shared device 5 was auto-re-admitted on user-level company re-approval: %+v", f.a.workflow.state.Plan.Devices)
+	}
+}

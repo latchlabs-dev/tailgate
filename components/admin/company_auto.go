@@ -139,7 +139,7 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 				}
 				continue
 			}
-			if newDevices == 16 || receipt.Workload || receipt.Fingerprint != nodeFingerprint(node) {
+			if newDevices == 16 || receipt.Workload || receipt.excludesUserGrants() || receipt.Fingerprint != nodeFingerprint(node) {
 				continue
 			}
 			if fingerprint, excluded := w.state.AutoExcluded[node.ID]; excluded && fingerprint == nodeFingerprint(node) {
@@ -150,7 +150,7 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 				continue
 			}
 			plan.Devices = append(plan.Devices, node.ID)
-			if !receipt.excludesUserGrants() && (request.AutoAccess == nil || !isPrivilegedService(w.state.Services, request.AutoAccess.DestinationID, request.AutoAccess.Port)) {
+			if request.AutoAccess == nil || !isPrivilegedService(w.state.Services, request.AutoAccess.DestinationID, request.AutoAccess.Port) {
 				if err := addCompanyService(&plan, *request, node.ID); err != nil {
 					w.mu.RUnlock()
 					return err

@@ -38,6 +38,8 @@ type companyAccess struct {
 
 const inviteTTL = 7 * 24 * time.Hour
 
+var errInviteRequestLimit = errors.New("Your invitation could not be redeemed because the company request limit has been reached; contact your company administrator")
+
 // Invitations are pre-approvals restricted to configured company domains.
 // They never grant device admission until redeemed by a verified Google sign-in
 // at /start, which binds the resulting companyRequest to the verified Google subject.
@@ -128,6 +130,31 @@ func memberRequestAuditAction(action string) bool {
 	return action == "company-requested" || action == "company-request-edited" || action == "company-request-cancelled"
 }
 
+func clearCompanyRevokedExclusions(state *workflowState, email, subject string) {
+	if len(state.CompanyRevokedExcluded) == 0 {
+		return
+	}
+	for devID, revokedFP := range state.CompanyRevokedExcluded {
+		receipt, ok := state.Receipts[devID]
+		if !ok || receipt.Workload || receipt.excludesUserGrants() {
+			continue
+		}
+		if receipt.Original.Email != email || googleSubject(receipt.ProviderID) != subject {
+			continue
+		}
+		if state.AutoExcluded[devID] == revokedFP {
+			delete(state.AutoExcluded, devID)
+		}
+		delete(state.CompanyRevokedExcluded, devID)
+	}
+	if len(state.AutoExcluded) == 0 {
+		state.AutoExcluded = nil
+	}
+	if len(state.CompanyRevokedExcluded) == 0 {
+		state.CompanyRevokedExcluded = nil
+	}
+}
+
 func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, id string) error {
 	// Work on a detached ledger; a failed durable write cannot publish an in-memory approval.
 	b, err := json.Marshal(w.state)
@@ -141,15 +168,8 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 			continue
 		}
 		uid := permissionIdentity("accounts.google.com/" + request.Subject)
-		if action == "company-approved" && len(next.AutoExcluded) > 0 {
-			for devID, receipt := range next.Receipts {
-				if !receipt.Workload && receipt.Original.Email == request.Email && googleSubject(receipt.ProviderID) == request.Subject {
-					delete(next.AutoExcluded, devID)
-				}
-			}
-			if len(next.AutoExcluded) == 0 {
-				next.AutoExcluded = nil
-			}
+		if action == "company-approved" {
+			clearCompanyRevokedExclusions(&next, request.Email, request.Subject)
 		}
 		for i := range next.UserAccess {
 			entry := &next.UserAccess[i]
@@ -234,11 +254,22 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 		mine, approved := memberRequestsView(w.state.Requests, s.subject)
 		blocked := w.state.Blocked != ""
 		w.mu.RUnlock()
-		if !approved && s.subject != "" && a.redeemCompanyInvite(s.email, s.subject) {
-			w.mu.RLock()
-			mine, approved = memberRequestsView(w.state.Requests, s.subject)
-			blocked = w.state.Blocked != ""
-			w.mu.RUnlock()
+		if !approved && s.subject != "" {
+			redeemed, err := a.redeemCompanyInvite(s.email, s.subject)
+			if err != nil {
+				if errors.Is(err, errInviteRequestLimit) {
+					fail(out, 429, err.Error())
+				} else {
+					fail(out, 503, "Your invitation could not be redeemed right now; try again")
+				}
+				return
+			}
+			if redeemed {
+				w.mu.RLock()
+				mine, approved = memberRequestsView(w.state.Requests, s.subject)
+				blocked = w.state.Blocked != ""
+				w.mu.RUnlock()
+			}
 		}
 		if !approved {
 			respond(out, 200, map[string]any{
@@ -702,7 +733,7 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		for _, id := range toWithdraw {
-			if err := a.withdrawDeviceLocked(ctx, id, actor(s)); err != nil {
+			if err := a.withdrawCompanyRevokedDeviceLocked(ctx, id, actor(s)); err != nil {
 				_ = a.blockWorkflow("Company access revocation could not be completed")
 				fail(out, 503, "Company access was withdrawn; device enforcement needs administrator reconciliation")
 				return
@@ -786,12 +817,26 @@ func (a *app) inviteUser(out http.ResponseWriter, r *http.Request, s session) {
 		}
 	}
 	for _, req := range w.state.Requests {
-		if strings.EqualFold(req.Email, email) && req.Status == "approved" {
+		if !strings.EqualFold(req.Email, email) {
+			continue
+		}
+		switch req.Status {
+		case "approved":
 			fail(out, 409, "This email address already has approved company access")
+			return
+		case "pending":
+			fail(out, 409, "This email address already has a pending access request; review it instead")
+			return
+		case "revoked":
+			fail(out, 409, "This email address has revoked company access; use Re-approve instead")
 			return
 		}
 	}
-	if len(active) >= 512 {
+	if len(w.state.Requests) >= 512 {
+		fail(out, 429, "Company request limit reached; cannot create new invitations")
+		return
+	}
+	if len(active) >= 512 || len(w.state.Requests)+len(active) >= 512 {
 		fail(out, 429, "Invitation limit reached")
 		return
 	}
@@ -869,19 +914,19 @@ func (a *app) cancelInvite(out http.ResponseWriter, r *http.Request, s session) 
 
 // redeemCompanyInvite binds an active email invitation to the verified Google
 // subject upon sign-in at /start, converting it into an approved companyRequest.
-func (a *app) redeemCompanyInvite(email, subject string) bool {
+func (a *app) redeemCompanyInvite(email, subject string) (bool, error) {
 	if a == nil || a.workflow == nil || !googleMemberSubject.MatchString(subject) {
-		return false
+		return false, nil
 	}
 	normalized, domain, ok := normalizeInviteEmail(email)
 	if !ok {
-		return false
+		return false, nil
 	}
 	w := a.workflow
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.state.Blocked != "" || w.state.WritesPaused || !w.domains[domain] || len(w.state.Invites) == 0 {
-		return false
+		return false, nil
 	}
 	now := nowUTC()
 	var matched *companyInvite
@@ -899,7 +944,16 @@ func (a *app) redeemCompanyInvite(email, subject string) bool {
 		remaining = append(remaining, inv)
 	}
 	if matched == nil {
-		return false
+		return false, nil
+	}
+	for _, existing := range w.state.Requests {
+		if existing.Subject != subject && !strings.EqualFold(existing.Email, normalized) {
+			continue
+		}
+		switch existing.Status {
+		case "approved", "pending", "revoked":
+			return false, nil
+		}
 	}
 	var autoAccess *companyAccess
 	if matched.AutoAccess != nil &&
@@ -913,7 +967,33 @@ func (a *app) redeemCompanyInvite(email, subject string) bool {
 		autoAccess = &copyAccess
 	}
 	if len(w.state.Requests) >= 512 {
-		return false
+		log.Printf("company_invite_redeem_failed invite=%s email=%q reason=request_limit_reached", matched.ID, normalized)
+		last := workflowAudit{}
+		if len(w.state.Audit) > 0 {
+			last = w.state.Audit[len(w.state.Audit)-1]
+		}
+		if last.Action != "company-invite-redemption-failed" || last.Proposal != matched.ID {
+			if b, err := json.Marshal(w.state); err == nil {
+				var next workflowState
+				if json.Unmarshal(b, &next) == nil {
+					next.Audit = append(next.Audit, workflowAudit{
+						At:       now.Format(time.RFC3339),
+						Actor:    normalized + " [" + subject + "]",
+						Action:   "company-invite-redemption-failed",
+						Proposal: matched.ID,
+						Revision: next.Revision,
+						Detail:   "cannot redeem invite " + matched.ID + " for " + normalized + ": company request limit reached",
+					})
+					if len(next.Audit) > 512 {
+						next.Audit = next.Audit[len(next.Audit)-512:]
+					}
+					if err := w.store.write(next); err == nil {
+						w.state = next
+					}
+				}
+			}
+		}
+		return false, errInviteRequestLimit
 	}
 	reason := "Invited by " + matched.InvitedBy
 	if len(reason) > 1000 {
@@ -922,7 +1002,7 @@ func (a *app) redeemCompanyInvite(email, subject string) bool {
 	b, err := json.Marshal(w.state)
 	var next workflowState
 	if err != nil || json.Unmarshal(b, &next) != nil {
-		return false
+		return false, errors.New("invite redemption unavailable")
 	}
 	reqID := randomToken()
 	req := companyRequest{
@@ -948,16 +1028,7 @@ func (a *app) redeemCompanyInvite(email, subject string) bool {
 			}
 		}
 	}
-	if len(next.AutoExcluded) > 0 {
-		for devID, receipt := range next.Receipts {
-			if !receipt.Workload && receipt.Original.Email == normalized && googleSubject(receipt.ProviderID) == subject {
-				delete(next.AutoExcluded, devID)
-			}
-		}
-		if len(next.AutoExcluded) == 0 {
-			next.AutoExcluded = nil
-		}
-	}
+	clearCompanyRevokedExclusions(&next, normalized, subject)
 	if digest(next.UserAccess) != digest(w.state.UserAccess) {
 		next.Revision++
 	}
@@ -977,8 +1048,8 @@ func (a *app) redeemCompanyInvite(email, subject string) bool {
 		next.Audit = next.Audit[len(next.Audit)-512:]
 	}
 	if err := w.store.write(next); err != nil {
-		return false
+		return false, err
 	}
 	w.state = next
-	return true
+	return true, nil
 }
