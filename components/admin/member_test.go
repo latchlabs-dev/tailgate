@@ -1163,6 +1163,7 @@ func TestMemberServicesDegradeGracefullyWhenInventoryUnavailable(t *testing.T) {
 	f := newApprovalFixture(t)
 	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
 	uid := permissionIdentity("accounts.google.com/subject-1")
+	f.a.workflow.state.Plan.Devices = []string{"2"}
 	f.a.workflow.state.Services = []serviceDefinition{
 		{Name: "Internal dashboard", Destination: "2", Port: "tcp:443"},
 	}
@@ -1195,5 +1196,307 @@ func TestMemberServicesDegradeGracefullyWhenInventoryUnavailable(t *testing.T) {
 	svc := resp.Services[0]
 	if svc.Name != "Internal dashboard" || svc.Port != "tcp:443" || svc.Host != "" || svc.IP != "" || svc.URL != "" || svc.Online != nil || svc.SSH != nil {
 		t.Fatalf("expected degraded service with name and port only, got %+v", svc)
+	}
+}
+
+func TestMemberSSHIdentityPreconditionsGatePortalApproval(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	f.cookie, f.csrf = memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+	f.nodes[1].GivenName = "bastion"
+	f.nodes[1].Online = true
+
+	propID := f.propose(t, accessPlan{Devices: []string{"2"}})
+	if w := f.request("approve", map[string]string{"id": propID}); w.Code != 200 {
+		t.Fatalf("approve destination: %d %s", w.Code, w.Body.String())
+	}
+
+	wf := f.a.workflow
+	uid := permissionIdentity("accounts.google.com/subject-1")
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+
+	getApproved := func() (bool, []memberService) {
+		t.Helper()
+		w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("GET /api/member: %d %s", w.Code, w.Body.String())
+		}
+		var resp struct {
+			Approved bool            `json:"approved"`
+			Services []memberService `json:"services"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return resp.Approved, resp.Services
+	}
+
+	wf.sshIdentityAccess = []sshIdentityAccess{
+		{
+			Subject:                "subject-1",
+			Email:                  "alice@example.com",
+			Destination:            "2",
+			DestinationFingerprint: nodeFingerprint(f.nodes[1]),
+			User:                   "deploy",
+		},
+	}
+	wf.state.Services = []serviceDefinition{
+		{Name: "Production SSH", Destination: "2", Port: "tcp:22"},
+	}
+
+	// 1. Dormant sshIdentityAccess rule without tcp:22 UserAccess grant must NOT unlock /start.
+	wf.state.UserAccess = nil
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when sshIdentityAccess rule has no saved tcp:22 UserAccess grant")
+	}
+
+	// 2. Grant tcp:22 UserAccess -> now unlocks /start.
+	wf.state.UserAccess = []userServiceAccess{
+		{Destination: "2", Port: "tcp:22", Users: []string{uid}},
+	}
+	if approved, svcs := getApproved(); !approved || len(svcs) != 1 || svcs[0].SSH == nil {
+		t.Fatalf("expected approved=true with SSH command, got approved=%v svcs=%+v", approved, svcs)
+	}
+
+	// 3. Privileged tcp:22 service must NOT unlock /start or project SSH via sshIdentityAccess.
+	wf.state.Services[0].Privileged = true
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when tcp:22 service is marked privileged")
+	}
+	wf.mu.RLock()
+	if wf.hasSSHIdentityRuleLocked("subject-1", "alice@example.com", uid) {
+		wf.mu.RUnlock()
+		t.Fatal("hasSSHIdentityRuleLocked returned true for privileged tcp:22 service")
+	}
+	if ssh := wf.resolveMemberSSHLocked("subject-1", "alice@example.com", "2", "100.64.0.2", map[string]bool{"2": true}, nil, nil); ssh != nil {
+		wf.mu.RUnlock()
+		t.Fatalf("resolveMemberSSHLocked returned %+v for privileged tcp:22 service", ssh)
+	}
+	wf.mu.RUnlock()
+	wf.state.Services[0].Privileged = false
+
+	// 4. Quarantined destination must NOT unlock /start.
+	wf.state.Quarantined = map[string]quarantinedDevice{
+		"2": {Reason: "key expired", Since: time.Now().UTC().Format(time.RFC3339)},
+	}
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when destination is quarantined")
+	}
+	wf.state.Quarantined = nil
+
+	// 5. Destination removed from Plan.Devices must NOT unlock /start.
+	savedDevices := append([]string{}, wf.state.Plan.Devices...)
+	wf.state.Plan.Devices = nil
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when destination is not in Plan.Devices")
+	}
+	wf.state.Plan.Devices = savedDevices
+
+	// 6. Expired destination receipt fails hasSSHIdentityRuleLocked and omits SSH command.
+	savedReceipt := wf.state.Receipts["2"]
+	expiredReceipt := savedReceipt
+	expiredReceipt.Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	wf.state.Receipts["2"] = expiredReceipt
+	wf.mu.RLock()
+	if wf.hasSSHIdentityRuleLocked("subject-1", "alice@example.com", uid) {
+		wf.mu.RUnlock()
+		t.Fatal("hasSSHIdentityRuleLocked returned true for expired destination receipt")
+	}
+	wf.mu.RUnlock()
+	if _, svcs := getApproved(); len(svcs) != 1 || svcs[0].SSH != nil {
+		t.Fatalf("expected SSH to be omitted when destination receipt expired, got %+v", svcs)
+	}
+	wf.state.Receipts["2"] = savedReceipt
+
+	// 7. Revoked company request must NOT be treated as approved even with a dormant sshIdentityAccess rule.
+	wf.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Need access",
+			Status:     "revoked",
+			CreatedAt:  time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339),
+			ReviewedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when user's company request is revoked")
+	}
+}
+
+func TestMemberServicesOmitDetailsForUnapprovedQuarantinedAndExcludedDevices(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	f.cookie, f.csrf = memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+
+	f.nodes[0].GivenName = "alice-laptop"
+	f.nodes[0].Online = true
+	f.nodes[1].GivenName = "quarantined-app"
+	f.nodes[1].Online = true
+
+	node3 := approvalNode{
+		node: node{
+			ID:        "3",
+			Name:      "removed-app",
+			GivenName: "removed-app",
+			IPs:       []string{"100.64.0.3"},
+			Online:    true,
+			Expiry:    time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		},
+		MachineKey: "mkey:test-key-3",
+	}
+	node3.UserIdentity.user = user{ID: "2", Email: "bob@example.com", Provider: "oidc"}
+	node3.UserIdentity.ProviderID = "https://accounts.google.com/subject-2"
+
+	node4 := approvalNode{
+		node: node{
+			ID:        "4",
+			Name:      "bastion",
+			GivenName: "bastion",
+			IPs:       []string{"100.64.0.4"},
+			Online:    true,
+			Expiry:    time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		},
+		MachineKey: "mkey:test-key-4",
+	}
+	node4.UserIdentity.user = user{ID: "2", Email: "bob@example.com", Provider: "oidc"}
+	node4.UserIdentity.ProviderID = "https://accounts.google.com/subject-2"
+	f.nodes = append(f.nodes, node3, node4)
+
+	headscaleCfg, _ := json.Marshal(map[string]any{
+		"server_url": "https://hs.example.com",
+		"policy":     map[string]any{"mode": "database"},
+		"dns": map[string]any{
+			"magic_dns":   true,
+			"base_domain": "mesh.example.com",
+		},
+	})
+	f.a.o.configFile = credential(t, "headscale-quarantine.json", string(headscaleCfg))
+
+	// Approve devices 1, 2, and 4 (device 3 is intentionally NOT in Plan.Devices).
+	plan := accessPlan{
+		Devices: []string{"1", "2", "4"},
+		Teams:   []accessTeam{{Name: "eng", Devices: []string{"1"}}},
+		Grants: []accessGrant{
+			{Team: "eng", Destinations: []string{"2"}, Ports: []string{"tcp:443"}},
+			{Team: "eng", Destinations: []string{"4"}, Ports: []string{"tcp:22"}},
+		},
+	}
+	propID := f.propose(t, plan)
+	if w := f.request("approve", map[string]string{"id": propID}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+
+	wf := f.a.workflow
+	uid := permissionIdentity("accounts.google.com/subject-1")
+	wf.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Engineering access",
+			Status:     "approved",
+			CreatedAt:  time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339),
+			ReviewedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	wf.state.Services = []serviceDefinition{
+		{Name: "Quarantined App", Destination: "2", Port: "tcp:443"},
+		{Name: "Removed App", Destination: "3", Port: "tcp:80"},
+		{Name: "Production SSH", Destination: "4", Port: "tcp:22"},
+	}
+	wf.state.UserAccess = []userServiceAccess{
+		{Destination: "2", Port: "tcp:443", Users: []string{uid}},
+		{Destination: "3", Port: "tcp:80", Users: []string{uid}},
+		{Destination: "4", Port: "tcp:22", Users: []string{uid}},
+	}
+	wf.sshAccess = []sshAccessPin{
+		{
+			Source:                 "1",
+			Destination:            "4",
+			SourceFingerprint:      nodeFingerprint(f.nodes[0]),
+			DestinationFingerprint: nodeFingerprint(node4),
+			User:                   "deploy",
+		},
+	}
+	// Quarantine destination 2.
+	wf.state.Quarantined = map[string]quarantinedDevice{
+		"2": {Reason: "tag drift", Since: time.Now().UTC().Format(time.RFC3339)},
+	}
+
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+	fetch := func() (string, []memberService, []memberDevice) {
+		t.Helper()
+		w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("GET /api/member: %d %s", w.Code, w.Body.String())
+		}
+		var resp struct {
+			Approved bool            `json:"approved"`
+			Services []memberService `json:"services"`
+			Devices  []memberDevice  `json:"devices"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if !resp.Approved {
+			t.Fatal("expected approved=true")
+		}
+		return w.Body.String(), resp.Services, resp.Devices
+	}
+
+	raw, svcs, _ := fetch()
+	for _, forbidden := range []string{"quarantined-app", "100.64.0.2", "removed-app", "100.64.0.3"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("member payload leaked quarantined/unapproved destination detail %q: %s", forbidden, raw)
+		}
+	}
+	byName := map[string]memberService{}
+	for _, svc := range svcs {
+		byName[svc.Name] = svc
+	}
+	if q := byName["Quarantined App"]; q.Host != "" || q.IP != "" || q.URL != "" || q.Online != nil || q.SSH != nil {
+		t.Fatalf("expected quarantined destination to omit host/ip/url/online/ssh, got %+v", q)
+	}
+	if rm := byName["Removed App"]; rm.Host != "" || rm.IP != "" || rm.URL != "" || rm.Online != nil || rm.SSH != nil {
+		t.Fatalf("expected unapproved destination to omit host/ip/url/online/ssh, got %+v", rm)
+	}
+	if sshSvc := byName["Production SSH"]; sshSvc.Host != "bastion.mesh.example.com" || sshSvc.SSH == nil || sshSvc.SSH.Command != "ssh deploy@bastion.mesh.example.com" {
+		t.Fatalf("expected active SSH service to project command, got %+v", sshSvc)
+	}
+
+	// Marking source device 1 as shared (excludesUserGrants) must suppress the sshAccess pin projection.
+	r1 := wf.state.Receipts["1"]
+	r1.DeviceClass = "shared"
+	wf.state.Receipts["1"] = r1
+	_, svcs, _ = fetch()
+	for _, svc := range svcs {
+		if svc.Name == "Production SSH" && svc.SSH != nil {
+			t.Fatalf("expected shared/excluded source device to suppress sshAccess command, got %+v", svc.SSH)
+		}
+	}
+	r1.DeviceClass = ""
+	wf.state.Receipts["1"] = r1
+
+	// Quarantining source device 1 must also suppress the sshAccess pin projection and report status="quarantined".
+	f.nodes[0].Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	r1.Expiry = f.nodes[0].Expiry
+	wf.state.Receipts["1"] = r1
+	wf.state.Quarantined["1"] = quarantinedDevice{Reason: "expired", Since: time.Now().UTC().Format(time.RFC3339)}
+	_, svcs, devs := fetch()
+	for _, svc := range svcs {
+		if svc.Name == "Production SSH" && svc.SSH != nil {
+			t.Fatalf("expected quarantined source device to suppress sshAccess command, got %+v", svc.SSH)
+		}
+	}
+	foundQuarantinedDev := false
+	for _, d := range devs {
+		if d.ID == "1" && d.Status == "quarantined" {
+			foundQuarantinedDev = true
+		}
+	}
+	if !foundQuarantinedDev {
+		t.Fatalf("expected device 1 to report status=quarantined, got %+v", devs)
 	}
 }

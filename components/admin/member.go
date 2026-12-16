@@ -235,20 +235,58 @@ func deriveServiceURL(host, port string) string {
 	}
 }
 
-func (w *workflow) hasSSHIdentityRuleLocked(subject, email string) bool {
-	if subject == "" || email == "" {
+func (w *workflow) hasRevokedRequestLocked(subject string) bool {
+	if subject == "" {
 		return false
 	}
+	var latest *companyRequest
+	for i := range w.state.Requests {
+		r := &w.state.Requests[i]
+		if r.Subject != subject || (r.Status != "approved" && r.Status != "revoked" && r.Status != "rejected") {
+			continue
+		}
+		reviewed, _ := time.Parse(time.RFC3339Nano, r.ReviewedAt)
+		if latest != nil {
+			prev, _ := time.Parse(time.RFC3339Nano, latest.ReviewedAt)
+			if reviewed.Before(prev) || (reviewed.Equal(prev) && latest.Status != "approved") {
+				continue
+			}
+		}
+		latest = r
+	}
+	return latest != nil && latest.Status == "revoked"
+}
+
+func (w *workflow) hasSSHIdentityRuleLocked(subject, email, uid string) bool {
+	if subject == "" || email == "" || uid == "" || w.hasRevokedRequestLocked(subject) {
+		return false
+	}
+	effectivePlan := w.effectiveBaselinePlan()
 	for _, rule := range w.sshIdentityAccess {
-		if rule.Subject == subject && strings.EqualFold(rule.Email, email) {
-			return true
+		if rule.Subject != subject || !strings.EqualFold(rule.Email, email) {
+			continue
+		}
+		if _, quarantined := w.state.Quarantined[rule.Destination]; quarantined || !slices.Contains(effectivePlan.Devices, rule.Destination) {
+			continue
+		}
+		receipt, hasReceipt := w.state.Receipts[rule.Destination]
+		if !hasReceipt || !rule.matchesDestination(receipt) {
+			continue
+		}
+		if isPrivilegedService(w.state.Services, rule.Destination, "tcp:22") {
+			continue
+		}
+		for _, entry := range w.state.UserAccess {
+			if entry.Destination == rule.Destination && entry.Port == "tcp:22" && slices.Contains(entry.Users, uid) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 func (w *workflow) hasMemberAccessLocked(subject, email, uid string) bool {
-	if w.hasSSHIdentityRuleLocked(subject, email) {
+	if w.hasSSHIdentityRuleLocked(subject, email, uid) {
 		return true
 	}
 	if uid == "" {
@@ -282,8 +320,11 @@ func (w *workflow) hasMemberAccessLocked(subject, email, uid string) bool {
 	return false
 }
 
-func (w *workflow) resolveMemberSSHLocked(subject, email, destination, host string, memberApprovedDevices map[string]bool, activePins []sshAccessStatus) *memberServiceSSH {
-	if host == "" {
+func (w *workflow) resolveMemberSSHLocked(subject, email, destination, host string, effectiveDevices map[string]bool, memberApprovedDevices map[string]bool, activePins []sshAccessStatus) *memberServiceSSH {
+	if host == "" || !effectiveDevices[destination] {
+		return nil
+	}
+	if _, quarantined := w.state.Quarantined[destination]; quarantined {
 		return nil
 	}
 	for _, st := range activePins {
@@ -295,7 +336,7 @@ func (w *workflow) resolveMemberSSHLocked(subject, email, destination, host stri
 			}
 		}
 	}
-	if subject != "" && email != "" && slices.Contains(w.state.Plan.Devices, destination) {
+	if subject != "" && email != "" && !w.hasRevokedRequestLocked(subject) && !isPrivilegedService(w.state.Services, destination, "tcp:22") {
 		receipt, hasReceipt := w.state.Receipts[destination]
 		if hasReceipt {
 			for _, rule := range w.sshIdentityAccess {
@@ -382,15 +423,26 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 		settings, _, available := a.config()
 		w.mu.RLock()
 		mine, hasApprovedReq = memberRequestsView(w.state.Requests, s.subject)
-		hasSSHIdentity := w.hasSSHIdentityRuleLocked(s.subject, s.email)
+		hasSSHIdentity := w.hasSSHIdentityRuleLocked(s.subject, s.email, uid)
 		var accessNodes []approvalNode
 		if err == nil {
 			accessNodes = nodes
 		}
+		effectivePlan := w.effectiveBaselinePlan()
+		effectiveDevices := make(map[string]bool, len(effectivePlan.Devices))
+		for _, devID := range effectivePlan.Devices {
+			if _, quarantined := w.state.Quarantined[devID]; quarantined {
+				continue
+			}
+			effectiveDevices[devID] = true
+		}
 		memberApprovedDevices := make(map[string]bool)
-		for _, devID := range w.state.Plan.Devices {
+		for _, devID := range effectivePlan.Devices {
+			if !effectiveDevices[devID] {
+				continue
+			}
 			receipt, ok := w.state.Receipts[devID]
-			if !ok || receipt.Workload || receipt.Original.Email != s.email || googleSubject(receipt.ProviderID) != s.subject {
+			if !ok || receipt.excludesUserGrants() || expiredAt(receipt.effectiveExpiry()) || receipt.Original.Email != s.email || googleSubject(receipt.ProviderID) != s.subject {
 				continue
 			}
 			if err == nil {
@@ -400,23 +452,27 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			}
 			memberApprovedDevices[devID] = true
 		}
-		activePins := sshAccessStatusFor(w.state.Plan, w.state.Receipts, w.sshAccess)
+		activePins := sshAccessStatusFor(effectivePlan, w.state.Receipts, w.sshAccess)
 		services := []memberService{}
+		hasActiveService := false
 		if uid != "" {
 			access := w.effectiveUserAccess(accessNodes)
 			for _, svc := range serviceInventory(w.state) {
 				for _, grant := range access {
 					if grant.Destination == svc.Destination && grant.Port == svc.Port && slices.Contains(grant.Users, uid) {
 						item := memberService{Name: svc.Name, Port: svc.Port}
-						if dst, ok := nodesByID[svc.Destination]; ok {
-							online := dst.Online
-							host, ip := resolveServiceHost(dst, settings, available)
-							item.Host = host
-							item.IP = ip
-							item.Online = &online
-							item.URL = deriveServiceURL(host, svc.Port)
-							if svc.Port == "tcp:22" {
-								item.SSH = w.resolveMemberSSHLocked(s.subject, s.email, svc.Destination, host, memberApprovedDevices, activePins)
+						if effectiveDevices[svc.Destination] {
+							hasActiveService = true
+							if dst, ok := nodesByID[svc.Destination]; ok {
+								online := dst.Online
+								host, ip := resolveServiceHost(dst, settings, available)
+								item.Host = host
+								item.IP = ip
+								item.Online = &online
+								item.URL = deriveServiceURL(host, svc.Port)
+								if svc.Port == "tcp:22" {
+									item.SSH = w.resolveMemberSSHLocked(s.subject, s.email, svc.Destination, host, effectiveDevices, memberApprovedDevices, activePins)
+								}
 							}
 						}
 						services = append(services, item)
@@ -425,7 +481,8 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 				}
 			}
 		}
-		approved := hasApprovedReq || len(services) > 0 || hasSSHIdentity
+		revoked := w.hasRevokedRequestLocked(s.subject)
+		approved := hasApprovedReq || (!revoked && (hasActiveService || hasSSHIdentity))
 		result := map[string]any{
 			"email":        s.email,
 			"requests":     mine,
