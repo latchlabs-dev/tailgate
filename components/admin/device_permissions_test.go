@@ -710,3 +710,36 @@ func TestPrivilegedServiceBlockedInCompanyAutoAccessAndCompiler(t *testing.T) {
 		}
 	}
 }
+
+func TestParkedClassRequiresOriginalIdentity(t *testing.T) {
+	f := newApprovalFixture(t)
+	original := f.nodes[0].UserIdentity
+	proposal := f.propose(t, fixturePlan())
+	if r := f.request("approve", map[string]any{"id": proposal}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	w := f.a.workflow
+	n := f.nodes[0]
+	n.Tags = nil
+	n.UserIdentity = original
+	w.state.Plan = withoutDevice(w.state.Plan, n.ID)
+	w.state.EffectivePlan = nil
+	valid := func(shared bool) bool { return w.classChangeCandidate(n.ID, shared, []approvalNode{n}) }
+	if !valid(true) || valid(false) {
+		t.Fatal("parked class must be restrictive only")
+	}
+	n.UserIdentity.Email = "other@example.com"
+	if valid(true) {
+		t.Fatal("different owner")
+	}
+	n.UserIdentity = original
+	n.MachineKey = "changed"
+	if valid(true) {
+		t.Fatal("different machine")
+	}
+	n.MachineKey = f.nodes[0].MachineKey
+	n.Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	if valid(true) {
+		t.Fatal("expired")
+	}
+}

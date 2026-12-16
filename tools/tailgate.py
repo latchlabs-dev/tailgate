@@ -134,10 +134,15 @@ def validate(spec, draft=False):
         domain(node['hostname'])
         require(type(node['region_id']) is int and 1 <= node['region_id'] <= 65535,
                 'invalid relay region id')
+        require(not (relay['mode'] == 'embedded' and node['region_id'] == 999),
+                'standalone relay region id collides with embedded relay 999')
         require(node['region_id'] not in ids and node['hostname'] not in names,
                 'duplicate relay region or hostname')
         ids.add(node['region_id']); names.add(node['hostname'])
         require(re.fullmatch(r'[a-z0-9-]+', node['code']), 'invalid relay code')
+        if 'name' in node:
+            require(isinstance(node['name'], str) and 1 <= len(node['name'].strip()) <= 80 and
+                    all(32 <= ord(ch) < 127 for ch in node['name']), 'invalid relay name')
         require(ipaddress.ip_address(node['ipv4']).version == 4, 'relay requires IPv4')
     services = spec.get('services', [])
     names, audiences = set(), {}
@@ -184,7 +189,7 @@ def render(spec, output, draft=False):
                   'verify_clients': True, 'stun_listen_addr': '0.0.0.0:3478',
                   'private_key_path': STATE + '/derp_private.key',
                   'automatically_add_embedded_derp_region': True},
-                  'urls': [], 'paths': [] if embedded else [CONFIG + '/derp.yaml'],
+                  'urls': [], 'paths': [CONFIG + '/derp.yaml'] if (not embedded or relay.get('nodes')) else [],
                   'auto_update_enabled': False, 'update_frequency': '3h'},
         'disable_check_updates': True,
         'node': {'expiry': '2160h', 'ephemeral': {'inactivity_timeout': '30m'}},
@@ -216,7 +221,7 @@ def render(spec, output, draft=False):
     for node in sorted(relay.get('nodes', []), key=lambda n: n['region_id']):
         rid = node['region_id']
         region = {
-            'regionid': rid, 'regioncode': node['code'], 'regionname': node['code'],
+            'regionid': rid, 'regioncode': node['code'], 'regionname': node.get('name', node['code']),
             'nodes': [{'name': node['code'], 'regionid': rid,
                        'hostname': node['hostname'], 'ipv4': node['ipv4'], 'ipv6': 'none',
                        'derpport': 443, 'stunport': 3478}]}

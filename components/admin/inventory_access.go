@@ -667,10 +667,24 @@ type inventoryAudience struct {
 
 func (a *app) inventoryAudience(ctx context.Context) ([]inventoryAudience, bool) {
 	w := a.workflow
+	w.mu.RLock()
+	hasGrants := len(w.state.InventoryGrants) > 0
+	pending := w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
+	w.mu.RUnlock()
+	if !hasGrants {
+		return nil, pending
+	}
+	raw, err := a.currentPolicy(ctx)
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.inventoryAudienceFromPolicy(raw, err)
+}
+
+// Caller must hold w.mu (RLock or Lock); performs no network or disk I/O.
+func (w *workflow) inventoryAudienceFromPolicy(raw string, err error) ([]inventoryAudience, bool) {
 	if len(w.state.InventoryGrants) == 0 {
 		return nil, w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
 	}
-	raw, err := a.currentPolicy(ctx)
 	hash, hashErr := canonicalPolicy(raw)
 	var live compiledPolicy
 	effective := w.effectiveBaselinePlan()
