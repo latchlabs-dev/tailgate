@@ -401,6 +401,146 @@ func TestServiceDeleteActiveUnusedAndOrphaned(t *testing.T) {
 	}
 }
 
+func TestServiceUpdatePrivilegedEdgeCases(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	alice := permissionIdentity("accounts.google.com/subject-1")
+
+	// 1. Toggling Privileged false -> true on same endpoint with active legacy Plan.Grants (no UserAccess) MUST be rejected.
+	// f.approve(t) installed a legacy team grant for (2, tcp:443) with no UserAccess entry.
+	if len(f.a.workflow.state.UserAccess) != 0 {
+		t.Fatalf("expected no UserAccess initially, got %+v", f.a.workflow.state.UserAccess)
+	}
+	policyBefore := f.policy
+	v, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := f.request("service-update", map[string]any{
+		"revision":                v.Revision,
+		"inventory":               v.Inventory,
+		"original_destination_id": "2",
+		"original_port":           "tcp:443",
+		"service":                 serviceDefinition{Name: "Legacy HTTPS", Destination: "2", Port: "tcp:443", Privileged: true},
+	}); r.Code != 409 {
+		t.Fatalf("expected 409 when marking service with legacy Plan.Grants privileged, got %d: %s", r.Code, r.Body.String())
+	}
+	if f.policy != policyBefore || isPrivilegedService(f.a.workflow.state.Services, "2", "tcp:443") {
+		t.Fatal("rejected privileged update mutated state or policy")
+	}
+
+	// 2. Toggling Privileged false -> true on same endpoint with ONLY explicit Plan.DeviceGrants succeeds directly.
+	v, _ = f.a.workflowSnapshot(context.Background())
+	if r := f.request("service-save", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"service":   serviceDefinition{Name: "Prod SSH", Destination: "2", Port: "tcp:22"},
+	}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	plan := copyPlan(f.a.workflow.state.Plan)
+	plan.DeviceGrants = []deviceServiceGrant{{Destination: "2", Port: "tcp:22", Devices: []string{"1"}}}
+	propID := f.propose(t, plan)
+	if r := f.request("approve", map[string]string{"id": propID}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	policyBeforePriv := f.policy
+	v, _ = f.a.workflowSnapshot(context.Background())
+	r := f.request("service-update", map[string]any{
+		"revision":                v.Revision,
+		"inventory":               v.Inventory,
+		"original_destination_id": "2",
+		"original_port":           "tcp:22",
+		"service":                 serviceDefinition{Name: "Prod SSH", Destination: "2", Port: "tcp:22", Privileged: true},
+	})
+	if r.Code != 200 {
+		t.Fatalf("expected 200 when marking device-grant-only service privileged, got %d: %s", r.Code, r.Body.String())
+	}
+	var privResp map[string]any
+	_ = json.Unmarshal(r.Body.Bytes(), &privResp)
+	if privResp["proposal_id"] != nil {
+		t.Fatalf("unexpected proposal for device-grant-only privileged toggle: %+v", privResp)
+	}
+	if f.policy != policyBeforePriv || !isPrivilegedService(f.a.workflow.state.Services, "2", "tcp:22") {
+		t.Fatal("device-grant-only privileged toggle did not update catalog directly")
+	}
+
+	// 3. Toggling Privileged true -> false on same endpoint with existing UserAccess MUST create a reviewable proposal and compile UserAccess.
+	// Save a privileged service on tcp:8022 and attach a pre-existing UserAccess entry (e.g. legacy state).
+	v, _ = f.a.workflowSnapshot(context.Background())
+	if r := f.request("service-save", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"service":   serviceDefinition{Name: "Ops Bastion", Destination: "2", Port: "tcp:8022", Privileged: true},
+	}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	f.a.workflow.state.UserAccess = append(f.a.workflow.state.UserAccess, userServiceAccess{
+		Destination: "2",
+		Port:        "tcp:8022",
+		Users:       []string{alice},
+	})
+	policyBeforeUnpriv := f.policy
+	v, _ = f.a.workflowSnapshot(context.Background())
+	r = f.request("service-update", map[string]any{
+		"revision":                v.Revision,
+		"inventory":               v.Inventory,
+		"original_destination_id": "2",
+		"original_port":           "tcp:8022",
+		"service":                 serviceDefinition{Name: "Ops Bastion", Destination: "2", Port: "tcp:8022", Privileged: false},
+	})
+	if r.Code != 200 {
+		t.Fatalf("expected 200 for unprivileging with UserAccess, got %d: %s", r.Code, r.Body.String())
+	}
+	var unprivResp struct {
+		ProposalID   string     `json:"proposal_id"`
+		AddedEdges   []planEdge `json:"added_edges"`
+		RemovedEdges []planEdge `json:"removed_edges"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &unprivResp)
+	if unprivResp.ProposalID == "" {
+		t.Fatal("unprivileging service with existing UserAccess bypassed proposal creation")
+	}
+	if len(unprivResp.AddedEdges) != 1 || unprivResp.AddedEdges[0].Destination != "2" || unprivResp.AddedEdges[0].Port != "tcp:8022" {
+		t.Fatalf("expected compiled added edge for tcp:8022, got added=%+v removed=%+v", unprivResp.AddedEdges, unprivResp.RemovedEdges)
+	}
+	if f.policy != policyBeforeUnpriv || !isPrivilegedService(f.a.workflow.state.Services, "2", "tcp:8022") {
+		t.Fatal("unprivileging mutated live policy or catalog before proposal approval")
+	}
+	// Approving the proposal commits Privileged: false and compiles the UserAccess grant into Plan and Headscale policy.
+	if r := f.request("approve", map[string]string{"id": unprivResp.ProposalID}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	if isPrivilegedService(f.a.workflow.state.Services, "2", "tcp:8022") {
+		t.Fatal("service remained privileged after approval")
+	}
+	if !planHasSource(f.a.workflow.state.Plan, "1", "2", "tcp:8022") || f.policy == policyBeforeUnpriv {
+		t.Fatal("existing UserAccess was not compiled into plan and Headscale policy on approval")
+	}
+
+	// 4. Toggling Privileged true -> false on same endpoint with NO UserAccess or Plan.Grants updates catalog directly.
+	policyBeforeDirectUnpriv := f.policy
+	v, _ = f.a.workflowSnapshot(context.Background())
+	r = f.request("service-update", map[string]any{
+		"revision":                v.Revision,
+		"inventory":               v.Inventory,
+		"original_destination_id": "2",
+		"original_port":           "tcp:22",
+		"service":                 serviceDefinition{Name: "Prod SSH", Destination: "2", Port: "tcp:22", Privileged: false},
+	})
+	if r.Code != 200 {
+		t.Fatalf("expected 200 for direct unprivilege without UserAccess, got %d: %s", r.Code, r.Body.String())
+	}
+	var directUnprivResp map[string]any
+	_ = json.Unmarshal(r.Body.Bytes(), &directUnprivResp)
+	if directUnprivResp["proposal_id"] != nil {
+		t.Fatalf("unexpected proposal when unprivileging service with no UserAccess/Plan.Grants: %+v", directUnprivResp)
+	}
+	if f.policy != policyBeforeDirectUnpriv || isPrivilegedService(f.a.workflow.state.Services, "2", "tcp:22") {
+		t.Fatal("direct unprivilege did not update catalog without policy change")
+	}
+}
+
 func jsonPort(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)

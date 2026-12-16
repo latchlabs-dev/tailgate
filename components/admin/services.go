@@ -200,10 +200,12 @@ func (a *app) updateService(ctx context.Context, origDst, origPort string, servi
 	oldKey := origDst + "/" + origPort
 	newKey := serviceKey(service)
 	catalog := serviceInventory(w.state)
+	var origService serviceDefinition
 	origFound := false
 	for _, existing := range catalog {
 		key := serviceKey(existing)
 		if key == oldKey {
+			origService = existing
 			origFound = true
 		} else if oldKey != newKey && key == newKey {
 			return serviceMutationResult{}, errors.New("a service already exists for that destination and port")
@@ -234,11 +236,14 @@ func (a *app) updateService(ctx context.Context, origDst, origPort string, servi
 			break
 		}
 	}
-	if service.Privileged && hasUserRecipients {
-		return serviceMutationResult{}, errors.New("remove user-wide access before marking a service privileged")
+	hasTeamGrants := planHasTeamGrant(w.state.Plan, origDst, origPort)
+	if service.Privileged && (hasUserRecipients || hasTeamGrants) {
+		return serviceMutationResult{}, errors.New("remove user-wide or team access before marking a service privileged")
 	}
+	privilegedChanged := origService.Privileged != service.Privileged
 	hasActiveGrants := hasUserRecipients || planHasServiceGrant(w.state.Plan, origDst, origPort)
-	if oldKey == newKey || !hasActiveGrants {
+	needsPolicyProposal := (oldKey != newKey && hasActiveGrants) || (privilegedChanged && (hasUserRecipients || hasTeamGrants))
+	if !needsPolicyProposal {
 		checked := w.effectiveBaselinePlan()
 		if err = validatePlan(&checked, nodes, w); err != nil {
 			return serviceMutationResult{}, err
@@ -280,7 +285,11 @@ func (a *app) updateService(ctx context.Context, origDst, origPort string, servi
 		return serviceMutationResult{}, err
 	}
 	if comment == "" {
-		comment = fmt.Sprintf("Update service: %s (%s -> %s)", service.Name, origPort, service.Port)
+		if oldKey != newKey {
+			comment = fmt.Sprintf("Update service: %s (%s -> %s)", service.Name, origPort, service.Port)
+		} else {
+			comment = fmt.Sprintf("Update service: %s (%s)", service.Name, service.Port)
+		}
 	}
 	var proposalAccess []userServiceAccess
 	if len(nextAccess) > 0 {

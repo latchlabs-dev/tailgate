@@ -348,11 +348,18 @@ func compileUserServicesWithServices(plan accessPlan, access []userServiceAccess
 	return result
 }
 
-func planHasServiceGrant(plan accessPlan, destination, port string) bool {
+func planHasTeamGrant(plan accessPlan, destination, port string) bool {
 	for _, g := range plan.Grants {
 		if slices.Contains(g.Destinations, destination) && slices.Contains(g.Ports, port) {
 			return true
 		}
+	}
+	return false
+}
+
+func planHasServiceGrant(plan accessPlan, destination, port string) bool {
+	if planHasTeamGrant(plan, destination, port) {
+		return true
 	}
 	for _, dg := range plan.DeviceGrants {
 		if dg.Destination == destination && dg.Port == port && len(dg.Devices) > 0 {
@@ -364,6 +371,9 @@ func planHasServiceGrant(plan accessPlan, destination, port string) bool {
 
 func migratePlanServiceGrants(plan accessPlan, oldDst, oldPort, newDst, newPort string) accessPlan {
 	out := clonePlan(plan)
+	if oldDst == newDst && oldPort == newPort {
+		return out
+	}
 	var nextGrants []accessGrant
 	for _, g := range out.Grants {
 		hasDst := slices.Contains(g.Destinations, oldDst)
