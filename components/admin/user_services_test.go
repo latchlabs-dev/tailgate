@@ -317,3 +317,123 @@ func TestPermissionUsersEnrichesRequestMetadataAndRejectsRevokedServiceGrants(t 
 		t.Fatalf("revoked member retained access or wrong status: %+v", aliceAfter)
 	}
 }
+
+func TestRevokeDevicePrunesServicesAndUserAccess(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	alice := permissionIdentity("accounts.google.com/subject-1")
+
+	v, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := f.request("service-save", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"service":   serviceDefinition{Name: "App on 2", Destination: "2", Port: "tcp:443"},
+	}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	v, _ = f.a.workflowSnapshot(context.Background())
+	if r := f.request("service-save", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"service":   serviceDefinition{Name: "App on 1", Destination: "1", Port: "tcp:8080"},
+	}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	id := proposeUserService(t, f, []string{alice})
+	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	v, _ = f.a.workflowSnapshot(context.Background())
+	r := f.request("service-propose", map[string]any{
+		"destination_id": "1",
+		"port":           "tcp:8080",
+		"user_ids":       []string{alice},
+		"revision":       v.Revision,
+		"inventory":      v.Inventory,
+	})
+	if r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	var prop struct {
+		ID string `json:"proposal_id"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &prop)
+	if r := f.request("approve", map[string]string{"id": prop.ID}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+
+	// Revoke device 2 via /api/workflow/revoke.
+	if r := f.request("revoke", map[string]string{"id": "2"}); r.Code != 200 {
+		t.Fatalf("revoke failed: %d %s", r.Code, r.Body.String())
+	}
+	for _, s := range f.a.workflow.state.Services {
+		if s.Destination == "2" {
+			t.Fatalf("revoked device service was not pruned: %+v", f.a.workflow.state.Services)
+		}
+	}
+	for _, ua := range f.a.workflow.state.UserAccess {
+		if ua.Destination == "2" {
+			t.Fatalf("revoked device user access was not pruned: %+v", f.a.workflow.state.UserAccess)
+		}
+	}
+	if len(f.a.workflow.state.Services) != 1 || f.a.workflow.state.Services[0].Destination != "1" {
+		t.Fatalf("unrelated service was affected: %+v", f.a.workflow.state.Services)
+	}
+	if len(f.a.workflow.state.UserAccess) != 1 || f.a.workflow.state.UserAccess[0].Destination != "1" {
+		t.Fatalf("unrelated user access was affected: %+v", f.a.workflow.state.UserAccess)
+	}
+	var saved workflowState
+	if ok, err := f.a.workflow.store.read(&saved); err != nil || !ok || len(saved.Services) != 1 || len(saved.UserAccess) != 1 {
+		t.Fatalf("pruned state not durable: err=%v services=%+v access=%+v", err, saved.Services, saved.UserAccess)
+	}
+}
+
+func TestServiceMigrationPreservesUserIdentityInheritance(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	alice := permissionIdentity("accounts.google.com/subject-1")
+	id := proposeUserService(t, f, []string{alice})
+	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	v, _ := f.a.workflowSnapshot(context.Background())
+	r := f.request("service-update", map[string]any{
+		"revision":                v.Revision,
+		"inventory":               v.Inventory,
+		"original_destination_id": "2",
+		"original_port":           "tcp:443",
+		"service":                 serviceDefinition{Name: "HTTPS", Destination: "2", Port: "tcp:8443"},
+	})
+	if r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	var resp struct {
+		ID string `json:"proposal_id"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &resp)
+	if r := f.request("approve", map[string]string{"id": resp.ID}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	// Admit a second device for Alice and verify it inherits tcp:8443, not tcp:443.
+	f.mu.Lock()
+	device := f.nodes[0]
+	device.ID = "3"
+	device.MachineKey = "alice-laptop"
+	device.Tags = nil
+	device.UserIdentity.user = user{ID: "1", Email: "alice@example.com", Provider: "oidc"}
+	device.UserIdentity.ProviderID = "accounts.google.com/subject-1"
+	f.nodes = append(f.nodes, device)
+	f.mu.Unlock()
+	plan := copyPlan(f.a.workflow.state.Plan)
+	plan.Devices = append(plan.Devices, "3")
+	id = f.propose(t, plan)
+	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	if !planHasSource(f.a.workflow.state.Plan, "3", "2", "tcp:8443") || planHasSource(f.a.workflow.state.Plan, "3", "2", "tcp:443") {
+		t.Fatalf("new device did not inherit migrated service endpoint: %+v", f.a.workflow.state.Plan)
+	}
+}

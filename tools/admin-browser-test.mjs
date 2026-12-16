@@ -3583,9 +3583,82 @@ test("editService renders all fields via labeledField without aria-label overrid
 
   h.run("editService(data.workflow.services[0]);");
   assert.equal(modal.querySelector("#service-name").value, "Dashboard");
-  assert.equal(modal.querySelector("#service-destination").disabled, true);
-  assert.equal(modal.querySelector("#service-protocol").disabled, true);
-  assert.equal(modal.querySelector("#service-port").disabled, true);
+  assert.equal(modal.querySelector("#service-destination").disabled, false);
+  assert.equal(modal.querySelector("#service-protocol").disabled, false);
+  assert.equal(modal.querySelector("#service-port").disabled, false);
+  assert.match(modal.textContent, /1 person has access/);
+});
+
+test("services cards render Edit and Delete including orphaned services, and edit/delete flows handle migration proposals", async () => {
+  const h = await signedIn();
+  const fixture = structuredClone(permissionsFixture);
+  fixture.services.push({ name: "Legacy staging DB", destination_id: "99", port: "tcp:5432" });
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#services'; render();`);
+  const main = h.element("main");
+  const editButtons = main.querySelectorAll("button").filter((b) => b.textContent === "Edit");
+  const deleteButtons = main.querySelectorAll("button").filter((b) => b.textContent === "Delete");
+  assert.equal(editButtons.length, 1);
+  assert.equal(deleteButtons.length, 2, "Delete button must appear on both approved and orphaned service cards");
+  assert.match(main.textContent, /Destination is not currently approved\./);
+
+  // Active service endpoint edit -> Review migration -> Approve.
+  await editButtons[0].dispatch("click");
+  const modal = h.element("modal");
+  const portInput = modal.querySelector("#service-port");
+  portInput.value = "9443";
+  await portInput.dispatch("input");
+  const reviewBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Review migration");
+  assert.ok(reviewBtn, "active service endpoint change should label button Review migration");
+  const updateAction = reviewBtn.dispatch("click");
+  const updateReq = h.take("/api/workflow/service-update");
+  assert.deepEqual(JSON.parse(updateReq.options.body), {
+    revision: 4,
+    inventory: "test-only-inventory-fingerprint",
+    original_destination_id: "3",
+    original_port: "tcp:8443",
+    service: { name: "Dashboard", destination_id: "3", port: "tcp:9443" },
+    comment: "Update service: Dashboard (tcp:8443 -> tcp:9443)",
+  });
+  updateReq.reply({
+    ok: true,
+    proposal_id: "prop-migrate-1",
+    added_edges: [{ source_id: "1", destination_id: "3", port: "tcp:9443" }],
+    removed_edges: [{ source_id: "1", destination_id: "3", port: "tcp:8443" }],
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: fixture });
+  await updateAction;
+  assert.match(modal.textContent, /Review service migration/);
+  assert.match(modal.textContent, /Migrated recipients/);
+  const applyBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Apply changes");
+  assert.ok(applyBtn);
+  const approveAction = applyBtn.dispatch("click");
+  const approveReq = h.take("/api/workflow/approve");
+  assert.deepEqual(JSON.parse(approveReq.options.body), { id: "prop-migrate-1" });
+  approveReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: fixture });
+  await approveAction;
+
+  // Orphaned service delete -> direct deletion without proposal review.
+  const orphanDeleteBtn = h.element("main").querySelectorAll("button").filter((b) => b.textContent === "Delete")[1];
+  await orphanDeleteBtn.dispatch("click");
+  assert.match(modal.textContent, /Delete Legacy staging DB\?/);
+  const confirmDelete = modal.querySelectorAll("button").find((b) => b.textContent === "Delete service");
+  assert.ok(confirmDelete);
+  const delAction = confirmDelete.dispatch("click");
+  const delReq = h.take("/api/workflow/service-delete");
+  assert.deepEqual(JSON.parse(delReq.options.body), {
+    revision: 4,
+    inventory: "test-only-inventory-fingerprint",
+    destination_id: "99",
+    port: "tcp:5432",
+    comment: "Delete service: Legacy staging DB (tcp:5432)",
+  });
+  delReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: permissionsFixture });
+  await delAction;
 });
 
 test("group access is visible during direct service permission review", async () => {
@@ -3989,4 +4062,245 @@ test("Generate pre-auth key omits fake control.example.com when controlURL is un
   assert.equal(modal.textContent.includes(rawSecret), false);
 });
 
+test("bridge reconciliation strip displays connected, syncing, polling, client_not_ready, offline, and never_seen states", async () => {
+  const h = await signedIn();
+  const nowISO = new Date(Date.now() - 2000).toISOString();
+  const cases = [
+    {
+      name: "connected",
+      telemetry: { status: "connected", last_poll_at: nowISO, served_revision: 4, applied_revision: 4, client_state: "Running", permitted_devices: 3 },
+      patterns: [/Connected · Synced/, /Applied revision 4 of 4/, /Client: Running · 3 permitted devices/, /Heartbeat /],
+    },
+    {
+      name: "syncing",
+      telemetry: { status: "syncing", last_poll_at: nowISO, served_revision: 4, applied_revision: 3, client_state: "Running", permitted_devices: 2 },
+      patterns: [/Syncing/, /Applied revision 3 of 4/],
+    },
+    {
+      name: "polling",
+      telemetry: { status: "polling", last_poll_at: nowISO, served_revision: 4 },
+      patterns: [/Polling/, /Served revision 4 of 4 \(poll-only\)/],
+    },
+    {
+      name: "client_not_ready",
+      telemetry: { status: "client_not_ready", last_poll_at: nowISO, served_revision: 4, applied_revision: 0, client_state: "NeedsLogin", permitted_devices: 0 },
+      patterns: [/Client not ready/, /Client: NeedsLogin · 0 permitted devices/],
+    },
+    {
+      name: "offline",
+      telemetry: { status: "offline", last_poll_at: nowISO, served_revision: 4, applied_revision: 4, client_state: "Running", permitted_devices: 1 },
+      patterns: [/Offline/, /Applied revision 4 of 4/],
+    },
+    {
+      name: "never_seen",
+      telemetry: { status: "never_seen" },
+      patterns: [/Never seen/, /No polls recorded yet/],
+    },
+  ];
+  for (const tc of cases) {
+    const br = {
+      version: 1,
+      revision: 4,
+      writes: true,
+      gateways: { "example-gateway": { enabled: true, allowed_users: ["alice@example.com"] } },
+      telemetry: { "example-gateway": tc.telemetry },
+      audit: [],
+    };
+    h.run(`data.bridge = ${JSON.stringify(br)}; location.hash = "#bridge"; render();`);
+    const strip = h.element("main").querySelector(".bridge-reconciliation-strip");
+    assert.ok(strip, `missing strip for ${tc.name}`);
+    assert.equal(strip.getAttribute("data-status"), tc.name);
+    for (const pat of tc.patterns) {
+      assert.match(strip.textContent, pat, `${tc.name} strip missing ${pat}: ${strip.textContent}`);
+    }
+  }
+});
+
+test("bridge searchable user picker supports autocomplete, normalization, bulk paste, inline validation, and pre-save diff", async () => {
+  const h = await signedIn();
+  const br = {
+    version: 1,
+    revision: 4,
+    writes: true,
+    gateways: {
+      "example-gateway": { enabled: true, allowed_users: ["alice@example.com", "bob@example.com"] },
+    },
+    telemetry: {
+      "example-gateway": {
+        status: "connected",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 4,
+        applied_revision: 4,
+        client_state: "Running",
+        permitted_devices: 3,
+      },
+    },
+    audit: [],
+  };
+  h.run(`
+    data.users = [
+      { id: "1", name: "alice", displayName: "Alice Chen", email: "alice@example.com" },
+      { id: "2", name: "bob", displayName: "Bob Patel", email: "bob@example.com" },
+      { id: "3", name: "carol", displayName: "Carol Lin", email: "carol@example.com" },
+    ];
+    data.bridge = ${JSON.stringify(br)};
+    location.hash = "#bridge";
+    render();
+  `);
+
+  const input = h.element("bridge-users-example-gateway");
+  const listbox = h.element("bridge-listbox-example-gateway");
+
+  // Search for Carol in workspace directory and select from autocomplete using real browser mousedown + click sequence.
+  input.value = "carol";
+  await input.dispatch("input");
+  assert.equal(listbox.hidden, false);
+  const options = listbox.querySelectorAll('[role="option"]');
+  assert.ok(options.length >= 1);
+  assert.match(options[0].textContent, /Carol Lin/);
+  assert.match(options[0].textContent, /carol@example\.com/);
+  let mousedownPrevented = false;
+  await options[0].dispatch("mousedown", { preventDefault() { mousedownPrevented = true; } });
+  assert.equal(mousedownPrevented, true, "mousedown should prevent input blur");
+  assert.equal(h.element("main").querySelectorAll(".bridge-chip").length, 2, "mousedown alone must not commit option");
+  await options[0].dispatch("click");
+  assert.equal(h.element("main").querySelector(".bridge-picker-error").textContent, "", "mousedown+click must not trigger duplicate-email error");
+
+  // Chip added and diff preview updated.
+  const chipsAfterAdd = h.element("main").querySelectorAll(".bridge-chip").map(c => c.getAttribute("data-email"));
+  assert.deepEqual(chipsAfterAdd, ["alice@example.com", "bob@example.com", "carol@example.com"]);
+  assert.match(h.element("main").querySelector(".bridge-diff").textContent, /\+1 added \(carol@example\.com\)/);
+
+  // Mixed-case custom email normalizes to lowercase on Enter.
+  input.value = "  Dave.Ops@Example.COM  ";
+  await input.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.ok(h.element("main").querySelectorAll(".bridge-chip").some(c => c.getAttribute("data-email") === "dave.ops@example.com"));
+
+  // Duplicate email is flagged inline and not added twice.
+  input.value = "Alice@Example.com";
+  await input.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.match(h.element("main").querySelector(".bridge-picker-error").textContent, /already in the list/);
+
+  // Bulk paste splits multiple emails and adds valid ones.
+  await input.dispatch("paste", {
+    preventDefault() {},
+    clipboardData: { getData: () => "eve@example.com\nFrank@Example.com" },
+  });
+  const afterPaste = h.element("main").querySelectorAll(".bridge-chip").map(c => c.getAttribute("data-email"));
+  assert.ok(afterPaste.includes("eve@example.com"));
+  assert.ok(afterPaste.includes("frank@example.com"));
+
+  // Invalid email blocks Save inline before sending network request.
+  input.value = "tag:bridge";
+  const save = h.element("main").querySelectorAll("button").find(b => b.textContent === "Save bridge rules");
+  await save.dispatch("click");
+  assert.equal(h.requests.length, 0);
+  assert.match(h.element("main").querySelector(".bridge-picker-error").textContent, /Invalid email/);
+
+  // Removing a saved chip shows -1 removed in diff preview.
+  input.value = "";
+  const removeBob = h.element("main").querySelectorAll(".bridge-chip-remove").find(b => b.getAttribute("aria-label") === "Remove bob@example.com");
+  assert.ok(removeBob);
+  await removeBob.dispatch("click");
+  assert.match(h.element("main").querySelector(".bridge-diff").textContent, /-1 removed \(bob@example\.com\)/);
+});
+
+test("bridge telemetry updates in-place via updateBridgeTelemetryDOM without disturbing unsaved drafts", async () => {
+  const h = await signedIn();
+  const br = {
+    version: 1,
+    revision: 5,
+    writes: true,
+    gateways: { "example-gateway": { enabled: true, allowed_users: ["alice@example.com"] } },
+    telemetry: {
+      "example-gateway": {
+        status: "syncing",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 5,
+        applied_revision: 4,
+        client_state: "Running",
+        permitted_devices: 1,
+      },
+    },
+    audit: [],
+  };
+  h.run(`data.bridge = ${JSON.stringify(br)}; location.hash = "#bridge"; render();`);
+  const input = h.element("bridge-users-example-gateway");
+  input.value = "draft@example.com";
+  assert.match(h.element("main").querySelector(".bridge-reconciliation-strip").textContent, /Syncing/);
+
+  // Simulate telemetry poll response transitioning to Connected.
+  h.run(`updateBridgeTelemetryDOM({
+    revision: 5,
+    telemetry: {
+      "example-gateway": {
+        status: "connected",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 5,
+        applied_revision: 5,
+        client_state: "Running",
+        permitted_devices: 2
+      }
+    }
+  });`);
+  const strip = h.element("main").querySelector(".bridge-reconciliation-strip");
+  assert.equal(strip.getAttribute("data-status"), "connected");
+  assert.match(strip.textContent, /Connected · Synced/);
+  assert.match(strip.textContent, /Applied revision 5 of 5/);
+  assert.equal(h.element("bridge-users-example-gateway").value, "draft@example.com");
+
+  // External revision advance with an unsaved draft preserves the draft and does not force a re-render.
+  h.run(`updateBridgeTelemetryDOM({
+    revision: 6,
+    telemetry: {
+      "example-gateway": {
+        status: "syncing",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 6,
+        applied_revision: 5,
+        client_state: "Running",
+        permitted_devices: 2
+      }
+    }
+  });`);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.element("bridge-users-example-gateway").value, "draft@example.com");
+
+  // When idle (no unsaved draft), an external revision advance triggers a background refresh so Saved revision stays consistent.
+  input.value = "";
+  h.run(`updateBridgeTelemetryDOM({
+    revision: 6,
+    telemetry: {
+      "example-gateway": {
+        status: "connected",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 6,
+        applied_revision: 6,
+        client_state: "Running",
+        permitted_devices: 2
+      }
+    }
+  });`);
+  const snapReq = h.take("/api/snapshot");
+  snapReq.reply({
+    ...JSON.parse(JSON.stringify(privateSnapshot)),
+    bridge: {
+      ...br,
+      revision: 6,
+      telemetry: {
+        "example-gateway": {
+          status: "connected",
+          last_poll_at: new Date(Date.now() - 1000).toISOString(),
+          served_revision: 6,
+          applied_revision: 6,
+          client_state: "Running",
+          permitted_devices: 2,
+        },
+      },
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.match(h.element("main").querySelector(".bridge-meta").textContent, /Saved revision 6/);
+  assert.match(h.element("main").querySelector(".bridge-reconciliation-strip").textContent, /Applied revision 6 of 6/);
+});
 
