@@ -737,21 +737,20 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	var (
-		policyErr     error
-		policyFetched bool
-	)
+	var policyPrefetch *prefetchedPolicy
 	if s.PolicyMode == "database" {
-		policyFetched = true
+		policyPrefetch = &prefetchedPolicy{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var v struct {
 				Policy string `json:"policy"`
 			}
-			policyErr = a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v)
-			if policyErr == nil {
+			if err := a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v); err == nil {
 				p = v.Policy
+				policyPrefetch.raw = v.Policy
+			} else {
+				policyPrefetch.err = err
 			}
 		}()
 	}
@@ -770,7 +769,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	var workflowData *workflowView
 	if a.workflow != nil {
 		var err error
-		workflowData, err = a.workflowSnapshotFromNodesWithPolicy(r.Context(), approvalNodes, p, policyErr, policyFetched)
+		workflowData, err = a.workflowSnapshotFromNodes(r.Context(), approvalNodes, policyPrefetch)
 		if err != nil {
 			fail(w, 502, err.Error())
 			return
@@ -1176,17 +1175,6 @@ func hasExitRoute(routes []string) bool {
 	return slices.Contains(routes, "0.0.0.0/0") || slices.Contains(routes, "::/0")
 }
 
-// routeSummary lists exact CIDRs for the audit trail, bounded for storage.
-func routeSummary(routes []string) string {
-	if len(routes) == 0 {
-		return "none"
-	}
-	if len(routes) > 16 {
-		return strings.Join(routes[:16], ",") + fmt.Sprintf(",+%d more", len(routes)-16)
-	}
-	return strings.Join(routes, ",")
-}
-
 func validateRoutes(submitted, available, approved []string) ([]string, error) {
 	if submitted == nil {
 		return nil, errors.New("Route selection is required")
@@ -1230,10 +1218,13 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 	if !body(w, r, &in) {
 		return
 	}
-	var clean []string
+	var (
+		clean      []string
+		previous   []string
+		deviceName string
+	)
 	if a.o.demo {
 		a.mu.Lock()
-		defer a.mu.Unlock()
 		index := -1
 		for i, v := range a.demo.Nodes {
 			if v.ID == id {
@@ -1242,16 +1233,24 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 			}
 		}
 		if index < 0 {
+			a.mu.Unlock()
 			fail(w, 404, "Device not found")
 			return
 		}
 		var err error
 		clean, err = validateRoutes(in.Routes, a.demo.Nodes[index].AvailableRoutes, a.demo.Nodes[index].Routes)
 		if err != nil {
+			a.mu.Unlock()
 			fail(w, 400, err.Error())
 			return
 		}
+		previous = append([]string(nil), a.demo.Nodes[index].Routes...)
+		deviceName = a.demo.Nodes[index].GivenName
+		if deviceName == "" {
+			deviceName = a.demo.Nodes[index].Name
+		}
 		a.demo.Nodes[index].Routes = clean
+		a.mu.Unlock()
 	} else {
 		if a.workflow != nil {
 			// Route approval changes the effective network, so it follows the same
@@ -1286,7 +1285,11 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 				return
 			}
 		}
-		previous := append([]string(nil), v.Node.Routes...)
+		previous = append([]string(nil), v.Node.Routes...)
+		deviceName = v.Node.GivenName
+		if deviceName == "" {
+			deviceName = v.Node.Name
+		}
 		payload := struct {
 			Routes []string `json:"routes"`
 		}{Routes: clean}
@@ -1295,22 +1298,20 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 			fail(w, 502, e.Error())
 			return
 		}
-		if a.workflow != nil {
-			a.workflow.mu.Lock()
-			prevAudit := append([]workflowAudit{}, a.workflow.state.Audit...)
-			actionDesc := fmt.Sprintf("updated routes for device %s: %s -> %s", id, routeSummary(previous), routeSummary(clean))
-			if len(clean) == 0 {
-				actionDesc = fmt.Sprintf("cleared routes for device %s (was %s)", id, routeSummary(previous))
-			}
-			a.workflow.record(actor(s), actionDesc, "")
-			if a.workflow.store != nil {
-				if err := a.workflow.store.write(a.workflow.state); err != nil {
-					a.workflow.state.Audit = prevAudit
-					log.Printf("device_audit_error action=routes id=%s routes=%d err=%v", id, len(clean), err)
-				}
-			}
-			a.workflow.mu.Unlock()
-		}
+	}
+	actorLabel := a.auditActor(s)
+	added, removed := diffAccounts(previous, clean)
+	entry := deviceAudit{
+		At:            time.Now().UTC().Format(time.RFC3339),
+		Actor:         actorLabel,
+		Action:        "device-routes-updated",
+		DeviceID:      id,
+		Device:        deviceName,
+		AddedRoutes:   added,
+		RemovedRoutes: removed,
+	}
+	if err := a.deviceAudit.record(entry); err != nil {
+		log.Printf("device_audit_error action=routes id=%s actor=%q err=%v", id, actorLabel, err)
 	}
 	log.Printf("device_action action=routes id=%s routes=%d result=success demo=%t", id, len(clean), a.o.demo)
 	respond(w, 200, map[string]bool{"ok": true})
