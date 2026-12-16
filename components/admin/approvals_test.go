@@ -1248,6 +1248,11 @@ func TestPlanDiffsCalculation(t *testing.T) {
 			{Team: "developers", Destinations: []string{"3"}, Ports: []string{"tcp:443", "tcp:22"}},
 			{Team: "legacy", Destinations: []string{"2"}, Ports: []string{"tcp:80"}},
 		},
+		DeviceGrants: []deviceServiceGrant{
+			{Destination: "3", Port: "tcp:22", Devices: []string{"1", "2"}},
+			{Destination: "2", Port: "tcp:8443", Devices: []string{"3"}},
+			{Destination: "1", Port: "tcp:443", Devices: []string{"2"}},
+		},
 		Transport: []transportGrant{
 			{Kind: "exit-node", Sources: []string{"1", "2"}, Destination: "3"},
 			{Kind: "peer-relay", Sources: []string{"1"}, Destination: "3"},
@@ -1263,6 +1268,11 @@ func TestPlanDiffsCalculation(t *testing.T) {
 		Grants: []accessGrant{
 			{Team: "developers", Destinations: []string{"3"}, Ports: []string{"tcp:22", "tcp:443"}},
 			{Team: "ops", Destinations: []string{"2"}, Ports: []string{"tcp:5432"}},
+		},
+		DeviceGrants: []deviceServiceGrant{
+			{Destination: "3", Port: "tcp:22", Devices: []string{"4", "1"}},
+			{Destination: "4", Port: "tcp:5432", Devices: []string{"1"}},
+			{Destination: "1", Port: "tcp:443", Devices: []string{"2"}},
 		},
 		Transport: []transportGrant{
 			{Kind: "exit-node", Sources: []string{"1", "4"}, Destination: "3"},
@@ -1291,6 +1301,17 @@ func TestPlanDiffsCalculation(t *testing.T) {
 	}
 	if len(d.RemovedGrants) != 1 || d.RemovedGrants[0].Team != "legacy" || !slices.Equal(d.RemovedGrants[0].Ports, []string{"tcp:80"}) {
 		t.Fatalf("unexpected removed grants: %+v", d.RemovedGrants)
+	}
+	if len(d.AddedDeviceGrants) != 1 || d.AddedDeviceGrants[0].Destination != "4" || d.AddedDeviceGrants[0].Port != "tcp:5432" || !slices.Equal(d.AddedDeviceGrants[0].Devices, []string{"1"}) {
+		t.Fatalf("unexpected added device grants: %+v", d.AddedDeviceGrants)
+	}
+	if len(d.RemovedDeviceGrants) != 1 || d.RemovedDeviceGrants[0].Destination != "2" || d.RemovedDeviceGrants[0].Port != "tcp:8443" || !slices.Equal(d.RemovedDeviceGrants[0].Devices, []string{"3"}) {
+		t.Fatalf("unexpected removed device grants: %+v", d.RemovedDeviceGrants)
+	}
+	if len(d.UpdatedDeviceGrants) != 1 || d.UpdatedDeviceGrants[0].Destination != "3" || d.UpdatedDeviceGrants[0].Port != "tcp:22" ||
+		!slices.Equal(d.UpdatedDeviceGrants[0].AddedDevices, []string{"4"}) ||
+		!slices.Equal(d.UpdatedDeviceGrants[0].RemovedDevices, []string{"2"}) {
+		t.Fatalf("unexpected updated device grants: %+v", d.UpdatedDeviceGrants)
 	}
 	if len(d.AddedTransport) != 1 || d.AddedTransport[0].Kind != "peer-relay" || d.AddedTransport[0].Destination != "4" {
 		t.Fatalf("unexpected added transport: %+v", d.AddedTransport)

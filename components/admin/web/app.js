@@ -2498,6 +2498,18 @@ function planDiffCard(title, diff, names) {
   for (const g of diff?.removed_grants || []) {
     pushRow("removed", "−", `grant:${g.team}`, `Allow ${(g.ports || []).join(", ")} to ${(g.destination_ids || []).map(label).join(", ")}`, "Removed");
   }
+  for (const dg of diff?.added_device_grants || []) {
+    pushRow("added", "+", `device-grant:${dg.port} → ${label(dg.destination_id)}`, `Devices: ${(dg.device_ids || []).map(label).join(", ")}`, "Added");
+  }
+  for (const dg of diff?.removed_device_grants || []) {
+    pushRow("removed", "−", `device-grant:${dg.port} → ${label(dg.destination_id)}`, `Devices: ${(dg.device_ids || []).map(label).join(", ")}`, "Removed");
+  }
+  for (const udg of diff?.updated_device_grants || []) {
+    const parts = [];
+    if (udg.added_devices?.length) parts.push("Added " + udg.added_devices.map(label).join(", "));
+    if (udg.removed_devices?.length) parts.push("Removed " + udg.removed_devices.map(label).join(", "));
+    pushRow("modified", "~", `device-grant:${udg.port} → ${label(udg.destination_id)}`, parts.join(" · "), "Modified");
+  }
   for (const tg of diff?.added_transport || []) {
     pushRow("added", "+", `transport:${tg.kind}`, `${(tg.source_ids || []).map(label).join(", ")} via ${label(tg.destination_id)}`, "Added");
   }
@@ -2571,8 +2583,47 @@ function planEditor() {
     }
   };
 
+  const prunedPlan = (state) => {
+    const approved = new Set(state.device_ids);
+    const out = {
+      device_ids: [...state.device_ids],
+      teams: state.teams.map((t) => ({
+        name: t.name,
+        device_ids: t.device_ids.filter((id) => approved.has(id)),
+      })),
+      grants: state.grants.map((g) => ({
+        team: g.team,
+        destination_ids: g.destination_ids.filter((id) => approved.has(id)),
+        ports: [...g.ports],
+      })),
+    };
+    if (Array.isArray(state.device_grants) && state.device_grants.length) {
+      const nextDeviceGrants = state.device_grants
+        .filter((dg) => approved.has(dg.destination_id))
+        .map((dg) => ({
+          destination_id: dg.destination_id,
+          port: dg.port,
+          device_ids: dg.device_ids.filter((id) => approved.has(id)),
+        }))
+        .filter((dg) => dg.device_ids.length > 0);
+      if (nextDeviceGrants.length) out.device_grants = nextDeviceGrants;
+    }
+    if (Array.isArray(state.transport_grants) && state.transport_grants.length) {
+      const nextTransport = state.transport_grants
+        .filter((tg) => approved.has(tg.destination_id))
+        .map((tg) => ({
+          kind: tg.kind,
+          source_ids: tg.source_ids.filter((id) => approved.has(id)),
+          destination_id: tg.destination_id,
+        }))
+        .filter((tg) => tg.source_ids.length > 0);
+      if (nextTransport.length) out.transport_grants = nextTransport;
+    }
+    return out;
+  };
+
   const syncDraftFromState = () => {
-    draft.value = JSON.stringify(planState, null, 2);
+    draft.value = JSON.stringify(prunedPlan(planState), null, 2);
     setJsonError("");
     updateTabCounts();
   };
@@ -2582,6 +2633,28 @@ function planEditor() {
   const renderDevicesTab = () => {
     const selectedSet = new Set(planState.device_ids);
     const newCount = planState.device_ids.filter((id) => !existingApproved.has(id)).length;
+    const unapprovedReferenced = new Set();
+    for (const t of planState.teams) {
+      for (const id of t.device_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+    }
+    for (const g of planState.grants) {
+      for (const id of g.destination_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+    }
+    for (const dg of planState.device_grants || []) {
+      if (!selectedSet.has(dg.destination_id)) unapprovedReferenced.add(dg.destination_id);
+      for (const id of dg.device_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+    }
+    for (const tg of planState.transport_grants || []) {
+      if (!selectedSet.has(tg.destination_id)) unapprovedReferenced.add(tg.destination_id);
+      for (const id of tg.source_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+    }
+    const unapprovedWarning = unapprovedReferenced.size
+      ? el(
+          "div",
+          { class: "notice notice-warning", role: "status" },
+          `${unapprovedReferenced.size} unchecked ${unapprovedReferenced.size === 1 ? "device is" : "devices are"} still referenced by teams or grants and will be pruned on submit unless re-selected.`,
+        )
+      : null;
     const limitWarning =
       planState.device_ids.length > 512
         ? el("div", { class: "inline-field-error", role: "alert" }, "Plan exceeds the 512 approved devices limit.")
@@ -2611,12 +2684,6 @@ function planEditor() {
                 if (!planState.device_ids.includes(n.id)) planState.device_ids.push(n.id);
               } else {
                 planState.device_ids = planState.device_ids.filter((id) => id !== n.id);
-                for (const t of planState.teams) {
-                  t.device_ids = t.device_ids.filter((id) => id !== n.id);
-                }
-                for (const g of planState.grants) {
-                  g.destination_ids = g.destination_ids.filter((id) => id !== n.id);
-                }
               }
               syncDraftFromState();
               renderPanel();
@@ -2670,6 +2737,7 @@ function planEditor() {
         rowsWrap,
       ),
       limitWarning,
+      unapprovedWarning,
       loadLastPlan ? el("div", { class: "plan-draft-tools" }, loadLastPlan) : null,
     );
   };
@@ -2781,6 +2849,7 @@ function planEditor() {
         syncDraftFromState();
       }
       editingTeamIdx = null;
+      setError("");
       renderPanel();
     };
 
@@ -2811,6 +2880,7 @@ function planEditor() {
         }
       }
       editingTeamIdx = null;
+      setError("");
       syncDraftFromState();
       renderPanel();
     };
@@ -3046,6 +3116,7 @@ function planEditor() {
         syncDraftFromState();
       }
       editingGrantIdx = null;
+      setError("");
       renderPanel();
     };
 
@@ -3081,6 +3152,7 @@ function planEditor() {
         planState.grants[idx] = nextGrant;
       }
       editingGrantIdx = null;
+      setError("");
       syncDraftFromState();
       renderPanel();
     };
@@ -3252,6 +3324,14 @@ function planEditor() {
   );
 
   const submit = button("Submit for review", "primary", () => {
+    if (editingTeamIdx === -1) {
+      setError("Save or cancel the unsaved new team in the Teams tab before submitting for review.");
+      return;
+    }
+    if (editingGrantIdx === -1) {
+      setError("Save or cancel the unsaved new grant in the Grants tab before submitting for review.");
+      return;
+    }
     let plan;
     try {
       plan = JSON.parse(draft.value);
@@ -3280,10 +3360,14 @@ function planEditor() {
   );
 }
 
-async function approveSingleDevice(device) {
+async function approveSingleDevice(device, triggerBtn) {
   const epoch = authEpoch;
   const current = data.workflow;
   if (!current) return;
+  if (triggerBtn) {
+    if (triggerBtn.disabled) return;
+    triggerBtn.disabled = true;
+  }
   try {
     const result = await request("/api/workflow/device-approve", {
       id: device.id,
@@ -3327,6 +3411,8 @@ async function approveSingleDevice(device) {
     if (epoch !== authEpoch || e instanceof StaleRequest) return;
     toast(e.message, { error: true });
     await refresh();
+  } finally {
+    if (epoch === authEpoch && triggerBtn) triggerBtn.disabled = false;
   }
 }
 function sshAccessCard(title, rows, names) {
@@ -3562,7 +3648,15 @@ function approvals() {
             : null)
       : el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
     !n.approved && n.eligible && w.writes && !w.blocked && !w.writes_paused
-      ? button("Approve device", "secondary", () => approveSingleDevice(n), { "data-focus-key": `approval-device-approve:${n.id}` })
+      ? (() => {
+          const approveBtn = button(
+            "Approve device",
+            "secondary",
+            () => approveSingleDevice(n, approveBtn),
+            { "data-focus-key": `approval-device-approve:${n.id}` },
+          );
+          return approveBtn;
+        })()
       : null,
     n.transfer_to && w.writes
       ? button("Transfer shared login…", "secondary", () => transferSharedLogin(n, w))

@@ -205,17 +205,27 @@ type transportDiff struct {
 	RemovedSources []string `json:"removed_sources"`
 }
 
+type deviceGrantDiff struct {
+	Destination    string   `json:"destination_id"`
+	Port           string   `json:"port"`
+	AddedDevices   []string `json:"added_devices"`
+	RemovedDevices []string `json:"removed_devices"`
+}
+
 type planDiff struct {
-	AddedDevices     []string         `json:"added_devices"`
-	RemovedDevices   []string         `json:"removed_devices"`
-	AddedTeams       []accessTeam     `json:"added_teams"`
-	RemovedTeams     []accessTeam     `json:"removed_teams"`
-	UpdatedTeams     []teamDiff       `json:"updated_teams"`
-	AddedGrants      []accessGrant    `json:"added_grants"`
-	RemovedGrants    []accessGrant    `json:"removed_grants"`
-	AddedTransport   []transportGrant `json:"added_transport"`
-	RemovedTransport []transportGrant `json:"removed_transport"`
-	UpdatedTransport []transportDiff  `json:"updated_transport"`
+	AddedDevices        []string             `json:"added_devices"`
+	RemovedDevices      []string             `json:"removed_devices"`
+	AddedTeams          []accessTeam         `json:"added_teams"`
+	RemovedTeams        []accessTeam         `json:"removed_teams"`
+	UpdatedTeams        []teamDiff           `json:"updated_teams"`
+	AddedGrants         []accessGrant        `json:"added_grants"`
+	RemovedGrants       []accessGrant        `json:"removed_grants"`
+	AddedDeviceGrants   []deviceServiceGrant `json:"added_device_grants"`
+	RemovedDeviceGrants []deviceServiceGrant `json:"removed_device_grants"`
+	UpdatedDeviceGrants []deviceGrantDiff    `json:"updated_device_grants"`
+	AddedTransport      []transportGrant     `json:"added_transport"`
+	RemovedTransport    []transportGrant     `json:"removed_transport"`
+	UpdatedTransport    []transportDiff      `json:"updated_transport"`
 }
 type compiledGrant struct {
 	Src []string         `json:"src"`
@@ -811,16 +821,19 @@ func compareGrants(a, b accessGrant) int {
 func diffPlans(before, after accessPlan) planDiff {
 	addedDevices, removedDevices := diffStringSets(before.Devices, after.Devices)
 	out := planDiff{
-		AddedDevices:     addedDevices,
-		RemovedDevices:   removedDevices,
-		AddedTeams:       []accessTeam{},
-		RemovedTeams:     []accessTeam{},
-		UpdatedTeams:     []teamDiff{},
-		AddedGrants:      []accessGrant{},
-		RemovedGrants:    []accessGrant{},
-		AddedTransport:   []transportGrant{},
-		RemovedTransport: []transportGrant{},
-		UpdatedTransport: []transportDiff{},
+		AddedDevices:        addedDevices,
+		RemovedDevices:      removedDevices,
+		AddedTeams:          []accessTeam{},
+		RemovedTeams:        []accessTeam{},
+		UpdatedTeams:        []teamDiff{},
+		AddedGrants:         []accessGrant{},
+		RemovedGrants:       []accessGrant{},
+		AddedDeviceGrants:   []deviceServiceGrant{},
+		RemovedDeviceGrants: []deviceServiceGrant{},
+		UpdatedDeviceGrants: []deviceGrantDiff{},
+		AddedTransport:      []transportGrant{},
+		RemovedTransport:    []transportGrant{},
+		UpdatedTransport:    []transportDiff{},
 	}
 
 	beforeTeams := make(map[string][]string, len(before.Teams))
@@ -881,6 +894,61 @@ func diffPlans(before, after accessPlan) planDiff {
 	}
 	slices.SortFunc(out.AddedGrants, compareGrants)
 	slices.SortFunc(out.RemovedGrants, compareGrants)
+
+	type deviceGrantKey struct {
+		dst  string
+		port string
+	}
+	beforeDeviceGrants := make(map[deviceGrantKey]deviceServiceGrant, len(before.DeviceGrants))
+	for _, dg := range before.DeviceGrants {
+		devs := append([]string{}, dg.Devices...)
+		slices.Sort(devs)
+		beforeDeviceGrants[deviceGrantKey{dst: dg.Destination, port: dg.Port}] = deviceServiceGrant{
+			Destination: dg.Destination,
+			Port:        dg.Port,
+			Devices:     devs,
+		}
+	}
+	afterDeviceGrants := make(map[deviceGrantKey]deviceServiceGrant, len(after.DeviceGrants))
+	for _, dg := range after.DeviceGrants {
+		devs := append([]string{}, dg.Devices...)
+		slices.Sort(devs)
+		afterDeviceGrants[deviceGrantKey{dst: dg.Destination, port: dg.Port}] = deviceServiceGrant{
+			Destination: dg.Destination,
+			Port:        dg.Port,
+			Devices:     devs,
+		}
+	}
+	for key, aDg := range afterDeviceGrants {
+		bDg, exists := beforeDeviceGrants[key]
+		if !exists {
+			out.AddedDeviceGrants = append(out.AddedDeviceGrants, aDg)
+			continue
+		}
+		added, removed := diffStringSets(bDg.Devices, aDg.Devices)
+		if len(added) > 0 || len(removed) > 0 {
+			out.UpdatedDeviceGrants = append(out.UpdatedDeviceGrants, deviceGrantDiff{
+				Destination:    key.dst,
+				Port:           key.port,
+				AddedDevices:   added,
+				RemovedDevices: removed,
+			})
+		}
+	}
+	for key, bDg := range beforeDeviceGrants {
+		if _, exists := afterDeviceGrants[key]; !exists {
+			out.RemovedDeviceGrants = append(out.RemovedDeviceGrants, bDg)
+		}
+	}
+	slices.SortFunc(out.AddedDeviceGrants, func(a, b deviceServiceGrant) int {
+		return strings.Compare(a.Destination+"/"+a.Port, b.Destination+"/"+b.Port)
+	})
+	slices.SortFunc(out.RemovedDeviceGrants, func(a, b deviceServiceGrant) int {
+		return strings.Compare(a.Destination+"/"+a.Port, b.Destination+"/"+b.Port)
+	})
+	slices.SortFunc(out.UpdatedDeviceGrants, func(a, b deviceGrantDiff) int {
+		return strings.Compare(a.Destination+"/"+a.Port, b.Destination+"/"+b.Port)
+	})
 
 	type transportKey struct {
 		kind string

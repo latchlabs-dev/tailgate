@@ -3419,3 +3419,143 @@ test("approvals renders structured proposal_diffs with collapsed raw JSON and su
   await cancelRun;
   assert.equal(modal.open, false);
 });
+
+test("planDiffCard renders device_grants diffs instead of No plan changes", async () => {
+  const h = await signedIn();
+  const deviceGrantWorkflow = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    proposals: [{
+      id: "prop-dg-1",
+      revision: 4,
+      actor: "maya@example.com",
+      status: "pending",
+      comment: "Update privileged device grants",
+      created_at: "2026-01-01T12:00:00Z",
+      plan: {
+        device_ids: ["1", "2", "3"],
+        teams: [],
+        grants: [],
+        device_grants: [{ destination_id: "3", port: "tcp:22", device_ids: ["2"] }],
+      },
+    }],
+    proposal_diffs: {
+      "prop-dg-1": {
+        added_devices: [],
+        removed_devices: [],
+        added_teams: [],
+        removed_teams: [],
+        updated_teams: [],
+        added_grants: [],
+        removed_grants: [],
+        added_device_grants: [{ destination_id: "3", port: "tcp:5432", device_ids: ["1"] }],
+        removed_device_grants: [{ destination_id: "2", port: "tcp:8443", device_ids: ["3"] }],
+        updated_device_grants: [{ destination_id: "3", port: "tcp:22", added_devices: ["2"], removed_devices: ["1"] }],
+        added_transport: [],
+        removed_transport: [],
+        updated_transport: [],
+      },
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(deviceGrantWorkflow)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+  assert.doesNotMatch(main.textContent, /No plan changes\./);
+  assert.match(main.textContent, /device-grant:tcp:5432 → db-prod-01 \(#3\)/);
+  assert.match(main.textContent, /device-grant:tcp:8443 → workstation-leo \(#2\)/);
+  assert.match(main.textContent, /device-grant:tcp:22 → db-prod-01 \(#3\)/);
+  assert.match(main.textContent, /Added workstation-leo \(#2\) · Removed laptop-maya \(#1\)/);
+});
+
+test("planEditor blocks submission with unsaved new team or grant draft and preserves memberships on device uncheck/recheck", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [{ name: "developers", device_ids: ["1", "2"] }],
+      grants: [{ team: "developers", destination_ids: ["2", "3"], ports: ["tcp:443"] }],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const submit = modal.querySelectorAll("button").find((b) => b.textContent === "Submit for review");
+  const modalErr = modal.querySelector(".modal-error");
+
+  // Uncheck device 2 in Devices tab: draft prunes device 2, warning is shown, and re-checking restores team + grant references.
+  let dev2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dev2Box.checked = false;
+  await dev2Box.dispatch("change");
+  assert.match(modal.textContent, /1 unchecked device is still referenced by teams or grants/);
+  const prunedDraft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(prunedDraft.teams, [{ name: "developers", device_ids: ["1"] }]);
+  assert.deepEqual(prunedDraft.grants, [{ team: "developers", destination_ids: ["3"], ports: ["tcp:443"] }]);
+
+  dev2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dev2Box.checked = true;
+  await dev2Box.dispatch("change");
+  const restoredDraft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(restoredDraft.teams, [{ name: "developers", device_ids: ["1", "2"] }]);
+  assert.deepEqual(restoredDraft.grants, [{ team: "developers", destination_ids: ["2", "3"], ports: ["tcp:443"] }]);
+
+  // Open "+ Add team" draft and click Submit without saving -> blocked with inline error, no API call.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "+ Add team").dispatch("click");
+  modal.querySelector("#plan-team-name").value = "ops";
+  await modal.querySelector("#plan-team-name").dispatch("input");
+  await submit.dispatch("click");
+  assert.equal(modalErr.hidden, false);
+  assert.match(modalErr.textContent, /unsaved new team/i);
+  assert.equal(h.requests.length, 0);
+
+  // Cancel new team clears error.
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(modalErr.hidden, true);
+
+  // Open "+ Add grant" draft and click Submit without saving -> blocked with inline error, no API call.
+  const grantsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "grants");
+  await grantsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "+ Add grant").dispatch("click");
+  await submit.dispatch("click");
+  assert.equal(modalErr.hidden, false);
+  assert.match(modalErr.textContent, /unsaved new grant/i);
+  assert.equal(h.requests.length, 0);
+});
+
+test("Approve device button disables while request is in flight and blocks double-click duplicate proposals", async () => {
+  const h = await signedIn();
+  const wf = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: false },
+    ],
+  };
+  h.run(`data.workflow = ${JSON.stringify(wf)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+  const approveBtn = main.querySelectorAll("button").find((b) => b.textContent === "Approve device");
+  assert.ok(approveBtn);
+  assert.equal(approveBtn.disabled, false);
+
+  // First click disables button immediately; second click while in-flight is ignored.
+  const firstClick = approveBtn.dispatch("click");
+  assert.equal(approveBtn.disabled, true);
+  await approveBtn.dispatch("click");
+  assert.equal(h.requests.filter((r) => r.path === "/api/workflow/device-approve").length, 1);
+
+  const req = h.take("/api/workflow/device-approve");
+  req.reply({ error: "temporary error" }, 503);
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: wf });
+  await firstClick;
+  assert.equal(approveBtn.disabled, false);
+});
