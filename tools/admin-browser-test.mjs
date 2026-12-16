@@ -95,8 +95,29 @@ class Element extends DOMNode {
     this.disabled = false;
     this.value = "";
     this.className = "";
-    this.classList = {add: (...names) => {this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" ");}};
-    this.style = {};
+    this.classList = {
+      add: (...names) => {
+        this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" ");
+      },
+      remove: (...names) => {
+        const drop = new Set(names);
+        this.className = this.className.split(/\s+/).filter((n) => n && !drop.has(n)).join(" ");
+      },
+      toggle: (name, force) => {
+        const has = this.className.split(/\s+/).filter(Boolean).includes(name);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) this.classList.add(name);
+        else this.classList.remove(name);
+        return next;
+      },
+      contains: (name) => this.className.split(/\s+/).filter(Boolean).includes(name),
+    };
+    const styleProps = new Map();
+    this.style = {
+      setProperty: (prop, val) => { styleProps.set(prop, String(val)); },
+      removeProperty: (prop) => { styleProps.delete(prop); },
+      getPropertyValue: (prop) => styleProps.get(prop) || "",
+    };
     this.focusCount = 0;
   }
   getAttribute(key) {
@@ -3234,6 +3255,76 @@ test("group access is visible during direct service permission review", async ()
  assert.match(h.element('modal').textContent,/Inherited via support/);
  const bob=h.element('modal').querySelectorAll('input').find(i=>i.value==='person-bob');
  assert.equal(bob.checked,false);
+});
+
+test("openDrawer syncs .drawer-footer height with ResizeObserver and cleans up on footerless drawer or close", async () => {
+  const h = await signedIn();
+  let observed = null;
+  let disconnected = 0;
+  let observerCallback = null;
+  let footerHeight = 70.5;
+  h.run(`
+    globalThis.ResizeObserver = class {
+      constructor(cb) { globalThis.__roCb = cb; }
+      observe(el) { globalThis.__roObserved = el; }
+      disconnect() { globalThis.__roDisconnected = (globalThis.__roDisconnected || 0) + 1; }
+    };
+  `);
+  const drawer = h.element("drawer");
+  const nodeWithRoutes = {
+    id: "4",
+    name: "exit-london",
+    givenName: "exit-london",
+    ipAddresses: ["100.64.0.20"],
+    online: true,
+    user: { id: "1", email: "alice@example.com" },
+    tags: ["tag:exit"],
+    approvedRoutes: ["0.0.0.0/0", "::/0", "10.20.0.0/16"],
+    availableRoutes: ["0.0.0.0/0", "::/0", "10.20.0.0/16", "10.30.0.0/16"],
+  };
+  h.run(`
+    const origShowModal = drawer.showModal.bind(drawer);
+    drawer.showModal = () => {
+      origShowModal();
+      const f = drawer.querySelector(".drawer-footer");
+      if (f) f.getBoundingClientRect = () => ({ height: ${footerHeight} });
+    };
+    showDevice(${JSON.stringify(nodeWithRoutes)});
+  `);
+  assert.equal(drawer.classList.contains("has-footer"), true);
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "71px");
+  observed = h.run("globalThis.__roObserved");
+  assert.ok(observed && observed.className.includes("drawer-footer"));
+
+  // Simulate footer height growth (e.g. wrapped buttons on narrow viewport).
+  observed.getBoundingClientRect = () => ({ height: 118.2 });
+  observerCallback = h.run("globalThis.__roCb");
+  observerCallback();
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "119px");
+
+  // Opening a drawer without .drawer-footer disconnects the observer and clears state.
+  h.run(`showUser({ id: "1", name: "alice", email: "alice@example.com" });`);
+  assert.equal(drawer.classList.contains("has-footer"), false);
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "");
+  disconnected = h.run("globalThis.__roDisconnected");
+  assert.equal(disconnected, 1);
+
+  // Re-open with footer and close drawer -> observer disconnects and state clears.
+  h.run(`
+    const origReplace = drawer.replaceChildren.bind(drawer);
+    drawer.replaceChildren = (...nodes) => {
+      origReplace(...nodes);
+      const f = drawer.querySelector(".drawer-footer");
+      if (f) f.getBoundingClientRect = () => ({ height: 70.5 });
+    };
+    showDevice(${JSON.stringify(nodeWithRoutes)});
+  `);
+  assert.equal(drawer.classList.contains("has-footer"), true);
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "71px");
+  drawer.close();
+  assert.equal(drawer.classList.contains("has-footer"), false);
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "");
+  assert.equal(h.run("globalThis.__roDisconnected"), 2);
 });
 
 test("device approval expiry requires confirmation and sends a bounded workflow request", async () => {
