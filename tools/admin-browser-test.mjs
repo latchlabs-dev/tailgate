@@ -1885,6 +1885,189 @@ test("approved member /start view renders shared 5-OS onboarding in setup drawer
   assert.equal(copied.at(-1), "tailscale login --login-server=https://control.example.com");
   assert.equal(toastEl.hidden, false);
   assert.ok(toastEl.textContent.includes("copied to clipboard"));
+
+  // Step 4 setup guidance points members to Active services instead of asking an administrator
+  assert.ok(drawer.textContent.includes("Active services"));
+  assert.ok(!drawer.textContent.includes("provided by your administrator"));
+  for (const id of timers) clearTimeout(id);
+});
+
+test("member portal renders derived service hosts, Open/Copy actions, SSH commands, and offline/unavailable fallbacks", async () => {
+  const root = new Element("body");
+  const document = {
+    title: "Get started · Tailgate",
+    body: root,
+    activeElement: root,
+    querySelector: (selector) => root.querySelector(selector),
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
+    createElement: (tag) => {
+      const el = new Element(tag);
+      el._doc = document;
+      return el;
+    },
+    createTextNode: (text) => {
+      const node = new DOMNode();
+      node.textContent = text;
+      return node;
+    },
+    createRange: () => ({ selectNodeContents() {} }),
+  };
+  root._doc = document;
+  const memberHeader = document.createElement("div");
+  memberHeader.setAttribute("id", "member-header");
+  const memberMain = document.createElement("main");
+  memberMain.setAttribute("id", "member-main");
+  const toastEl = document.createElement("div");
+  toastEl.setAttribute("id", "toast");
+  toastEl.setAttribute("role", "status");
+  toastEl.hidden = true;
+  root.append(memberHeader, memberMain, toastEl);
+
+  const copied = [];
+  const requests = [];
+  const timers = new Set();
+  const context = createContext({
+    document,
+    Node: DOMNode,
+    URL,
+    window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+    location: { reload() {} },
+    navigator: {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      clipboard: { writeText: async (value) => { copied.push(value); } },
+    },
+    AbortController,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    fetch: (path, options) => new Promise((resolve, reject) => {
+      requests.push({
+        path,
+        options,
+        fail: reject,
+        reply: (value, status = 200) => resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          json: async () => value,
+        }),
+      });
+    }),
+  });
+  runInContext(onboardingSource, context, { filename: "onboarding.js" });
+  runInContext(memberSource, context, { filename: "member.js" });
+
+  const take = (path) => {
+    const idx = requests.findIndex((r) => r.path === path);
+    assert.notEqual(idx, -1, `Expected ${path}`);
+    return requests.splice(idx, 1)[0];
+  };
+  take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+  await settle();
+  take("/api/member").reply({
+    email: "alice@example.com",
+    approved: true,
+    controlURL: "https://control.example.com",
+    requests: [],
+    services: [
+      {
+        name: "Internal dashboard",
+        port: "tcp:443",
+        host: "dashboard.apps.example.com",
+        ip: "100.64.0.2",
+        online: true,
+        url: "https://dashboard.apps.example.com",
+      },
+      {
+        name: "Grafana",
+        port: "tcp:3000",
+        host: "grafana.mesh.example.com",
+        ip: "100.64.0.3",
+        online: true,
+      },
+      {
+        name: "Production SSH",
+        port: "tcp:22",
+        host: "bastion.mesh.example.com",
+        ip: "100.64.0.4",
+        online: true,
+        ssh: { user: "deploy", command: "ssh deploy@bastion.mesh.example.com" },
+      },
+      {
+        name: "Offline portal",
+        port: "tcp:443",
+        host: "offline.apps.example.com",
+        ip: "100.64.0.5",
+        online: false,
+        url: "https://offline.apps.example.com",
+      },
+      {
+        name: "Unavailable app",
+        port: "tcp:8443",
+      },
+      {
+        name: "Unsafe scheme",
+        port: "tcp:443",
+        host: "evil.example.com",
+        online: true,
+        url: "javascript:alert(1)",
+      },
+    ],
+    devicesAvailable: true,
+    devices: [],
+  });
+  await settle();
+
+  const rows = memberMain.querySelectorAll(".member-service-row");
+  assert.equal(rows.length, 6);
+
+  // Row 0: standard HTTPS web service renders Open link + Copy button
+  const dashOpen = rows[0].querySelector("a");
+  assert.ok(dashOpen);
+  assert.equal(dashOpen.textContent, "Open");
+  assert.equal(dashOpen.getAttribute("href"), "https://dashboard.apps.example.com/");
+  assert.equal(dashOpen.getAttribute("target"), "_blank");
+  assert.equal(dashOpen.getAttribute("rel"), "noopener noreferrer");
+  assert.ok(rows[0].textContent.includes("dashboard.apps.example.com"));
+  const dashCopy = rows[0].querySelector("button");
+  await dashCopy.dispatch("click");
+  assert.equal(copied.at(-1), "dashboard.apps.example.com");
+  assert.equal(toastEl.hidden, false);
+  assert.ok(toastEl.textContent.includes("copied to clipboard"));
+
+  // Row 1: non-standard port renders host:port + Copy only (no Open link)
+  assert.equal(rows[1].querySelector("a"), null);
+  assert.ok(rows[1].textContent.includes("grafana.mesh.example.com:3000"));
+  await rows[1].querySelector("button").dispatch("click");
+  assert.equal(copied.at(-1), "grafana.mesh.example.com:3000");
+
+  // Row 2: SSH service renders code command + Copy only
+  assert.equal(rows[2].querySelector("a"), null);
+  const sshCode = rows[2].querySelector("code.member-service-command");
+  assert.ok(sshCode);
+  assert.equal(sshCode.textContent, "ssh deploy@bastion.mesh.example.com");
+  await rows[2].querySelector("button").dispatch("click");
+  assert.equal(copied.at(-1), "ssh deploy@bastion.mesh.example.com");
+  assert.ok(toastEl.textContent.includes("SSH command copied to clipboard"));
+
+  // Row 3: Offline destination omits Open link and displays Offline badge
+  assert.equal(rows[3].querySelector("a"), null);
+  assert.ok(rows[3].textContent.includes("Offline"));
+  assert.ok(rows[3].querySelector("button"), "Copy still available for known host");
+
+  // Row 4: Unavailable address displays fallback text and no buttons/links
+  assert.equal(rows[4].querySelector("a"), null);
+  assert.equal(rows[4].querySelector("button"), null);
+  assert.ok(rows[4].textContent.includes("Address unavailable"));
+
+  // Row 5: Non-HTTP(S) URL scheme is blocked from rendering Open link
+  assert.equal(rows[5].querySelector("a"), null);
+
   for (const id of timers) clearTimeout(id);
 });
 

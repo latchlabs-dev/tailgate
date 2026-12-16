@@ -160,7 +160,7 @@ function openSetupDrawer(data) {
         el("li", {}, el("strong", {}, "Install and open Tailscale."), el("p", {}, el("a", {href: "https://tailscale.com/download", target: "_blank", rel: "noopener noreferrer"}, "Download Tailscale"), " on your work device. If it's already installed, open it and continue.")),
         el("li", {}, el("strong", {}, "Choose the company server."), onboarding),
         el("li", {}, el("strong", {}, "Sign in with your company Google account."), el("p", {}, "Follow the sign-in link opened or shown by Tailscale. In the browser, choose ", el("strong", {}, data.email), ". If Google selects a personal account, choose Use another account. Finish the browser confirmation and any device or VPN permission prompts.")),
-        el("li", {}, el("strong", {}, "Check your device, then open your work tools."), el("p", {}, "Return to this page and select Check device status. Once your device shows Approved, keep Tailscale connected and open the service link provided by your administrator."))),
+        el("li", {}, el("strong", {}, "Check your device, then open your work tools."), el("p", {}, "Return to this page and select Check device status. Once your device shows Approved, keep Tailscale connected and open or copy your service links and SSH commands from the Active services card."))),
       el("p", {class: "member-help-note"}, "Device missing? Check that Tailscale is using the company server above and the same Google account shown on this page.")
     );
   } else {
@@ -261,16 +261,90 @@ function renderTopHeader(email) {
   );
 }
 
+function safeServiceURL(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!/^https?:\/\/[^/\s?#]+(?:\/[^\s]*)?$/i.test(trimmed)) return "";
+  if (typeof URL === "function") {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      return parsed.href;
+    } catch {
+      return "";
+    }
+  }
+  return trimmed;
+}
+
+function formatServiceTarget(svc) {
+  if (svc.ssh?.command) return svc.ssh.command;
+  const host = typeof svc.host === "string" ? svc.host.trim() : "";
+  if (!host) return "";
+  if (svc.port === "tcp:443" || svc.port === "tcp:80") return host;
+  const match = /^(?:tcp|udp):(\d+)$/.exec(svc.port || "");
+  if (!match) return host;
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return `${formattedHost}:${match[1]}`;
+}
+
+function renderServiceRow(svc) {
+  const isSSH = Boolean(svc.ssh?.command);
+  const targetText = formatServiceTarget(svc);
+  const openURL = svc.online === false ? "" : safeServiceURL(svc.url);
+
+  const targetChildren = [];
+  let targetEl = null;
+  if (targetText) {
+    targetEl = isSSH
+      ? el("code", {class: "member-service-command"}, targetText)
+      : el("span", {class: "member-service-host"}, targetText);
+    targetChildren.push(targetEl);
+    if (svc.online === false) {
+      targetChildren.push(el("span", {class: "member-badge member-badge-neutral"}, "Offline"));
+    }
+    if (isSSH && svc.ssh.checkPeriod) {
+      targetChildren.push(el("span", {class: "member-badge member-badge-neutral"}, "Check " + svc.ssh.checkPeriod));
+    }
+  } else {
+    targetChildren.push(el("span", {class: "member-service-unavailable", role: "status"}, "Address unavailable"));
+  }
+
+  const actions = [];
+  if (openURL) {
+    actions.push(el("a", {
+      class: "secondary member-service-action",
+      href: openURL,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      "aria-label": "Open " + svc.name
+    }, "Open"));
+  }
+  if (targetText) {
+    actions.push(button("Copy", "secondary member-service-action", () => TailgateOnboarding.copyText(targetText, {
+      targetElement: targetEl,
+      onStatus: showToast,
+      label: isSSH ? "SSH command" : svc.name
+    }), {"aria-label": isSSH ? "Copy SSH command for " + svc.name : "Copy address for " + svc.name}));
+  }
+
+  return el("div", {class: "member-service-row"},
+    el("div", {class: "member-service-top"},
+      el("span", {class: "member-service-name"}, svc.name),
+      el("span", {class: "member-port-pill"}, svc.port)
+    ),
+    el("div", {class: "member-service-connect"},
+      el("div", {class: "member-service-target"}, ...targetChildren),
+      actions.length ? el("div", {class: "member-service-actions"}, ...actions) : null
+    )
+  );
+}
+
 function renderServicesCard(services) {
   const count = services.length;
   const countText = count + (count === 1 ? " grant" : " grants");
   const list = count
-    ? el("div", {class: "member-list"}, ...services.map(svc =>
-        el("div", {class: "member-service-row"},
-          el("span", {class: "member-service-name"}, svc.name),
-          el("span", {class: "member-port-pill"}, svc.port)
-        )
-      ))
+    ? el("div", {class: "member-list"}, ...services.map(renderServiceRow))
     : el("div", {class: "member-empty"}, "No active service grants yet. Use Request another service to ask an administrator for access.");
   return el("section", {class: "member-card"},
     el("div", {class: "member-card-head"},
