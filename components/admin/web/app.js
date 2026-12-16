@@ -780,6 +780,81 @@ function badges(n, approvalById, isExpired = expired(n)) {
     values.push(el("span", { class: "badge amber" }, "Pending routes"));
   return values.length ? el("div", { class: "badges" }, values) : null;
 }
+function duplicateHostnamePill(wf) {
+  const ids = wf?.duplicate_hostname_ids;
+  if (!ids || !ids.length) return null;
+  const others = ids.map((id) => "#" + id).join(", ");
+  return el(
+    "span",
+    {
+      class: "pill amber diag-pill",
+      title: `Other devices share this hostname: ${others}`,
+    },
+    `Duplicate hostname (${others})`,
+  );
+}
+function staleDevicePill(wf) {
+  if (!wf?.stale) return null;
+  const days = wf.stale_days ? `${wf.stale_days}d` : ">30d";
+  return el(
+    "span",
+    {
+      class: "pill muted diag-pill",
+      title: "Offline for more than 30 days",
+    },
+    `Stale (${days} offline)`,
+  );
+}
+function diagnosticPillsRow(wf) {
+  const dup = duplicateHostnamePill(wf);
+  const stale = staleDevicePill(wf);
+  if (!dup && !stale) return null;
+  return el("div", { class: "diag-pills" }, dup, stale);
+}
+function readinessRow(wf, { compact = false } = {}) {
+  const r = wf?.readiness;
+  if (!r) return null;
+  const grants = Number(r.grant_count || 0);
+  const isReady = Boolean(r.enrolled && r.approved && r.active_tag && grants > 0);
+  const gates = [
+    { label: "Enrolled", ok: Boolean(r.enrolled) },
+    { label: "Approved", ok: Boolean(r.approved) },
+    { label: "Active tag", ok: Boolean(r.active_tag) },
+    { label: `${grants} ${grants === 1 ? "grant" : "grants"}`, ok: grants > 0 },
+  ];
+  const gateNodes = [];
+  gates.forEach((gate, i) => {
+    if (i > 0) {
+      gateNodes.push(
+        el("span", { class: "readiness-sep", "aria-hidden": "true" }, "→"),
+      );
+    }
+    gateNodes.push(
+      el(
+        "span",
+        { class: "readiness-gate " + (gate.ok ? "ok" : "missing") },
+        (gate.ok ? "✓ " : "○ ") + gate.label,
+      ),
+    );
+  });
+  return el(
+    "div",
+    {
+      class:
+        "readiness-block" +
+        (compact ? " compact" : "") +
+        (isReady ? " ready" : " not-ready"),
+    },
+    el("div", { class: "readiness-gates" }, gateNodes),
+    (!isReady || !compact) && r.summary
+      ? el(
+          "div",
+          { class: "readiness-summary" + (isReady ? " ready" : "") },
+          r.summary,
+        )
+      : null,
+  );
+}
 function status(n, isExpired = expired(n)) {
   const online = n.online && !isExpired;
   return el(
@@ -1354,6 +1429,15 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       el("h2", { id: "drawer-title" }, deviceName(n)),
       status(n),
       badges(n),
+      diagnosticPillsRow(receipt),
+      receipt?.readiness
+        ? el(
+            "section",
+            { class: "drawer-readiness-section" },
+            el("h3", {}, "Readiness"),
+            readinessRow(receipt, { compact: false }),
+          )
+        : null,
       primaryDl,
       routeSection,
       el("section", { class: "drawer-details-section" }, el("h3", {}, "Device details"), detailDl),
@@ -1778,6 +1862,7 @@ function machines() {
     const pendingRoutes = hasPendingRoutes(n);
     if (isOnline && !isExpired) connectedCount++;
     const approval = deviceApproval(n, approvalById);
+    const wfDevice = approvalById ? approvalById.get(n.id) : null;
     const haystack = machineHaystack(n, approval);
     let cb = null;
     let selectCell = null;
@@ -1820,6 +1905,8 @@ function machines() {
               devicePlatform(n),
             ),
             badges(n, approvalById, isExpired),
+            diagnosticPillsRow(wfDevice),
+            readinessRow(wfDevice, { compact: true }),
             ...(tags[n.id]?.length ? [el("div", {class: "secondary-text"}, tags[n.id].map(tag => labels[tag] || tag).join(" · "))] : []),
           ),
         ),
@@ -2601,6 +2688,8 @@ function approvals() {
       : null);
   section.append(card("Devices", deviceHeader, ...w.devices.map(n => el("div", {class: "rule-line" + (n.quarantined ? " device-quarantined" : "")},
     el("span", {}, n.name + " · " + (n.email || "No original owner") + " (#" + n.id + ")"),
+    duplicateHostnamePill(n),
+    staleDevicePill(n),
     n.approved && n.device_class && n.device_class !== "workload"
       ? el("span", {
           class: n.exclude_user_grants ? "pill amber" : "pill",
@@ -2629,7 +2718,8 @@ function approvals() {
         el("p", {}, "Remove this device from every source team and destination grant. Its protected tag and original identity receipt are retained. Delete and re-enroll to restore personal-device ownership."),
         error,
         el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), confirm));
-    }, { "data-focus-key": `approval-device-revoke:${n.id}` }) : null))));
+    }, { "data-focus-key": `approval-device-revoke:${n.id}` }) : null,
+    readinessRow(n, { compact: true })))));
   const deviceNames = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
   section.append(card("Pending proposals", ...(w.proposals || []).filter(p => p.status === "pending").map(p => el("div", {class:"card"},
     el("p", {}, p.comment || "Access change"), el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),

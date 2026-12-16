@@ -149,8 +149,12 @@ type pendingDevice struct {
 	Eligible          bool   `json:"eligible"`
 	Reason            string `json:"reason"`
 	Approved          bool   `json:"approved"`
-	Quarantined       bool   `json:"quarantined,omitempty"`
-	QuarantineReason  string `json:"quarantine_reason,omitempty"`
+	Quarantined          bool             `json:"quarantined,omitempty"`
+	QuarantineReason     string           `json:"quarantine_reason,omitempty"`
+	Readiness            *deviceReadiness `json:"readiness,omitempty"`
+	DuplicateHostnameIDs []string         `json:"duplicate_hostname_ids,omitempty"`
+	Stale                bool             `json:"stale,omitempty"`
+	StaleDays            int              `json:"stale_days,omitempty"`
 }
 type workflowView struct {
 	InheritedUnverified  bool                         `json:"inherited_unverified,omitempty"`
@@ -812,12 +816,15 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 		policyRaw, policyErr = a.currentPolicy(ctx)
 		policyAttempted = true
 	}
+	now := time.Now()
 	var (
 		invSnapshot inventorySnapshot
 		invErr      error
+		guardOK     bool
 	)
 	if invCfg != nil {
-		invSnapshot, invErr = invCfg.load(time.Now())
+		invSnapshot, invErr = invCfg.load(now)
+		guardOK = w.guardReady(now)
 	}
 
 	w.mu.RLock()
@@ -870,19 +877,25 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 			}
 		}
 	}
+	effectivePlan := w.effectiveBaselinePlan()
+	v.SSHAccess = w.sshAccessUnder(effectivePlan)
+	activeInvGrants := w.activeInventoryGrantsFor(effectivePlan, w.state.InventoryGrants, w.state.InventoryExpires, guardOK, now)
+	grantCounts := activeGrantCounts(effectivePlan, activeInvGrants, v.SSHAccess, w.state.Receipts)
+	dupHostnames := duplicateHostnamesByNode(nodes)
 	for _, n := range nodes {
 		ok, reason := w.eligible(n)
 		email := n.UserIdentity.Email
-		if r, exists := w.state.Receipts[n.ID]; exists {
-			email = r.Original.Email
-			v.Owners[n.ID] = r.Original
+		receipt, hasReceipt := w.state.Receipts[n.ID]
+		if hasReceipt {
+			email = receipt.Original.Email
+			v.Owners[n.ID] = receipt.Original
 		}
 		name := n.GivenName
 		if name == "" {
 			name = n.Name
 		}
 		pd := pendingDevice{ID: n.ID, Name: name, Email: email, Eligible: ok, Reason: reason, Approved: planDevices[n.ID]}
-		if receipt, exists := w.state.Receipts[n.ID]; exists && pd.Approved {
+		if hasReceipt && pd.Approved {
 			pd.ApprovalExpiry = receipt.Expiry
 			pd.ExpiryDisabled = receipt.ExpiryDisabled
 			pd.CanToggleExpiry = ok && !receipt.Workload && (receipt.ExpiryDisabled || !w.renewalDenied(receipt)) && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
@@ -890,7 +903,8 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 			pd.ExcludeUserGrants = receipt.excludesUserGrants()
 			pd.CanSetDeviceClass = ok && receipt.TransferApproval == "" && !receipt.Workload && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
 		}
-		if q, isQ := w.state.Quarantined[n.ID]; isQ {
+		q, isQ := w.state.Quarantined[n.ID]
+		if isQ {
 			pd.CanToggleExpiry = false
 			pd.CanSetDeviceClass = false
 			pd.Quarantined = true
@@ -899,9 +913,19 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 		if next, yes := w.transferCandidate(n); yes && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == "" {
 			pd.TransferTo = next.Original.Email
 		}
+		companyApproved := !pd.Approved && !hasReceipt && ok &&
+			w.state.AutoExcluded[n.ID] != nodeFingerprint(n) &&
+			w.approvedRequestForIdentity(n.UserIdentity.Email, n.UserIdentity.ProviderID) != nil
+		pd.Readiness = computeDeviceReadiness(n, ok, reason, pd.Approved, receipt, hasReceipt, q, isQ, companyApproved, grantCounts[n.ID])
+		if dups := dupHostnames[n.ID]; len(dups) > 0 {
+			pd.DuplicateHostnameIDs = dups
+		}
+		if stale, days := computeStaleNode(n, now); stale {
+			pd.Stale = true
+			pd.StaleDays = days
+		}
 		v.Devices = append(v.Devices, pd)
 	}
-	v.SSHAccess = w.sshAccessUnder(w.effectiveBaselinePlan())
 	v.ProposalSSH = map[string][]sshAccessStatus{}
 	v.ProposalEdges = map[string]planEdgeDiff{}
 	for _, p := range w.state.Proposals {
