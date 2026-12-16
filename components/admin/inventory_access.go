@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -29,6 +31,25 @@ type inventoryAccessConfig struct {
 		Fingerprint         string `json:"fingerprint"`
 	} `json:"bindings"`
 	Rules []inventoryAccessRule `json:"rules"`
+
+	cacheMu     sync.RWMutex
+	cache       *cachedInventorySnapshot
+	cacheParses atomic.Int64
+}
+
+type inventoryFileKey struct {
+	path    string
+	dev     uint64
+	ino     uint64
+	size    int64
+	modSec  int64
+	modNsec int64
+}
+
+type cachedInventorySnapshot struct {
+	key      inventoryFileKey
+	snapshot inventorySnapshot
+	digest   string
 }
 
 type inventoryAccessRule struct {
@@ -92,48 +113,89 @@ type inventorySnapshot struct {
 }
 
 func (c *inventoryAccessConfig) load(now time.Time) (inventorySnapshot, error) {
+	data, _, err := c.loadCached(now)
+	return data, err
+}
+
+func (c *inventoryAccessConfig) loadCached(now time.Time) (inventorySnapshot, string, error) {
 	var data inventorySnapshot
 	f, err := os.OpenFile(c.Snapshot, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return data, err
+		return data, "", err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return data, err
+		return data, "", err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	publisher := ok && c.PublisherUID != nil && stat.Uid == *c.PublisherUID && info.Mode().IsRegular() && info.Mode().Perm()&0027 == 0
 	if !publisher && !trustedWorkloadConfig(info) {
-		return data, errors.New("untrusted inventory snapshot")
+		return data, "", errors.New("untrusted inventory snapshot")
+	}
+	var key inventoryFileKey
+	if ok {
+		mod := info.ModTime()
+		key = inventoryFileKey{
+			path:    c.Snapshot,
+			dev:     uint64(stat.Dev),
+			ino:     uint64(stat.Ino),
+			size:    info.Size(),
+			modSec:  mod.Unix(),
+			modNsec: int64(mod.Nanosecond()),
+		}
+		c.cacheMu.RLock()
+		cached := c.cache
+		c.cacheMu.RUnlock()
+		if cached != nil && cached.key == key {
+			if cached.snapshot.Generated.After(now) || now.Sub(cached.snapshot.Generated) > time.Duration(c.MaxAgeSeconds)*time.Second {
+				return data, "", errors.New("invalid or expired inventory snapshot")
+			}
+			return cached.snapshot, cached.digest, nil
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxResponse+1))
 	if err != nil || len(raw) > maxResponse || uniqueJSON(raw) != nil {
-		return data, errors.New("invalid inventory snapshot")
+		return data, "", errors.New("invalid inventory snapshot")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&data); err != nil || data.Version != 1 || data.Devices == nil || data.Generated.After(now) || now.Sub(data.Generated) > time.Duration(c.MaxAgeSeconds)*time.Second {
-		return data, errors.New("invalid or expired inventory snapshot")
+		return data, "", errors.New("invalid or expired inventory snapshot")
 	}
-	return data, nil
+	hash := digest(data)
+	c.cacheParses.Add(1)
+	if ok {
+		c.cacheMu.Lock()
+		c.cache = &cachedInventorySnapshot{
+			key:      key,
+			snapshot: data,
+			digest:   hash,
+		}
+		c.cacheMu.Unlock()
+	}
+	return data, hash, nil
 }
 
 func (w *workflow) inventoryGrants(data inventorySnapshot) ([]compiledGrant, []inventoryAccessRule) {
+	return w.inventoryGrantsFor(w.effectiveBaselinePlan(), data)
+}
+
+func (w *workflow) inventoryGrantsFor(plan accessPlan, data inventorySnapshot) ([]compiledGrant, []inventoryAccessRule) {
 	c := w.inventoryAccess
 	var grants []compiledGrant
 	var origins []inventoryAccessRule
 	for _, rule := range c.Rules {
 		var src, dst []string
-		for _, id := range w.state.Plan.Devices {
+		for _, id := range plan.Devices {
 			r := w.state.Receipts[id]
-			if !r.Workload && r.Original.Provider == "oidc" && !expiredAt(r.Expiry) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(c.Groups[rule.Group], googleSubject(r.ProviderID)) {
+			if !r.excludesUserGrants() && r.Original.Provider == "oidc" && !expiredAt(r.effectiveExpiry()) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(c.Groups[rule.Group], googleSubject(r.ProviderID)) {
 				src = append(src, r.Tag)
 			}
 		}
 		for external, b := range c.Bindings {
 			r := w.state.Receipts[b.Node]
-			if data.Identities[external] == b.ExternalFingerprint && r.Fingerprint == b.Fingerprint && slices.Contains(w.state.Plan.Devices, b.Node) && !expiredAt(r.Expiry) && slices.Contains(data.Devices[external], rule.Tag) {
+			if data.Identities[external] == b.ExternalFingerprint && r.Fingerprint == b.Fingerprint && slices.Contains(plan.Devices, b.Node) && !expiredAt(r.effectiveExpiry()) && slices.Contains(data.Devices[external], rule.Tag) {
 				dst = append(dst, r.Tag)
 			}
 		}
@@ -148,15 +210,20 @@ func (w *workflow) inventoryGrants(data inventorySnapshot) ([]compiledGrant, []i
 }
 
 func (w *workflow) activeInventoryGrants(plan accessPlan) []compiledGrant {
-	if len(w.state.InventoryGrants) == 0 || w.inventoryAccess == nil || !w.guardReady(time.Now()) || time.Now().Unix() >= w.state.InventoryExpires {
+	now := time.Now()
+	return w.activeInventoryGrantsFor(plan, w.state.InventoryGrants, w.state.InventoryExpires, w.guardReady(now), now)
+}
+
+func (w *workflow) activeInventoryGrantsFor(plan accessPlan, grants []compiledGrant, expires int64, guardOK bool, now time.Time) []compiledGrant {
+	if len(grants) == 0 || w.inventoryAccess == nil || !guardOK || now.Unix() >= expires {
 		return nil
 	}
 	active := map[string]bool{}
 	sources := map[string]bool{}
 	for _, id := range plan.Devices {
 		r := w.state.Receipts[id]
-		active[r.Tag] = !expiredAt(r.Expiry)
-		sources[r.Tag] = active[r.Tag] && !r.Workload && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil
+		active[r.Tag] = !expiredAt(r.effectiveExpiry())
+		sources[r.Tag] = active[r.Tag] && !r.excludesUserGrants() && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil
 	}
 	filter := func(tags []string, allowed map[string]bool) []string {
 		var out []string
@@ -168,7 +235,7 @@ func (w *workflow) activeInventoryGrants(plan accessPlan) []compiledGrant {
 		return out
 	}
 	var out []compiledGrant
-	for _, g := range w.state.InventoryGrants {
+	for _, g := range grants {
 		g.Src = filter(g.Src, sources)
 		g.Dst = filter(g.Dst, active)
 		if len(g.Src) > 0 && len(g.Dst) > 0 {
@@ -178,59 +245,84 @@ func (w *workflow) activeInventoryGrants(plan accessPlan) []compiledGrant {
 	return out
 }
 
-// Called under the workflow lock after the live policy and receipts pass their guards.
-func (a *app) syncInventoryAccess(ctx context.Context) error {
-	w := a.workflow
-	var next []compiledGrant
-	var origins []inventoryAccessRule
-	updated := false
-	if c := w.inventoryAccess; c != nil && w.guardReady(time.Now()) {
-		data, err := c.load(time.Now())
-		if err == nil {
-			prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-			hash := digest(data)
-			if data.Generated.Before(prior) || (data.Generated.Equal(prior) && hash != w.state.InventoryDigest) {
-				if data.Generated.Equal(prior) && w.state.InventoryDigest != "conflict" {
-					// Neither version can reauthorize the device until a newer source read.
-					w.state.InventoryDigest = "conflict"
-					updated = true
-				}
-				err = errors.New("inventory snapshot rolled back or conflicts with accepted generation")
-			} else {
-				deadline := data.Generated.Add(time.Duration(c.MaxAgeSeconds) * time.Second).Unix()
-				next, origins = w.inventoryGrants(data)
-				tags := map[string]bool{}
-				for _, grant := range next {
-					for _, t := range grant.Src {
-						tags[t] = true
-					}
-					for _, t := range grant.Dst {
-						tags[t] = true
-					}
-				}
-				for _, r := range w.state.Receipts {
-					if !tags[r.Tag] {
-						continue
-					}
-					if until, err := time.Parse(time.RFC3339Nano, r.Expiry); err == nil && !until.IsZero() && until.Unix() < deadline {
-						deadline = until.Unix()
-					}
-				}
-				if time.Now().Unix() >= deadline {
-					next = nil
-					origins = nil
-				}
-				updated = w.state.InventoryDigest != hash || deadline != w.state.InventoryExpires
-				w.state.InventoryGeneration = data.Generated.UTC().Format(time.RFC3339Nano)
-				w.state.InventoryDigest = hash
-				w.state.InventoryExpires = deadline
+type inventoryComputedState struct {
+	grants      []compiledGrant
+	origins     []inventoryAccessRule
+	generation  string
+	digest      string
+	expires     int64
+	applyMeta   bool
+	metaChanged bool
+}
+
+// computeInventoryState computes the next inventory grants and generation
+// metadata purely from a pre-loaded snapshot and effectivePlan.
+// Caller must hold w.mu (read or write).
+func (w *workflow) computeInventoryState(effective accessPlan, guardOK, loaded bool, data inventorySnapshot, loadErr error, now time.Time) inventoryComputedState {
+	out := inventoryComputedState{
+		generation: w.state.InventoryGeneration,
+		digest:     w.state.InventoryDigest,
+		expires:    w.state.InventoryExpires,
+	}
+	c := w.inventoryAccess
+	if c == nil || !guardOK || !loaded {
+		return out
+	}
+	if loadErr == nil {
+		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
+		hash := digest(data)
+		if data.Generated.Before(prior) || (data.Generated.Equal(prior) && hash != w.state.InventoryDigest) {
+			if data.Generated.Equal(prior) && w.state.InventoryDigest != "conflict" {
+				out.digest = "conflict"
+				out.applyMeta = true
+				out.metaChanged = true
 			}
-		}
-		if err != nil {
-			log.Printf("inventory access: %v", err)
+			log.Printf("inventory access: inventory snapshot rolled back or conflicts with accepted generation")
+		} else {
+			deadline := data.Generated.Add(time.Duration(c.MaxAgeSeconds) * time.Second).Unix()
+			next, origins := w.inventoryGrantsFor(effective, data)
+			tags := map[string]bool{}
+			for _, grant := range next {
+				for _, t := range grant.Src {
+					tags[t] = true
+				}
+				for _, t := range grant.Dst {
+					tags[t] = true
+				}
+			}
+			for _, r := range w.state.Receipts {
+				if !tags[r.Tag] {
+					continue
+				}
+				if until, err := time.Parse(time.RFC3339Nano, r.effectiveExpiry()); err == nil && !until.IsZero() && until.Unix() < deadline {
+					deadline = until.Unix()
+				}
+			}
+			if now.Unix() >= deadline {
+				next = nil
+				origins = nil
+			}
+			out.applyMeta = true
+			out.generation = data.Generated.UTC().Format(time.RFC3339Nano)
+			out.digest = hash
+			out.expires = deadline
+			out.metaChanged = w.state.InventoryDigest != hash || deadline != w.state.InventoryExpires || w.state.InventoryGeneration != out.generation
+			out.grants = next
+			out.origins = origins
 		}
 	}
-	return a.setInventoryGrants(ctx, next, origins, updated)
+	if len(out.grants) > 0 && digest(out.grants) != digest(w.state.InventoryGrants) {
+		candidate := w.state
+		candidate.InventoryGrants = out.grants
+		candidate.InventoryOrigins = out.origins
+		encoded, err := json.MarshalIndent(candidate, "", "  ")
+		if err != nil || len(encoded) > maxResponse-4096 {
+			log.Print("inventory access exceeds ledger capacity; withdrawing derived grants")
+			out.grants = nil
+			out.origins = nil
+		}
+	}
+	return out
 }
 
 func (w *workflow) guardReady(now time.Time) bool {
@@ -249,62 +341,6 @@ func (w *workflow) guardReady(now time.Time) bool {
 	return err == nil && age >= 0 && age < 45*time.Second && strings.TrimSpace(string(raw)) == w.store.path
 }
 
-func (a *app) setInventoryGrants(ctx context.Context, next []compiledGrant, origins []inventoryAccessRule, updated bool) error {
-	w := a.workflow
-	if len(next) > 0 && digest(next) != digest(w.state.InventoryGrants) {
-		candidate := w.state
-		candidate.InventoryGrants = next
-		candidate.InventoryOrigins = origins
-		encoded, err := json.MarshalIndent(candidate, "", "  ")
-		// Leave room for the intent marker and the final audit entry. A
-		// configuration which cannot fit withdraws only derived grants.
-		if err != nil || len(encoded) > maxResponse-4096 {
-			log.Print("inventory access exceeds ledger capacity; withdrawing derived grants")
-			next = nil
-			origins = nil
-		}
-	}
-	same := digest(next) == digest(w.state.InventoryGrants)
-	if same && len(next) > 0 {
-		expected, err := w.compileAccess(w.state.Plan)
-		if err != nil {
-			return a.blockWorkflow("Cannot verify inventory policy")
-		}
-		expectedHash, _ := canonicalPolicy(expected)
-		same = expectedHash == w.state.PolicyHash
-	}
-	if same {
-		if updated || digest(origins) != digest(w.state.InventoryOrigins) {
-			w.state.InventoryOrigins = origins
-			if err := w.store.write(w.state); err != nil {
-				return a.blockWorkflow("Inventory generation persistence failed")
-			}
-		}
-		return nil
-	}
-	w.state.InventoryGrants = next
-	w.state.InventoryOrigins = origins
-	policy, err := w.compileAccess(w.state.Plan)
-	if err != nil {
-		return a.blockWorkflow("Inventory grant compilation failed")
-	}
-	w.state.Pending = "inventory-access"
-	if err = w.store.write(w.state); err != nil {
-		return a.blockWorkflow("Inventory intent persistence failed")
-	}
-	if err = a.putPolicy(ctx, policy); err != nil {
-		return a.blockWorkflow("Inventory access policy could not be verified")
-	}
-	w.state.Pending = ""
-	w.state.PolicyHash, _ = canonicalPolicy(policy)
-	w.state.Revision++
-	w.record("system", "inventory access updated", "")
-	if err = w.store.write(w.state); err != nil {
-		return a.blockWorkflow("Inventory approval persistence failed")
-	}
-	return nil
-}
-
 // Project the same persisted grants that were installed. Keep inherited
 // recipients out of editable direct permissions and future plan compilation.
 type inventoryAudience struct {
@@ -313,16 +349,32 @@ type inventoryAudience struct {
 	Destinations []string            `json:"destinations"`
 }
 
-func (a *app) inventoryAudience(ctx context.Context) ([]inventoryAudience, bool) {
-	w := a.workflow
+type parsedLivePolicy struct {
+	ok   bool
+	hash string
+	live compiledPolicy
+}
+
+func parseLivePolicy(raw string) parsedLivePolicy {
+	hash, err := canonicalPolicy(raw)
+	if err != nil {
+		return parsedLivePolicy{}
+	}
+	var live compiledPolicy
+	if json.Unmarshal([]byte(raw), &live) != nil {
+		return parsedLivePolicy{}
+	}
+	return parsedLivePolicy{ok: true, hash: hash, live: live}
+}
+
+// Caller must hold w.mu (RLock or Lock); performs no network, disk, or JSON/hash work.
+func (w *workflow) inventoryAudience(policy parsedLivePolicy) ([]inventoryAudience, bool) {
 	if len(w.state.InventoryGrants) == 0 {
 		return nil, w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
 	}
-	raw, err := a.currentPolicy(ctx)
-	hash, hashErr := canonicalPolicy(raw)
-	var live compiledPolicy
-	base := len(w.state.Plan.Grants) + len(w.state.Plan.Transport)
-	if err != nil || hashErr != nil || hash != w.state.PolicyHash || json.Unmarshal([]byte(raw), &live) != nil || base > len(live.Grants) {
+	effective := w.effectiveBaselinePlan()
+	base := len(effective.Grants) + len(effective.DeviceGrants) + len(effective.Transport)
+	if !policy.ok || policy.hash != w.state.PolicyHash || base > len(policy.live.Grants) {
 		return nil, true
 	}
 	includes := func(all, subset []string) bool {
@@ -334,7 +386,7 @@ func (a *app) inventoryAudience(ctx context.Context) ([]inventoryAudience, bool)
 		return true
 	}
 	var out []inventoryAudience
-	for _, g := range live.Grants[base:] {
+	for _, g := range policy.live.Grants[base:] {
 		row := inventoryAudience{Rule: inventoryAccessRule{Ports: g.IP}}
 		for i, saved := range w.state.InventoryGrants {
 			if i < len(w.state.InventoryOrigins) && slices.Equal(g.IP, saved.IP) && includes(saved.Src, g.Src) && includes(saved.Dst, g.Dst) {
@@ -345,7 +397,7 @@ func (a *app) inventoryAudience(ctx context.Context) ([]inventoryAudience, bool)
 				row.Rule = w.state.InventoryOrigins[i]
 			}
 		}
-		for _, id := range w.state.Plan.Devices {
+		for _, id := range effective.Devices {
 			r := w.state.Receipts[id]
 			if slices.Contains(g.Dst, r.Tag) {
 				row.Destinations = append(row.Destinations, id)
@@ -406,7 +458,7 @@ func (a *app) withdrawInventory(ctx context.Context) error {
 		return a.blockWorkflow("Policy drift during independent withdrawal")
 	}
 	var live, baseline compiledPolicy
-	base, err := compileAccess(w.state.Plan, w.state.Receipts)
+	base, err := compileAccess(w.effectiveBaselinePlan(), w.state.Receipts)
 	if err != nil || json.Unmarshal([]byte(base), &baseline) != nil || json.Unmarshal([]byte(raw), &live) != nil ||
 		len(live.Grants) < len(baseline.Grants) || digest(live.Grants[:len(baseline.Grants)]) != digest(baseline.Grants) {
 		return a.blockWorkflow("Unverified baseline during independent withdrawal")
@@ -455,7 +507,7 @@ func (a *app) checkInstalledBaseline(ctx context.Context) error {
 	}
 	hash, err := canonicalPolicy(raw)
 	var live, baseline compiledPolicy
-	expected, compileErr := compileAccess(w.state.Plan, w.state.Receipts)
+	expected, compileErr := compileAccess(w.effectiveBaselinePlan(), w.state.Receipts)
 	if err != nil || hash != w.state.PolicyHash || compileErr != nil || json.Unmarshal([]byte(expected), &baseline) != nil || json.Unmarshal([]byte(raw), &live) != nil || digest(baseline.Grants) != digest(live.Grants) {
 		return errors.New("installed policy contains unverified permissions")
 	}

@@ -132,12 +132,17 @@ def validate(spec, draft=False):
     ids, names = set(), set()
     for node in nodes:
         domain(node['hostname'])
-        require(isinstance(node['region_id'], int) and 1 <= node['region_id'] <= 65535,
+        require(type(node['region_id']) is int and 1 <= node['region_id'] <= 65535,
                 'invalid relay region id')
+        require(not (relay['mode'] == 'embedded' and node['region_id'] == 999),
+                'standalone relay region id collides with embedded relay 999')
         require(node['region_id'] not in ids and node['hostname'] not in names,
                 'duplicate relay region or hostname')
         ids.add(node['region_id']); names.add(node['hostname'])
         require(re.fullmatch(r'[a-z0-9-]+', node['code']), 'invalid relay code')
+        if 'name' in node:
+            require(isinstance(node['name'], str) and 1 <= len(node['name'].strip()) <= 80 and
+                    all(32 <= ord(ch) < 127 for ch in node['name']), 'invalid relay name')
         require(ipaddress.ip_address(node['ipv4']).version == 4, 'relay requires IPv4')
     services = spec.get('services', [])
     names, audiences = set(), {}
@@ -184,7 +189,7 @@ def render(spec, output, draft=False):
                   'verify_clients': True, 'stun_listen_addr': '0.0.0.0:3478',
                   'private_key_path': STATE + '/derp_private.key',
                   'automatically_add_embedded_derp_region': True},
-                  'urls': [], 'paths': [] if embedded else [CONFIG + '/derp.json'],
+                  'urls': [], 'paths': [CONFIG + '/derp.yaml'] if (not embedded or relay.get('nodes')) else [],
                   'auto_update_enabled': False, 'update_frequency': '3h'},
         'disable_check_updates': True,
         'node': {'expiry': '2160h', 'ephemeral': {'inactivity_timeout': '30m'}},
@@ -210,20 +215,25 @@ def render(spec, output, draft=False):
         config['derp']['server']['ipv4'] = c['public_ipv4']
     if draft and not (identity.get('allowed_domains') or identity.get('allowed_users')):
         config['oidc']['allowed_users'] = ['unconfigured@invalid.example']
-    mapping = {'Regions':{}}
-    for node in relay.get('nodes', []):
-        mapping['Regions'][str(node['region_id'])] = {
-            'RegionID':node['region_id'], 'RegionCode':node['code'], 'RegionName':node['code'],
-            'Nodes':[{'Name':node['code'], 'RegionID':node['region_id'],
-                      'HostName':node['hostname'], 'IPv4':node['ipv4'], 'IPv6':'none',
-                      'DERPPort':443, 'STUNPort':3478}]}
+    # Headscale 0.29.8 uses yaml.v3. Region IDs must be integer keys.
+    # JSON flow mappings keep all user-supplied strings safely quoted in YAML.
+    lines = ['regions:' if relay.get('nodes') else 'regions: {}']
+    for node in sorted(relay.get('nodes', []), key=lambda n: n['region_id']):
+        rid = node['region_id']
+        region = {
+            'regionid': rid, 'regioncode': node['code'], 'regionname': node.get('name', node['code']),
+            'nodes': [{'name': node['code'], 'regionid': rid,
+                       'hostname': node['hostname'], 'ipv4': node['ipv4'], 'ipv6': 'none',
+                       'derpport': 443, 'stunport': 3478}]}
+        lines.append(f'  {rid}: {json.dumps(region)}')
     records = [{'name':s['name'], 'type':'A', 'value':s['address']}
                for s in sorted(spec.get('services', []), key=lambda x:x['name'])]
     files = {'headscale.json':config, 'policy.json':spec['policy'], 'records.json':records,
-             'derp.json':mapping, 'manifest.json':{'schema_version':1, 'draft':draft,
+             'manifest.json':{'schema_version':1, 'draft':draft,
                'controller':c['hostname'], 'components':read_json(ROOT / 'versions.lock.json')['components'],
                'input_sha256':hashlib.sha256(json.dumps(spec,sort_keys=True).encode()).hexdigest()}}
     output.mkdir(parents=True, exist_ok=True)
+    (output / 'derp.yaml').write_text('\n'.join(lines) + '\n')
     for name, data in files.items():
         (output / name).write_text(json.dumps(data, indent=2, sort_keys=True) + '\n')
     values = {'HOST':c['hostname'], 'BACKEND':c['listen'],

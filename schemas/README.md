@@ -12,7 +12,7 @@ Policy must contain an explicit `grants` list. The upstream Headscale policy val
 
 Optional `policy_storage` selects `file` (default) or `database` for the approval UI. Database mode still emits `policy.json` as the explicit initializer; the deployment must initialize and verify it using the pinned Headscale offline CLI before starting any listener. An unset database policy is not deny-all. After activation, the UI's durable ledger and policy database are authoritative together; rerendering the initializer must never reset approved runtime access.
 
-`relay.mode` is `embedded` or `standalone`. Standalone nodes require unique `region_id`, `code`, `hostname` and `ipv4`. IPv6 relay advertisement is deliberately disabled until individually qualified. No public relay map is included. Controller and relay certificates are DNS-01 files managed separately from Headscale.
+`relay.mode` is `embedded` or `standalone`. Standalone nodes require unique `region_id`, `code`, `hostname`, `ipv4`, and an optional display `name`. When `relay.mode` is `embedded`, optional `relay.nodes` may also be supplied alongside embedded region `999` (non-999 region IDs) to render a hybrid `/etc/tailgate/derp.yaml` and `/verify` allowlist. IPv6 relay advertisement is deliberately disabled until individually qualified. No public relay map is included. Controller and relay certificates are DNS-01 files managed separately from Headscale.
 
 `--draft` permits missing client ID, admission filters and certificate contact/provider for planning previews. It substitutes an impossible example-domain admission identity when no filter exists. Draft output is marked in `manifest.json` and **must never activate**. Deploy tooling rerenders strict input and refuses drafts.
 

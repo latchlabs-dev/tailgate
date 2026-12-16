@@ -32,12 +32,14 @@ type accessGrant struct {
 	Ports        []string `json:"ports"`
 }
 type accessPlan struct {
-	Devices   []string         `json:"device_ids"`
-	Teams     []accessTeam     `json:"teams"`
-	Grants    []accessGrant    `json:"grants"`
-	Transport []transportGrant `json:"transport_grants,omitempty"`
+	Devices      []string             `json:"device_ids"`
+	Teams        []accessTeam         `json:"teams"`
+	Grants       []accessGrant        `json:"grants"`
+	DeviceGrants []deviceServiceGrant `json:"device_grants,omitempty"`
+	Transport    []transportGrant     `json:"transport_grants,omitempty"`
 }
 type approvalNode struct {
+	projectedDeadline string // internal only, never decoded from inventory
 	node
 	MachineKey   string `json:"machineKey"`
 	UserIdentity struct {
@@ -46,15 +48,22 @@ type approvalNode struct {
 	} `json:"user"`
 }
 type deviceReceipt struct {
-	ID            string `json:"id"`
-	Fingerprint   string `json:"fingerprint"`
-	Tag           string `json:"tag"`
-	Original      user   `json:"original"`
-	ProviderID    string `json:"provider_id"`
-	Expiry        string `json:"expiry"`
-	ApprovedAt    string `json:"approved_at"`
-	Workload      bool   `json:"workload,omitempty"`
-	EnrollmentTag string `json:"enrollment_tag,omitempty"`
+	TransferApproval string `json:"transfer_approval,omitempty"`
+	// The containing receipt binds this pre-tag deadline to the original
+	// identity, exact machine, node ID and unique approval tag.
+	PendingRenewal    string `json:"pending_renewal,omitempty"`
+	ExpiryDisabled    bool   `json:"expiry_disabled,omitempty"`
+	ID                string `json:"id"`
+	Fingerprint       string `json:"fingerprint"`
+	Tag               string `json:"tag"`
+	Original          user   `json:"original"`
+	ProviderID        string `json:"provider_id"`
+	Expiry            string `json:"expiry"`
+	ApprovedAt        string `json:"approved_at"`
+	Workload          bool   `json:"workload,omitempty"`
+	EnrollmentTag     string `json:"enrollment_tag,omitempty"`
+	DeviceClass       string `json:"device_class,omitempty"`
+	ExcludeUserGrants bool   `json:"exclude_user_grants,omitempty"`
 }
 
 // Workload admission is an operator-installed, exact-key pin, never a tag-wide grant.
@@ -84,28 +93,32 @@ type workflowAudit struct {
 	Detail   string `json:"detail,omitempty"`
 }
 type workflowState struct {
-	InventoryGeneration string                   `json:"inventory_generation,omitempty"`
-	InventoryDigest     string                   `json:"inventory_digest,omitempty"`
-	InventoryExpires    int64                    `json:"inventory_expires,omitempty"`
-	InventoryOrigins    []inventoryAccessRule    `json:"inventory_origins,omitempty"`
-	InventoryGrants     []compiledGrant          `json:"inventory_grants,omitempty"`
-	UserAccess          []userServiceAccess      `json:"user_access,omitempty"`
-	Services            []serviceDefinition      `json:"services,omitempty"`
-	Version             int                      `json:"version"`
-	Revision            uint64                   `json:"revision"`
-	Plan                accessPlan               `json:"plan"`
-	Receipts            map[string]deviceReceipt `json:"receipts"`
-	Proposals           []accessProposal         `json:"proposals"`
-	Audit               []workflowAudit          `json:"audit"`
-	MemberAudit         []workflowAudit          `json:"member_audit,omitempty"`
-	PolicyHash          string                   `json:"policy_hash"`
-	Pending             string                   `json:"pending"`
-	Blocked             string                   `json:"blocked"`
-	BlockedDetail       string                   `json:"blocked_detail,omitempty"`
-	DenialVerified      bool                     `json:"denial_verified"`
-	LastPlan            *accessPlan              `json:"last_plan,omitempty"`
-	Requests            []companyRequest         `json:"requests,omitempty"`
-	AutoExcluded        map[string]string        `json:"auto_excluded,omitempty"`
+	InventoryGeneration string                       `json:"inventory_generation,omitempty"`
+	InventoryDigest     string                       `json:"inventory_digest,omitempty"`
+	InventoryExpires    int64                        `json:"inventory_expires,omitempty"`
+	InventoryOrigins    []inventoryAccessRule        `json:"inventory_origins,omitempty"`
+	InventoryGrants     []compiledGrant              `json:"inventory_grants,omitempty"`
+	UserAccess          []userServiceAccess          `json:"user_access,omitempty"`
+	Services            []serviceDefinition          `json:"services,omitempty"`
+	Version             int                          `json:"version"`
+	Revision            uint64                       `json:"revision"`
+	Plan                accessPlan                   `json:"plan"`
+	Receipts            map[string]deviceReceipt     `json:"receipts"`
+	Proposals           []accessProposal             `json:"proposals"`
+	Audit               []workflowAudit              `json:"audit"`
+	MemberAudit         []workflowAudit              `json:"member_audit,omitempty"`
+	PolicyHash          string                       `json:"policy_hash"`
+	Pending             string                       `json:"pending"`
+	Blocked             string                       `json:"blocked"`
+	BlockedDetail       string                       `json:"blocked_detail,omitempty"`
+	DenialVerified      bool                         `json:"denial_verified"`
+	LastPlan            *accessPlan                  `json:"last_plan,omitempty"`
+	EffectivePlan       *accessPlan                  `json:"effective_plan,omitempty"`
+	Quarantined         map[string]quarantinedDevice `json:"quarantined,omitempty"`
+	Degraded            string                       `json:"degraded,omitempty"`
+	WritesPaused        bool                         `json:"writes_paused,omitempty"`
+	Requests            []companyRequest             `json:"requests,omitempty"`
+	AutoExcluded        map[string]string            `json:"auto_excluded,omitempty"`
 }
 type workflow struct {
 	guardHeartbeat    string
@@ -123,41 +136,59 @@ type workflow struct {
 	state     workflowState
 }
 type pendingDevice struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Email    string `json:"email"`
-	Eligible bool   `json:"eligible"`
-	Reason   string `json:"reason"`
-	Approved bool   `json:"approved"`
+	TransferTo        string `json:"transfer_to,omitempty"`
+	ApprovalExpiry    string `json:"approval_expiry,omitempty"`
+	ExpiryDisabled    bool   `json:"expiry_disabled,omitempty"`
+	CanToggleExpiry   bool   `json:"can_toggle_expiry,omitempty"`
+	DeviceClass       string `json:"device_class,omitempty"`
+	ExcludeUserGrants bool   `json:"exclude_user_grants,omitempty"`
+	CanSetDeviceClass bool   `json:"can_set_device_class,omitempty"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Email             string `json:"email"`
+	Eligible          bool   `json:"eligible"`
+	Reason            string `json:"reason"`
+	Approved          bool   `json:"approved"`
+	Quarantined          bool             `json:"quarantined,omitempty"`
+	QuarantineReason     string           `json:"quarantine_reason,omitempty"`
+	Readiness            *deviceReadiness `json:"readiness,omitempty"`
+	DuplicateHostnameIDs []string         `json:"duplicate_hostname_ids,omitempty"`
+	Stale                bool             `json:"stale,omitempty"`
+	StaleDays            int              `json:"stale_days,omitempty"`
 }
 type workflowView struct {
-	InheritedUnverified  bool                  `json:"inherited_unverified,omitempty"`
-	Inherited            []inventoryAudience   `json:"inherited_access,omitempty"`
-	InventoryRules       []inventoryAccessRule `json:"inventory_rules,omitempty"`
-	InventoryUnavailable bool                  `json:"inventory_unavailable,omitempty"`
-	InventoryCounts      map[string]int        `json:"inventory_counts,omitempty"`
-	InventoryTags        map[string][]string   `json:"inventory_tags,omitempty"`
-	InventoryLabels      map[string]string     `json:"inventory_labels,omitempty"`
-	Users                []permissionUser      `json:"users"`
-	ServiceAccess        []userServiceAccess   `json:"service_access"`
-	Services             []serviceDefinition   `json:"services"`
-	Revision             uint64                `json:"revision"`
-	Inventory            string                `json:"inventory"`
-	Writes               bool                  `json:"writes"`
-	Blocked              string                `json:"blocked"`
-	BlockedDetail        string                `json:"blocked_detail,omitempty"`
-	DenialVerified       bool                  `json:"denial_verified"`
-	Plan                 accessPlan            `json:"plan"`
-	LastPlan             *accessPlan           `json:"last_plan,omitempty"`
-	Devices              []pendingDevice       `json:"devices"`
-	Proposals            []accessProposal      `json:"proposals"`
-	Audit                []workflowAudit       `json:"audit"`
-	Owners               map[string]user       `json:"original_owners"`
-	Requests             []companyRequest      `json:"requests"`
+	InheritedUnverified  bool                         `json:"inherited_unverified,omitempty"`
+	Inherited            []inventoryAudience          `json:"inherited_access,omitempty"`
+	InventoryRules       []inventoryAccessRule        `json:"inventory_rules,omitempty"`
+	InventoryUnavailable bool                         `json:"inventory_unavailable,omitempty"`
+	InventoryCounts      map[string]int               `json:"inventory_counts,omitempty"`
+	InventoryTags        map[string][]string          `json:"inventory_tags,omitempty"`
+	InventoryLabels      map[string]string            `json:"inventory_labels,omitempty"`
+	Users                []permissionUser             `json:"users"`
+	ServiceAccess        []userServiceAccess          `json:"service_access"`
+	Services             []serviceDefinition          `json:"services"`
+	Revision             uint64                       `json:"revision"`
+	Inventory            string                       `json:"inventory"`
+	Writes               bool                         `json:"writes"`
+	Blocked              string                       `json:"blocked"`
+	BlockedDetail        string                       `json:"blocked_detail,omitempty"`
+	DenialVerified       bool                         `json:"denial_verified"`
+	Plan                 accessPlan                   `json:"plan"`
+	LastPlan             *accessPlan                  `json:"last_plan,omitempty"`
+	EffectivePlan        *accessPlan                  `json:"effective_plan,omitempty"`
+	Quarantined          map[string]quarantinedDevice `json:"quarantined,omitempty"`
+	Degraded             string                       `json:"degraded,omitempty"`
+	WritesPaused         bool                         `json:"writes_paused,omitempty"`
+	Devices              []pendingDevice              `json:"devices"`
+	Proposals            []accessProposal             `json:"proposals"`
+	Audit                []workflowAudit              `json:"audit"`
+	Owners               map[string]user              `json:"original_owners"`
+	Requests             []companyRequest             `json:"requests"`
 	// SSH logins the applied plan activates, and those each pending proposal
 	// would activate, so reviewers see host-account access before approving.
-	SSHAccess   []sshAccessStatus            `json:"ssh_access"`
-	ProposalSSH map[string][]sshAccessStatus `json:"proposal_ssh_access"`
+	SSHAccess     []sshAccessStatus            `json:"ssh_access"`
+	ProposalSSH   map[string][]sshAccessStatus `json:"proposal_ssh_access"`
+	ProposalEdges map[string]planEdgeDiff      `json:"proposal_edges,omitempty"`
 }
 type compiledGrant struct {
 	Src []string         `json:"src"`
@@ -265,11 +296,11 @@ func loadWorkflow(path string) (*workflow, error) {
 		w.store.close()
 		return nil, errors.New("invalid approval ledger")
 	}
-	if err := validateUserAccess(w.state.UserAccess); err != nil {
+	if err := validateServices(w.state.Services); err != nil {
 		w.store.close()
 		return nil, err
 	}
-	if err := validateServices(w.state.Services); err != nil {
+	if err := validateUserAccessAgainstServices(w.state.UserAccess, w.state.Services); err != nil {
 		w.store.close()
 		return nil, err
 	}
@@ -288,6 +319,21 @@ func loadWorkflow(path string) (*workflow, error) {
 		if receipt.Workload {
 			identityValid = receipt.ProviderID == "" && receipt.Original.Provider == "" && receipt.Original.Email == "" && workloadTag.MatchString(receipt.EnrollmentTag) && !strings.HasPrefix(receipt.EnrollmentTag, "tag:tailgate-")
 		}
+		if receipt.PendingRenewal != "" {
+			deadline, err := time.Parse(time.RFC3339Nano, receipt.PendingRenewal)
+			if receipt.Workload || err != nil || deadline.IsZero() {
+				w.store.close()
+				return nil, errors.New("invalid pending human renewal")
+			}
+		}
+		if receipt.DeviceClass != "" && receipt.DeviceClass != "personal" && receipt.DeviceClass != "shared" {
+			w.store.close()
+			return nil, errors.New("invalid device class in approval receipt")
+		}
+		if receipt.Workload && (receipt.DeviceClass != "" || receipt.ExcludeUserGrants) {
+			w.store.close()
+			return nil, errors.New("workload receipt cannot set human device class")
+		}
 		if !idPattern.MatchString(id) || receipt.ID != id || !approvalTag.MatchString(receipt.Tag) || !sha256Hex.MatchString(receipt.Fingerprint) || !identityValid {
 			w.store.close()
 			return nil, errors.New("invalid original identity approval receipt")
@@ -297,22 +343,141 @@ func loadWorkflow(path string) (*workflow, error) {
 		w.store.close()
 		return nil, errors.New("invalid approval policy fingerprint")
 	}
+	if len(w.state.Quarantined) > 512 {
+		w.store.close()
+		return nil, errors.New("invalid approval quarantine ledger")
+	}
+	for id, q := range w.state.Quarantined {
+		if !idPattern.MatchString(id) || q.ID != id {
+			w.store.close()
+			return nil, errors.New("invalid approval quarantine entry")
+		}
+	}
+	if err := validateStoredEffectivePlan(w); err != nil {
+		w.store.close()
+		return nil, err
+	}
 	if w.state.Pending != "" {
-		w.state.Blocked = "An interrupted policy transition requires reconciliation"
+		if w.state.Blocked == "" {
+			w.state.Blocked = "An interrupted policy transition requires reconciliation"
+		}
+		w.state.DenialVerified = false
+		w.state.Pending = ""
 	}
 	return w, nil
+}
+
+func validateStoredEffectivePlan(w *workflow) error {
+	if w.state.EffectivePlan == nil {
+		return nil
+	}
+	ep := w.state.EffectivePlan
+	if len(ep.Devices) > 512 || len(ep.Teams) > 64 || len(ep.Grants) > 128 {
+		return errors.New("invalid effective approval plan")
+	}
+	planDevices := make(map[string]bool, len(w.state.Plan.Devices))
+	for _, id := range w.state.Plan.Devices {
+		planDevices[id] = true
+	}
+	effDevices := make(map[string]bool, len(ep.Devices))
+	for _, id := range ep.Devices {
+		if !idPattern.MatchString(id) || effDevices[id] || !planDevices[id] {
+			return errors.New("invalid effective approval plan")
+		}
+		if _, quarantined := w.state.Quarantined[id]; quarantined {
+			return errors.New("invalid effective approval plan")
+		}
+		if _, hasReceipt := w.state.Receipts[id]; !hasReceipt {
+			return errors.New("invalid effective approval plan")
+		}
+		effDevices[id] = true
+	}
+	teams := make(map[string]bool, len(ep.Teams))
+	for _, t := range ep.Teams {
+		if !teamName.MatchString(t.Name) || teams[t.Name] || len(t.Devices) == 0 {
+			return errors.New("invalid effective approval plan")
+		}
+		teams[t.Name] = true
+		seen := make(map[string]bool, len(t.Devices))
+		for _, id := range t.Devices {
+			if !effDevices[id] || seen[id] {
+				return errors.New("invalid effective approval plan")
+			}
+			seen[id] = true
+		}
+	}
+	for _, g := range ep.Grants {
+		if !teams[g.Team] || len(g.Destinations) == 0 || len(g.Ports) == 0 || len(g.Ports) > 32 {
+			return errors.New("invalid effective approval plan")
+		}
+		seen := make(map[string]bool, len(g.Destinations))
+		for _, id := range g.Destinations {
+			if !effDevices[id] || seen[id] {
+				return errors.New("invalid effective approval plan")
+			}
+			seen[id] = true
+		}
+		seenPorts := make(map[string]bool, len(g.Ports))
+		for _, port := range g.Ports {
+			m := exactPort.FindStringSubmatch(port)
+			var number int
+			if len(m) != 3 {
+				return errors.New("invalid effective approval plan")
+			}
+			_, _ = fmt.Sscanf(m[2], "%d", &number)
+			if number > 65535 || seenPorts[port] {
+				return errors.New("invalid effective approval plan")
+			}
+			seenPorts[port] = true
+		}
+	}
+	if err := validateDeviceGrants(ep.DeviceGrants, effDevices); err != nil {
+		return errors.New("invalid effective approval plan")
+	}
+	if err := validateTransport(ep.Transport, effDevices, w); err != nil {
+		return errors.New("invalid effective approval plan")
+	}
+	return nil
+}
+
+func canonicalizePlan(p *accessPlan) error {
+	if len(p.Devices) > 512 || len(p.Teams) > 64 || len(p.Grants) > 128 {
+		return errors.New("plan exceeds workflow limits")
+	}
+	if p.Devices == nil {
+		p.Devices = []string{}
+	}
+	if p.Teams == nil {
+		p.Teams = []accessTeam{}
+	}
+	if p.Grants == nil {
+		p.Grants = []accessGrant{}
+	}
+	slices.Sort(p.Devices)
+	for i := range p.Teams {
+		slices.Sort(p.Teams[i].Devices)
+	}
+	slices.SortFunc(p.Teams, func(a, b accessTeam) int { return strings.Compare(a.Name, b.Name) })
+	for i := range p.Grants {
+		slices.Sort(p.Grants[i].Destinations)
+		slices.Sort(p.Grants[i].Ports)
+	}
+	sortGrantsByDigest(p.Grants)
+	canonicalizeDeviceGrants(p.DeviceGrants)
+	return nil
 }
 func emptyPlan() accessPlan {
 	return accessPlan{Devices: []string{}, Teams: []accessTeam{}, Grants: []accessGrant{}}
 }
 func planHasAccess(p accessPlan) bool {
-	return len(p.Devices) > 0 || len(p.Teams) > 0 || len(p.Grants) > 0 || len(p.Transport) > 0
+	return len(p.Devices) > 0 || len(p.Teams) > 0 || len(p.Grants) > 0 || len(p.DeviceGrants) > 0 || len(p.Transport) > 0
 }
 func clonePlan(p accessPlan) accessPlan {
 	out := accessPlan{
-		Devices: append([]string{}, p.Devices...),
-		Teams:   make([]accessTeam, len(p.Teams)),
-		Grants:  make([]accessGrant, len(p.Grants)),
+		Devices:      append([]string{}, p.Devices...),
+		Teams:        make([]accessTeam, len(p.Teams)),
+		Grants:       make([]accessGrant, len(p.Grants)),
+		DeviceGrants: cloneDeviceGrants(p.DeviceGrants),
 	}
 	if out.Devices == nil {
 		out.Devices = []string{}
@@ -401,8 +566,14 @@ func expiredAt(value string) bool {
 }
 func (w *workflow) eligible(n approvalNode) (bool, string) {
 	if r, ok := w.state.Receipts[n.ID]; ok {
+		if r.TransferApproval != "" && w.renewalDenied(r) {
+			return false, "Shared login approval is no longer current"
+		}
 		if r.Workload {
 			pin, exists := w.workloads[n.ID]
+			if expiry, ok := w.extendedPin(n, r); ok {
+				r.Expiry = expiry
+			}
 			if !exists || pin.Fingerprint != r.Fingerprint || pin.Tag != r.EnrollmentTag || pin.Expiry != r.Expiry || expiredAt(pin.Expiry) {
 				return false, "Workload admission changed or expired"
 			}
@@ -410,8 +581,17 @@ func (w *workflow) eligible(n approvalNode) (bool, string) {
 		if r.Fingerprint != nodeFingerprint(n) || len(n.Tags) != 1 || n.Tags[0] != r.Tag {
 			return false, "Device key or approval tag changed"
 		}
-		if expiredAt(r.Expiry) || expiredAt(n.Expiry) {
-			return false, "Approval or device has expired; delete and re-enroll"
+		if r.PendingRenewal != "" && n.projectedDeadline == "" {
+			return false, "Reauthentication verification pending"
+		}
+		if !r.Workload && n.projectedDeadline != "" {
+			if expiredAt(n.projectedDeadline) {
+				return false, "Reauthentication deadline expired"
+			}
+			r.Expiry = n.projectedDeadline
+		}
+		if expiredAt(r.effectiveExpiry()) || expiredAt(n.Expiry) {
+			return false, "Approval or device has expired; reauthenticate or renew the workload pin"
 		}
 		return true, ""
 	}
@@ -528,6 +708,9 @@ func validatePlan(p *accessPlan, nodes []approvalNode, w *workflow) error {
 		slices.Sort(p.Grants[i].Ports)
 	}
 	sortGrantsByDigest(p.Grants)
+	if err := validateDeviceGrants(p.DeviceGrants, approved); err != nil {
+		return err
+	}
 	return validateTransport(p.Transport, approved, w)
 }
 
@@ -578,6 +761,13 @@ func compileAccess(p accessPlan, receipts map[string]deviceReceipt) (string, err
 		slices.Sort(rule.Dst)
 		v.Grants = append(v.Grants, rule)
 	}
+	for _, dg := range p.DeviceGrants {
+		rule, err := compileDeviceGrant(dg, receipts)
+		if err != nil {
+			return "", err
+		}
+		v.Grants = append(v.Grants, rule)
+	}
 	for _, grant := range p.Transport {
 		rule, err := grant.compile(receipts)
 		if err != nil {
@@ -600,15 +790,55 @@ func actor(s session) string {
 	}
 	return "private operator"
 }
+type prefetchedPolicy struct {
+	raw string
+	err error
+}
+
 func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return a.workflowSnapshotFromNodes(ctx, nodes)
+	return a.workflowSnapshotFromNodes(ctx, nodes, nil)
 }
-func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode) (*workflowView, error) {
+func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode, prefetched *prefetchedPolicy) (*workflowView, error) {
 	w := a.workflow
+	// Perform outbound Headscale HTTP, policy parsing, and inventory snapshot
+	// disk reads before taking w.mu.RLock so slow I/O can never stall workflow
+	// state writers.
+	w.mu.RLock()
+	needPolicy := len(w.state.InventoryGrants) > 0
+	invConfig := w.inventoryAccess
+	w.mu.RUnlock()
+
+	var parsedPolicy parsedLivePolicy
+	if needPolicy {
+		var raw string
+		var err error
+		if prefetched != nil {
+			raw, err = prefetched.raw, prefetched.err
+		} else {
+			raw, err = a.currentPolicy(ctx)
+		}
+		if err == nil {
+			parsedPolicy = parseLivePolicy(raw)
+		}
+	}
+
+	now := time.Now()
+	var (
+		invSnap   inventorySnapshot
+		invDigest string
+		invErr    error
+		guardOK   bool
+	)
+	if invConfig != nil {
+		invSnap, invDigest, invErr = invConfig.loadCached(now)
+		guardOK = w.guardReady(now)
+	}
+	inventory := inventoryDigest(nodes)
+
 	w.mu.RLock()
 	services := serviceInventory(w.state)
 	access := w.effectiveUserAccessWithServices(nodes, services)
@@ -616,8 +846,8 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
-	v.Inherited, v.InheritedUnverified = a.inventoryAudience(ctx)
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventory, Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	v.Inherited, v.InheritedUnverified = w.inventoryAudience(parsedPolicy)
 	usersByID := map[string]*permissionUser{}
 	for i := range v.Users {
 		usersByID[v.Users[i].ID] = &v.Users[i]
@@ -634,45 +864,83 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			}
 		}
 	}
-	if c := w.inventoryAccess; c != nil {
-		v.InventoryRules = c.Rules
-		snapshot, err := c.load(time.Now())
+	if invConfig != nil {
+		v.InventoryRules = invConfig.Rules
 		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-		v.InventoryUnavailable = err != nil || snapshot.Generated.Before(prior) || (snapshot.Generated.Equal(prior) && digest(snapshot) != w.state.InventoryDigest)
+		v.InventoryUnavailable = invErr != nil || invSnap.Generated.Before(prior) || (invSnap.Generated.Equal(prior) && invDigest != w.state.InventoryDigest)
 		if !v.InventoryUnavailable {
 			v.InventoryTags = make(map[string][]string)
-			v.InventoryLabels = snapshot.Labels
+			v.InventoryLabels = invSnap.Labels
 			v.InventoryCounts = make(map[string]int)
-			for _, tags := range snapshot.Devices {
+			for _, tags := range invSnap.Devices {
 				for _, tag := range tags {
 					v.InventoryCounts[tag]++
 				}
 			}
-			for external, b := range c.Bindings {
-				if snapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(w.state.Plan.Devices, b.Node) {
-					v.InventoryTags[b.Node] = snapshot.Devices[external]
+			effectiveDevices := w.effectiveBaselinePlan().Devices
+			for external, b := range invConfig.Bindings {
+				if invSnap.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(effectiveDevices, b.Node) {
+					v.InventoryTags[b.Node] = invSnap.Devices[external]
 				}
 			}
 		}
 	}
+	effectivePlan := w.effectiveBaselinePlan()
+	v.SSHAccess = w.sshAccessUnder(effectivePlan)
+	activeInvGrants := w.activeInventoryGrantsFor(effectivePlan, w.state.InventoryGrants, w.state.InventoryExpires, guardOK, now)
+	grantCounts := activeGrantCounts(effectivePlan, activeInvGrants, v.SSHAccess, w.state.Receipts)
+	dupHostnames := duplicateHostnamesByNode(nodes)
 	for _, n := range nodes {
 		ok, reason := w.eligible(n)
 		email := n.UserIdentity.Email
-		if r, exists := w.state.Receipts[n.ID]; exists {
-			email = r.Original.Email
-			v.Owners[n.ID] = r.Original
+		receipt, hasReceipt := w.state.Receipts[n.ID]
+		if hasReceipt {
+			email = receipt.Original.Email
+			v.Owners[n.ID] = receipt.Original
 		}
 		name := n.GivenName
 		if name == "" {
 			name = n.Name
 		}
-		v.Devices = append(v.Devices, pendingDevice{ID: n.ID, Name: name, Email: email, Eligible: ok, Reason: reason, Approved: planDevices[n.ID]})
+		pd := pendingDevice{ID: n.ID, Name: name, Email: email, Eligible: ok, Reason: reason, Approved: planDevices[n.ID]}
+		if hasReceipt && pd.Approved {
+			pd.ApprovalExpiry = receipt.Expiry
+			pd.ExpiryDisabled = receipt.ExpiryDisabled
+			pd.CanToggleExpiry = ok && !receipt.Workload && (receipt.ExpiryDisabled || !w.renewalDenied(receipt)) && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
+			pd.DeviceClass = receipt.effectiveDeviceClass()
+			pd.ExcludeUserGrants = receipt.excludesUserGrants()
+			pd.CanSetDeviceClass = ok && receipt.TransferApproval == "" && !receipt.Workload && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
+		}
+		q, isQ := w.state.Quarantined[n.ID]
+		if isQ {
+			pd.CanToggleExpiry = false
+			pd.CanSetDeviceClass = false
+			pd.Quarantined = true
+			pd.QuarantineReason = q.Reason
+		}
+		if next, yes := w.transferCandidate(n); yes && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == "" {
+			pd.TransferTo = next.Original.Email
+		}
+		companyApproved := !pd.Approved && !hasReceipt && ok &&
+			w.state.AutoExcluded[n.ID] != nodeFingerprint(n) &&
+			w.approvedRequestForIdentity(n.UserIdentity.Email, n.UserIdentity.ProviderID) != nil
+		pd.Readiness = computeDeviceReadiness(n, ok, reason, pd.Approved, receipt, hasReceipt, q, isQ, companyApproved, grantCounts[n.ID])
+		if dups := dupHostnames[n.ID]; len(dups) > 0 {
+			pd.DuplicateHostnameIDs = dups
+		}
+		if stale, days := computeStaleNode(n, now); stale {
+			pd.Stale = true
+			pd.StaleDays = days
+		}
+		v.Devices = append(v.Devices, pd)
 	}
-	v.SSHAccess = w.sshAccessUnder(w.state.Plan)
 	v.ProposalSSH = map[string][]sshAccessStatus{}
+	v.ProposalEdges = map[string]planEdgeDiff{}
 	for _, p := range w.state.Proposals {
 		if p.Status == "pending" {
 			v.ProposalSSH[p.ID] = w.sshAccessProjected(p.Plan, nodes)
+			added, removed := diffPlanEdges(w.state.Plan, p.Plan)
+			v.ProposalEdges[p.ID] = planEdgeDiff{Added: added, Removed: removed}
 		}
 	}
 	// HTTP encoding happens after this lock is released. Never expose mutable
@@ -787,6 +1055,10 @@ func (a *app) blockWorkflowWithDetail(reason, detail string) error {
 	}
 	w.mu.Lock()
 	w.state.Plan = emptyPlan()
+	w.state.EffectivePlan = nil
+	w.state.Quarantined = nil
+	w.state.Degraded = ""
+	w.state.WritesPaused = false
 	w.state.DenialVerified = true
 	w.state.PolicyHash, _ = canonicalPolicy(p)
 	w.state.Revision++
@@ -806,6 +1078,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		w.mu.RUnlock()
 		return errors.New("workflow is blocked; reconcile first")
 	}
+	if w.state.WritesPaused {
+		w.mu.RUnlock()
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+	}
 	index := -1
 	for i, p := range w.state.Proposals {
 		if p.ID == id && p.Status == "pending" {
@@ -820,8 +1096,9 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	p := w.state.Proposals[index]
 	p.Plan = copyPlan(p.Plan)
 	revision := w.state.Revision
+	services := append([]serviceDefinition{}, w.state.Services...)
 	w.mu.RUnlock()
-	if err := validateUserAccess(p.UserAccess); err != nil {
+	if err := validateUserAccessAgainstServices(p.UserAccess, services); err != nil {
 		return err
 	}
 	if p.Revision != revision {
@@ -853,7 +1130,28 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if p.UserAccess == nil && len(w.state.UserAccess) > 0 {
 		p.Plan = compileUserServices(p.Plan, w.state.UserAccess, nodes, w)
 	}
-	err := validatePlan(&p.Plan, nodes, w)
+	effectivePlan := copyPlan(p.Plan)
+	hasQuarantined := false
+	if len(w.state.Quarantined) > 0 {
+		for qid := range w.state.Quarantined {
+			if slices.Contains(effectivePlan.Devices, qid) {
+				if _, hasReceipt := w.state.Receipts[qid]; hasReceipt {
+					effectivePlan = withoutDevice(effectivePlan, qid)
+					hasQuarantined = true
+				}
+			}
+		}
+	}
+	var err error
+	if hasQuarantined {
+		err = canonicalizePlan(&p.Plan)
+		if err == nil {
+			err = validatePlan(&effectivePlan, nodes, w)
+		}
+	} else {
+		err = validatePlan(&p.Plan, nodes, w)
+		effectivePlan = copyPlan(p.Plan)
+	}
 	w.mu.RUnlock()
 	if err != nil {
 		return err
@@ -862,8 +1160,16 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		return guardErr
 	}
 	w.mu.Lock()
+	if w.state.Blocked != "" || w.state.Pending != "" {
+		w.mu.Unlock()
+		return errors.New("workflow is blocked; reconcile first")
+	}
+	if w.state.WritesPaused {
+		w.mu.Unlock()
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+	}
 	for _, n := range nodes {
-		if !slices.Contains(p.Plan.Devices, n.ID) {
+		if !slices.Contains(effectivePlan.Devices, n.ID) {
 			continue
 		}
 		if _, ok := w.state.Receipts[n.ID]; !ok {
@@ -876,10 +1182,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 				w.mu.Unlock()
 				return err
 			}
-			expiry := n.Expiry
-			if expiry == "" || strings.HasPrefix(expiry, "0001-") {
-				expiry = time.Now().Add(90 * 24 * time.Hour).UTC().Format(time.RFC3339)
-			}
+			expiry := humanDeadline(n.Expiry)
 			w.state.Receipts[n.ID] = deviceReceipt{ID: n.ID, Fingerprint: nodeFingerprint(n), Tag: "tag:tailgate-" + hex.EncodeToString(b), Original: n.UserIdentity.user, ProviderID: n.UserIdentity.ProviderID, Expiry: expiry, ApprovedAt: time.Now().UTC().Format(time.RFC3339)}
 			if pin, ok := w.workloads[n.ID]; ok && len(n.Tags) == 1 {
 				r := w.state.Receipts[n.ID]
@@ -902,7 +1205,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	var toTag []tagTarget
 	for _, n := range nodes {
-		if !slices.Contains(p.Plan.Devices, n.ID) {
+		if !slices.Contains(effectivePlan.Devices, n.ID) {
 			continue
 		}
 		r := w.state.Receipts[n.ID]
@@ -913,7 +1216,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	var stage string
 	if len(toTag) > 0 {
-		stage, err = w.compileAccess(w.state.Plan)
+		stage, err = w.compileAccess(w.effectiveBaselinePlan())
 	}
 	w.mu.Unlock()
 	if len(toTag) > 0 {
@@ -980,10 +1283,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if err == nil {
 		w.mu.RLock()
 		if len(toTag) > 0 {
-			err = validatePlan(&p.Plan, nodes, w)
+			err = validatePlan(&effectivePlan, nodes, w)
 		}
 		if err == nil {
-			final, err = w.compileAccess(p.Plan)
+			final, err = w.compileAccess(effectivePlan)
 		}
 		w.mu.RUnlock()
 	}
@@ -998,6 +1301,25 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	w.mu.Lock()
 	w.state.Plan = p.Plan
+	if hasQuarantined {
+		nextQ := map[string]quarantinedDevice{}
+		for qid, q := range w.state.Quarantined {
+			if slices.Contains(p.Plan.Devices, qid) {
+				nextQ[qid] = q
+			}
+		}
+		if len(nextQ) > 0 {
+			ep := clonePlan(effectivePlan)
+			w.state.EffectivePlan = &ep
+			w.state.Quarantined = nextQ
+		} else {
+			w.state.EffectivePlan = nil
+			w.state.Quarantined = nil
+		}
+	} else {
+		w.state.EffectivePlan = nil
+		w.state.Quarantined = nil
+	}
 	if planHasAccess(p.Plan) {
 		w.state.LastPlan = nil
 	}
@@ -1037,15 +1359,19 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		return
 	}
 	var in struct {
-		Destination string            `json:"destination_id"`
-		Port        string            `json:"port"`
-		UserIDs     []string          `json:"user_ids"`
-		Service     serviceDefinition `json:"service"`
-		Revision    uint64            `json:"revision"`
-		Inventory   string            `json:"inventory"`
-		Plan        accessPlan        `json:"plan"`
-		Comment     string            `json:"comment"`
-		ID          string            `json:"id"`
+		Transfer          *sharedTransfer   `json:"transfer"`
+		Disabled          *bool             `json:"disabled"`
+		DeviceClass       string            `json:"device_class"`
+		ExcludeUserGrants *bool             `json:"exclude_user_grants"`
+		Destination       string            `json:"destination_id"`
+		Port              string            `json:"port"`
+		UserIDs           []string          `json:"user_ids"`
+		Service           serviceDefinition `json:"service"`
+		Revision          uint64            `json:"revision"`
+		Inventory         string            `json:"inventory"`
+		Plan              accessPlan        `json:"plan"`
+		Comment           string            `json:"comment"`
+		ID                string            `json:"id"`
 	}
 	if !body(out, r, &in) {
 		return
@@ -1058,14 +1384,40 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 	var err error
 	response := map[string]any{"ok": true}
 	switch r.URL.Path {
+	case "/api/workflow/expiry":
+		if in.Disabled == nil {
+			err = errors.New("choose an expiry setting")
+		} else {
+			err = a.setReceiptExpiry(ctx, in.ID, *in.Disabled, in.Revision, in.Inventory, actor(s))
+		}
+	case "/api/workflow/transfer-shared":
+		if in.Transfer == nil {
+			err = errors.New("confirm both logins")
+		} else {
+			_, err = a.transferShared(ctx, *in.Transfer, in.Revision, in.Inventory, actor(s), true)
+			if err == nil {
+				err = a.reconcileWorkflow(ctx, false, actor(s))
+			}
+		}
+	case "/api/workflow/device-class":
+		var shared bool
+		shared, err = parseDeviceClassRequest(in.DeviceClass, in.ExcludeUserGrants)
+		if err == nil {
+			err = a.setDeviceClass(ctx, in.ID, shared, in.Revision, in.Inventory, actor(s))
+		}
 	case "/api/workflow/service-save":
 		err = a.saveService(ctx, in.Service, in.Revision, in.Inventory, actor(s))
 	case "/api/workflow/propose", "/api/workflow/service-propose":
 		w.mu.RLock()
 		blocked := w.state.Blocked != ""
+		paused := w.state.WritesPaused
 		w.mu.RUnlock()
 		if blocked {
 			err = errors.New("workflow is blocked; reconcile first")
+			break
+		}
+		if paused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 			break
 		}
 		var nodes []approvalNode
@@ -1074,6 +1426,16 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			break
 		}
 		w.mu.Lock()
+		if w.state.Blocked != "" {
+			err = errors.New("workflow is blocked; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if w.state.WritesPaused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			w.mu.Unlock()
+			break
+		}
 		if in.Revision != w.state.Revision || in.Inventory != inventoryDigest(nodes) {
 			err = errors.New("inventory or revision changed; refresh before proposing")
 			w.mu.Unlock()
@@ -1095,7 +1457,20 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		if userAccess == nil && len(w.state.UserAccess) > 0 {
 			in.Plan = compileUserServices(in.Plan, w.state.UserAccess, nodes, w)
 		}
-		if err = validatePlan(&in.Plan, nodes, w); err != nil {
+		if r.URL.Path == "/api/workflow/service-propose" && len(w.state.Quarantined) > 0 {
+			if err = canonicalizePlan(&in.Plan); err != nil {
+				w.mu.Unlock()
+				break
+			}
+			effectiveCandidate := copyPlan(in.Plan)
+			for qid := range w.state.Quarantined {
+				effectiveCandidate = withoutDevice(effectiveCandidate, qid)
+			}
+			if err = validatePlan(&effectiveCandidate, nodes, w); err != nil {
+				w.mu.Unlock()
+				break
+			}
+		} else if err = validatePlan(&in.Plan, nodes, w); err != nil {
 			w.mu.Unlock()
 			break
 		}
@@ -1114,15 +1489,23 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			break
 		}
 		id := randomToken()
+		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, in.Plan)
 		w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
 		w.record(actor(s), "proposed", id)
 		err = w.store.write(w.state)
 		w.mu.Unlock()
 		response["proposal_id"] = id
+		response["added_edges"] = addedEdges
+		response["removed_edges"] = removedEdges
 	case "/api/workflow/approve":
 		err = a.applyProposal(ctx, in.ID, actor(s))
 	case "/api/workflow/reject":
 		w.mu.Lock()
+		if w.state.WritesPaused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			w.mu.Unlock()
+			break
+		}
 		found := false
 		for i, p := range w.state.Proposals {
 			if p.ID == in.ID && p.Status == "pending" {
@@ -1170,6 +1553,7 @@ func withoutDevice(p accessPlan, id string) accessPlan {
 		}
 	}
 	p.Grants = grants
+	p.DeviceGrants = deviceGrantsWithoutDevice(p.DeviceGrants, id)
 	p.Transport = transportWithoutDevice(p.Transport, id)
 	return p
 }
@@ -1202,6 +1586,10 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 		unique = append(unique, id)
 	}
 	w.mu.RLock()
+	if w.state.WritesPaused {
+		w.mu.RUnlock()
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+	}
 	var targets []string
 	for _, id := range unique {
 		if slices.Contains(w.state.Plan.Devices, id) {
@@ -1221,11 +1609,13 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 		return err
 	}
 	w.mu.Lock()
-	plan := w.state.Plan
+	plan := clonePlan(w.state.Plan)
+	effective := w.effectiveBaselinePlan()
 	for _, id := range targets {
 		plan = withoutDevice(plan, id)
+		effective = withoutDevice(effective, id)
 	}
-	p, err := w.compileAccess(plan)
+	p, err := w.compileAccess(effective)
 	if err != nil {
 		w.mu.Unlock()
 		return err
@@ -1243,6 +1633,16 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 	}
 	w.mu.Lock()
 	w.state.Plan = plan
+	for _, id := range targets {
+		delete(w.state.Quarantined, id)
+	}
+	if len(w.state.Quarantined) == 0 {
+		w.state.Quarantined = nil
+		w.state.EffectivePlan = nil
+	} else {
+		ep := clonePlan(effective)
+		w.state.EffectivePlan = &ep
+	}
 	w.state.PolicyHash, _ = canonicalPolicy(p)
 	w.state.Pending = ""
 	for _, id := range targets {
@@ -1251,6 +1651,14 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 				w.state.AutoExcluded = map[string]string{}
 			}
 			w.state.AutoExcluded[id] = receipt.Fingerprint
+			// An exception belongs only to the approval that was withdrawn.
+			receipt.ExpiryDisabled = false
+			if receipt.PendingRenewal != "" {
+				// Never let reapproval fall back to a pre-reauthentication deadline.
+				receipt.Expiry = time.Now().UTC().Format(time.RFC3339Nano)
+				receipt.PendingRenewal = ""
+			}
+			w.state.Receipts[id] = receipt
 		}
 	}
 	w.state.Revision++
@@ -1259,74 +1667,6 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 	w.mu.Unlock()
 	if err != nil {
 		return a.blockWorkflow("Revocation persistence was uncertain")
-	}
-	return nil
-}
-func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) error {
-	w := a.workflow
-	w.mu.RLock()
-	blocked := w.state.Blocked
-	pending := w.state.Pending
-	denialVerified := w.state.DenialVerified
-	w.mu.RUnlock()
-	if blocked != "" || pending != "" {
-		if !explicit {
-			if denialVerified && pending == "" {
-				if err := a.policyGuard(ctx); err == nil {
-					return nil
-				}
-			}
-			reason := blocked
-			if reason == "" {
-				reason = "Interrupted approval transition"
-			}
-			return a.blockWorkflow(reason)
-		}
-		w.mu.RLock()
-		p, _ := w.compileAccess(emptyPlan())
-		w.mu.RUnlock()
-		if err := a.putPolicy(ctx, p); err != nil {
-			return errors.New("deny-all reconciliation could not be verified")
-		}
-		w.mu.Lock()
-		w.state.Plan = emptyPlan()
-		w.state.Pending = ""
-		w.state.Blocked = ""
-		w.state.BlockedDetail = ""
-		w.state.DenialVerified = false
-		w.state.PolicyHash, _ = canonicalPolicy(p)
-		w.state.Revision++
-		w.record(who, "reconciled deny-all", "")
-		err := w.store.write(w.state)
-		w.mu.Unlock()
-		return err
-	}
-	nodes, err := a.approvalInventory(ctx)
-	if err != nil {
-		return a.blockWorkflowWithDetail("Authoritative inventory unavailable; access cannot be verified", err.Error())
-	}
-	if err = a.policyGuard(ctx); err != nil {
-		return a.blockWorkflowWithDetail("Policy changed outside the approval workflow", err.Error())
-	}
-	w.mu.RLock()
-	currentPlan := copyPlan(w.state.Plan)
-	w.mu.RUnlock()
-	nodes, err = a.restoreReauthenticated(ctx, currentPlan, nodes, who)
-	if err != nil {
-		return a.blockWorkflowWithDetail("Approved identity restoration failed; review required", err.Error())
-	}
-	w.mu.RLock()
-	planCopy := copyPlan(w.state.Plan)
-	err = validatePlan(&planCopy, nodes, w)
-	w.mu.RUnlock()
-	if err != nil {
-		return a.blockWorkflowWithDetail("Approved inventory changed or expired; access withdrawn", err.Error())
-	}
-	if err = a.syncInventoryAccess(ctx); err != nil {
-		return err
-	}
-	if err = a.syncSSHAccess(ctx); err != nil {
-		return errors.New("SSH access configuration could not be applied: " + err.Error())
 	}
 	return nil
 }

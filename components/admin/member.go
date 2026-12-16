@@ -89,7 +89,7 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 			if request.Status == "revoked" {
 				entry.Users = slices.DeleteFunc(entry.Users, func(value string) bool { return value == uid })
 			}
-			if action == "company-approved" && request.AutoAccess != nil && entry.Destination == request.AutoAccess.DestinationID && entry.Port == request.AutoAccess.Port && !slices.Contains(entry.Users, uid) {
+			if action == "company-approved" && request.AutoAccess != nil && entry.Destination == request.AutoAccess.DestinationID && entry.Port == request.AutoAccess.Port && !isPrivilegedService(next.Services, entry.Destination, entry.Port) && !slices.Contains(entry.Users, uid) {
 				entry.Users = append(entry.Users, uid)
 			}
 		}
@@ -311,7 +311,7 @@ func (a *app) memberCreateRequest(out http.ResponseWriter, r *http.Request, s se
 	w := a.workflow
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state.Blocked != "" {
+	if w.state.Blocked != "" || w.state.WritesPaused {
 		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
 		return
 	}
@@ -358,7 +358,7 @@ func (a *app) memberEditRequest(out http.ResponseWriter, r *http.Request, s sess
 	w := a.workflow
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state.Blocked != "" {
+	if w.state.Blocked != "" || w.state.WritesPaused {
 		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
 		return
 	}
@@ -400,7 +400,7 @@ func (a *app) memberCancelRequest(out http.ResponseWriter, r *http.Request, s se
 	w := a.workflow
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state.Blocked != "" {
+	if w.state.Blocked != "" || w.state.WritesPaused {
 		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
 		return
 	}
@@ -456,7 +456,7 @@ func (a *app) memberRemoveDevice(out http.ResponseWriter, r *http.Request, s ses
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
 	w.mu.RLock()
-	blocked := w.state.Blocked != "" || w.state.Pending != ""
+	blocked := w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused
 	w.mu.RUnlock()
 	if blocked {
 		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
@@ -483,7 +483,7 @@ func (a *app) memberRemoveDevice(out http.ResponseWriter, r *http.Request, s ses
 		return
 	}
 	w.mu.RLock()
-	if w.state.Blocked != "" || w.state.Pending != "" {
+	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused {
 		w.mu.RUnlock()
 		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
 		return
@@ -561,6 +561,11 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
 	w.mu.Lock()
+	if w.state.WritesPaused {
+		w.mu.Unlock()
+		fail(out, 409, "Access changes are temporarily paused while the reconciler is degraded")
+		return
+	}
 	next := append([]companyRequest{}, w.state.Requests...)
 	var entry companyRequest
 	found := false
@@ -583,6 +588,11 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 		}) {
 			w.mu.Unlock()
 			fail(out, 409, "Select a service from the approved service catalog")
+			return
+		}
+		if in.AutoAccess != nil && isPrivilegedService(w.state.Services, in.AutoAccess.DestinationID, in.AutoAccess.Port) {
+			w.mu.Unlock()
+			fail(out, 409, "Privileged services require explicit per-device grants and cannot be assigned via company auto-access")
 			return
 		}
 		next[i].Status, next[i].Note = in.Decision, in.Note
