@@ -459,6 +459,8 @@ async function signedIn(options = {}) {
   await settle();
   h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
   await settle();
+  h.take("/api/preauth-keys").reply({ preAuthKeys: [] });
+  await settle();
   assert.ok(h.element("main").textContent.includes("Private administrator session"));
   assertConsoleVisible(h);
   return h;
@@ -1017,6 +1019,7 @@ test("service changes submit user identities and require separate apply confirma
   assert.equal(h.requests.length,0);
   req.reply({ok:true,proposal_id:'review-users'});await settle();
   h.take('/api/snapshot').reply({...privateSnapshot,workflow:permissionsFixture});await action;
+  h.take('/api/preauth-keys').reply({preAuthKeys:[]});await settle();
   assert.match(h.element('modal').textContent,/Grant accessBob Example/);
   assert.match(h.element('modal').textContent,/Remove direct accessAlice Example/);
   assert.equal(h.requests.length,0,'proposal does not apply permissions');
@@ -1727,7 +1730,7 @@ test("shared onboarding module detects OS with macOS fallback and wires admin ad
   const tablist = modal.querySelector('[role="tablist"]');
   assert.ok(tablist, "addDevice modal renders role=tablist");
   const tabs = tablist.querySelectorAll('[role="tab"]');
-  assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
+  assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android", "Linux server"]);
   assert.equal(tabs[0].attributes.get("aria-selected"), "true");
 
   // Copy server URL
@@ -2827,6 +2830,8 @@ test("visibilitychange pauses polling when hidden and refreshes on return after 
   const poll = h.take("/api/snapshot");
   poll.reply(JSON.parse(JSON.stringify(privateSnapshot)));
   await settle();
+  h.take("/api/preauth-keys").reply({ preAuthKeys: [] });
+  await settle();
   assert.equal(h.element("freshness-label").textContent, "Updated just now");
 
   // Hide briefly (10s) and return: should not immediately fetch, but should fetch after remaining 20s.
@@ -3578,9 +3583,82 @@ test("editService renders all fields via labeledField without aria-label overrid
 
   h.run("editService(data.workflow.services[0]);");
   assert.equal(modal.querySelector("#service-name").value, "Dashboard");
-  assert.equal(modal.querySelector("#service-destination").disabled, true);
-  assert.equal(modal.querySelector("#service-protocol").disabled, true);
-  assert.equal(modal.querySelector("#service-port").disabled, true);
+  assert.equal(modal.querySelector("#service-destination").disabled, false);
+  assert.equal(modal.querySelector("#service-protocol").disabled, false);
+  assert.equal(modal.querySelector("#service-port").disabled, false);
+  assert.match(modal.textContent, /1 person has access/);
+});
+
+test("services cards render Edit and Delete including orphaned services, and edit/delete flows handle migration proposals", async () => {
+  const h = await signedIn();
+  const fixture = structuredClone(permissionsFixture);
+  fixture.services.push({ name: "Legacy staging DB", destination_id: "99", port: "tcp:5432" });
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#services'; render();`);
+  const main = h.element("main");
+  const editButtons = main.querySelectorAll("button").filter((b) => b.textContent === "Edit");
+  const deleteButtons = main.querySelectorAll("button").filter((b) => b.textContent === "Delete");
+  assert.equal(editButtons.length, 1);
+  assert.equal(deleteButtons.length, 2, "Delete button must appear on both approved and orphaned service cards");
+  assert.match(main.textContent, /Destination is not currently approved\./);
+
+  // Active service endpoint edit -> Review migration -> Approve.
+  await editButtons[0].dispatch("click");
+  const modal = h.element("modal");
+  const portInput = modal.querySelector("#service-port");
+  portInput.value = "9443";
+  await portInput.dispatch("input");
+  const reviewBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Review migration");
+  assert.ok(reviewBtn, "active service endpoint change should label button Review migration");
+  const updateAction = reviewBtn.dispatch("click");
+  const updateReq = h.take("/api/workflow/service-update");
+  assert.deepEqual(JSON.parse(updateReq.options.body), {
+    revision: 4,
+    inventory: "test-only-inventory-fingerprint",
+    original_destination_id: "3",
+    original_port: "tcp:8443",
+    service: { name: "Dashboard", destination_id: "3", port: "tcp:9443" },
+    comment: "Update service: Dashboard (tcp:8443 -> tcp:9443)",
+  });
+  updateReq.reply({
+    ok: true,
+    proposal_id: "prop-migrate-1",
+    added_edges: [{ source_id: "1", destination_id: "3", port: "tcp:9443" }],
+    removed_edges: [{ source_id: "1", destination_id: "3", port: "tcp:8443" }],
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: fixture });
+  await updateAction;
+  assert.match(modal.textContent, /Review service migration/);
+  assert.match(modal.textContent, /Migrated recipients/);
+  const applyBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Apply changes");
+  assert.ok(applyBtn);
+  const approveAction = applyBtn.dispatch("click");
+  const approveReq = h.take("/api/workflow/approve");
+  assert.deepEqual(JSON.parse(approveReq.options.body), { id: "prop-migrate-1" });
+  approveReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: fixture });
+  await approveAction;
+
+  // Orphaned service delete -> direct deletion without proposal review.
+  const orphanDeleteBtn = h.element("main").querySelectorAll("button").filter((b) => b.textContent === "Delete")[1];
+  await orphanDeleteBtn.dispatch("click");
+  assert.match(modal.textContent, /Delete Legacy staging DB\?/);
+  const confirmDelete = modal.querySelectorAll("button").find((b) => b.textContent === "Delete service");
+  assert.ok(confirmDelete);
+  const delAction = confirmDelete.dispatch("click");
+  const delReq = h.take("/api/workflow/service-delete");
+  assert.deepEqual(JSON.parse(delReq.options.body), {
+    revision: 4,
+    inventory: "test-only-inventory-fingerprint",
+    destination_id: "99",
+    port: "tcp:5432",
+    comment: "Delete service: Legacy staging DB (tcp:5432)",
+  });
+  delReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: permissionsFixture });
+  await delAction;
 });
 
 test("group access is visible during direct service permission review", async () => {
@@ -3901,6 +3979,299 @@ test("Revoke SSH rule opens removal confirmation dialog and sends revoke operati
   h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: sshWorkflow });
   await revokeAction;
   assert.match(h.element("modal").textContent, /Review SSH rule revocation/);
+});
+
+test("Settings Pre-auth keys card lists keys, generates one-time secret and clears on close, and revokes with confirmation", async () => {
+  const h = await signedIn();
+  const futureExp = new Date(Date.now() + 29 * 24 * 3600 * 1000).toISOString();
+  const pastExp = new Date(Date.now() - 48 * 3600 * 1000).toISOString();
+  h.run(`data.keyWrites = true; data.settings.controlURL = "https://control.example.com"; preAuthKeysState = { keys: [], loading: false, error: "", loaded: false }; location.hash = "#settings"; render();`);
+  await settle();
+
+  h.take("/api/preauth-keys").reply({
+    preAuthKeys: [
+      {
+        id: "1",
+        prefix: "tskey-auth-k9f2…",
+        aclTags: ["tag:build"],
+        reusable: true,
+        ephemeral: false,
+        used: false,
+        expiration: futureExp,
+        createdAt: "2026-12-01T00:00:00Z",
+      },
+      {
+        id: "2",
+        prefix: "tskey-auth-r1x0…",
+        aclTags: ["tag:relay"],
+        reusable: false,
+        ephemeral: false,
+        used: false,
+        expiration: pastExp,
+        createdAt: "2026-11-20T00:00:00Z",
+      },
+    ],
+  });
+  await settle();
+
+  const card = h.element("pre-auth-keys-card");
+  assert.ok(card, "Pre-auth keys card renders in Settings");
+  assert.ok(card.textContent.includes("tskey-auth-k9f2…"));
+  assert.ok(card.textContent.includes("tag:build"));
+  assert.ok(card.textContent.includes("Reusable"));
+  assert.ok(card.textContent.includes("Active"));
+  assert.ok(card.textContent.includes("Expired"));
+
+  // Open Generate key dialog and create a key.
+  const genBtn = card.querySelectorAll("button").find((b) => b.textContent === "Generate key");
+  assert.ok(genBtn, "Generate key button is visible when keyWrites is enabled");
+  await genBtn.dispatch("click");
+  const modal = h.element("modal");
+  assert.equal(modal.open, true);
+  const tagInput = modal.querySelector("#preauth-tag");
+  const expirySelect = modal.querySelector("#preauth-expiry");
+  tagInput.value = "tag:worker";
+  expirySelect.value = "168";
+  const submitBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Generate key");
+  const submitPromise = submitBtn.dispatch("click");
+  await settle();
+
+  const createReq = h.take("/api/preauth-keys");
+  assert.equal(createReq.options.method, "POST");
+  assert.equal(createReq.options.headers["X-CSRF-Token"], "original-csrf");
+  const createBody = JSON.parse(createReq.options.body);
+  assert.deepEqual(createBody.aclTags, ["tag:worker"]);
+  assert.equal(createBody.reusable, false);
+  assert.equal(createBody.ephemeral, false);
+
+  const rawSecret = "tskey-auth-onetime-secret-9999999999";
+  createReq.reply({
+    preAuthKey: {
+      id: "3",
+      prefix: "tskey-auth-onet…",
+      aclTags: ["tag:worker"],
+      reusable: false,
+      ephemeral: false,
+      used: false,
+      expiration: futureExp,
+      createdAt: "2026-12-16T00:00:00Z",
+    },
+    key: rawSecret,
+  });
+  await submitPromise;
+  await settle();
+
+  // Reload triggered after create.
+  h.take("/api/preauth-keys").reply({
+    preAuthKeys: [
+      {
+        id: "3",
+        prefix: "tskey-auth-onet…",
+        aclTags: ["tag:worker"],
+        reusable: false,
+        ephemeral: false,
+        used: false,
+        expiration: futureExp,
+        createdAt: "2026-12-16T00:00:00Z",
+      },
+    ],
+  });
+  await settle();
+
+  // Verify raw secret is displayed once in command box and copyable.
+  const secretCode = modal.querySelector(".preauth-secret-code");
+  assert.ok(secretCode, "Generated key command box is displayed");
+  assert.ok(secretCode.textContent.includes(`--auth-key=${rawSecret}`));
+  const copyCmdBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Copy command");
+  await copyCmdBtn.dispatch("click");
+  await settle();
+  assert.ok(h.copied.at(-1).includes(`--auth-key=${rawSecret}`));
+
+  // Closing the dialog clears the raw secret from the DOM.
+  modal.close();
+  assert.equal(modal.textContent.includes(rawSecret), false, "Raw secret cleared when modal closes");
+
+  // Revoke active key with confirmation.
+  const revokeBtn = h.element("pre-auth-keys-card").querySelector(".preauth-revoke-btn");
+  assert.ok(revokeBtn, "Revoke button is shown for active key");
+  await revokeBtn.dispatch("click");
+  assert.equal(modal.open, true);
+  assert.ok(modal.textContent.includes("tskey-auth-onet…"));
+  const confirmRevoke = modal.querySelectorAll("button").find((b) => b.textContent === "Revoke key");
+  const revokePromise = confirmRevoke.dispatch("click");
+  await settle();
+
+  const expireReq = h.take("/api/preauth-keys/3/expire");
+  assert.equal(expireReq.options.method, "POST");
+  assert.equal(expireReq.options.headers["X-CSRF-Token"], "original-csrf");
+  assert.deepEqual(JSON.parse(expireReq.options.body), { confirm: true });
+  expireReq.reply({ ok: true });
+  await settle();
+  h.take("/api/preauth-keys").reply({
+    preAuthKeys: [
+      {
+        id: "3",
+        prefix: "tskey-auth-onet…",
+        aclTags: ["tag:worker"],
+        reusable: false,
+        ephemeral: false,
+        used: false,
+        expiration: pastExp,
+        createdAt: "2026-12-16T00:00:00Z",
+      },
+    ],
+  });
+  await revokePromise;
+  await settle();
+
+  assert.equal(modal.open, false);
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("Expired"));
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("Revoked"));
+});
+
+test("Settings Pre-auth keys read-only mode hides write controls and workflow mode shows workload pin note", async () => {
+  const h = await signedIn();
+  h.run(`data.keyWrites = false; data.workflow = ${JSON.stringify(workflowFixture)}; location.hash = "#settings"; render();`);
+  await settle();
+  const card = h.element("pre-auth-keys-card");
+  assert.ok(card.textContent.includes("Read-only"));
+  assert.equal(card.querySelectorAll("button").some((b) => b.textContent === "Generate key"), false);
+  assert.ok(card.textContent.includes("Approval workflow is active: pre-tagged servers also require a workload pin"));
+});
+
+test("addDevice Linux server tab shows --auth-key command and links to Settings", async () => {
+  const h = await signedIn();
+  h.run(`data.settings.controlURL = "https://control.example.com"; data.workflow = ${JSON.stringify(workflowFixture)}; location.hash = "#machines"; render(); addDevice();`);
+  const modal = h.element("modal");
+  assert.equal(modal.open, true);
+  const tabs = modal.querySelectorAll('[role="tab"]');
+  const serverTab = tabs.find((t) => t.textContent === "Linux server");
+  assert.ok(serverTab, "Linux server tab exists in addDevice modal");
+  await serverTab.dispatch("click");
+  assert.equal(serverTab.attributes.get("aria-selected"), "true");
+  assert.equal(
+    modal.querySelector(".onboarding-command").textContent,
+    "sudo tailscale up --login-server=https://control.example.com --auth-key=<pre-auth-key>",
+  );
+  const settingsLink = modal.querySelector(".onboarding-settings-link");
+  assert.ok(settingsLink, "Settings link is shown on Linux server tab");
+  assert.equal(settingsLink.attributes.get("href"), "#settings");
+  assert.ok(modal.textContent.includes("workload pin"));
+
+  // Clicking Settings link closes modal and navigates to #settings.
+  await settingsLink.dispatch("click");
+  assert.equal(modal.open, false);
+  assert.equal(h.run("location.hash"), "#settings");
+});
+
+test("Settings Pre-auth keys refreshes on global-refresh and revisit without flashing loading state", async () => {
+  const h = await signedIn();
+  const futureExp = new Date(Date.now() + 29 * 24 * 3600 * 1000).toISOString();
+  h.run(`data.keyWrites = true; location.hash = "#settings"; render();`);
+  await settle();
+
+  h.take("/api/preauth-keys").reply({
+    preAuthKeys: [
+      {
+        id: "10",
+        prefix: "hskey-auth-a1b2c3d4e5f6…",
+        aclTags: ["tag:build"],
+        reusable: false,
+        ephemeral: false,
+        used: false,
+        expiration: futureExp,
+        createdAt: "2026-12-01T00:00:00Z",
+      },
+    ],
+  });
+  await settle();
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("Active"));
+
+  // Explicit #global-refresh refreshes pre-auth keys without replacing existing rows with Loading…
+  const refreshPromise = h.element("global-refresh").dispatch("click");
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+  // While the refreshed /api/preauth-keys request is still in-flight, existing rows remain visible.
+  assert.equal(h.element("pre-auth-keys-card").textContent.includes("Loading pre-auth keys"), false);
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("hskey-auth-a1b2c3d4e5f6…"));
+
+  h.take("/api/preauth-keys").reply({
+    preAuthKeys: [
+      {
+        id: "10",
+        prefix: "hskey-auth-a1b2c3d4e5f6…",
+        aclTags: ["tag:build"],
+        reusable: false,
+        ephemeral: false,
+        used: true,
+        expiration: futureExp,
+        createdAt: "2026-12-01T00:00:00Z",
+      },
+    ],
+  });
+  await refreshPromise;
+  await settle();
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("Used"));
+
+  // Navigating away and revisiting #settings triggers another refresh.
+  h.run(`location.hash = "#machines"; render();`);
+  h.run(`location.hash = "#settings"; render();`);
+  await settle();
+  const revisitReq = h.take("/api/preauth-keys");
+  revisitReq.reply({ preAuthKeys: [] });
+  await settle();
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("No pre-auth keys"));
+});
+
+test("Generate pre-auth key omits fake control.example.com when controlURL is unavailable", async () => {
+  const h = await signedIn();
+  const futureExp = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+  h.run(`data.keyWrites = true; data.settings.controlURL = ""; location.hash = "#settings"; render();`);
+  await settle();
+  h.take("/api/preauth-keys").reply({ preAuthKeys: [] });
+  await settle();
+
+  const genBtn = h.element("pre-auth-keys-card").querySelectorAll("button").find((b) => b.textContent === "Generate key");
+  await genBtn.dispatch("click");
+  const modal = h.element("modal");
+  modal.querySelector("#preauth-tag").value = "tag:worker";
+  modal.querySelector("#preauth-expiry").value = "24";
+  const submitBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Generate key");
+  const submitPromise = submitBtn.dispatch("click");
+  await settle();
+
+  const rawSecret = "hskey-auth-a1b2c3d4e5f6-realsecretvalue999";
+  h.take("/api/preauth-keys").reply({
+    preAuthKey: {
+      id: "5",
+      prefix: "hskey-auth-a1b2c3d4e5f6…",
+      aclTags: ["tag:worker"],
+      reusable: false,
+      ephemeral: false,
+      used: false,
+      expiration: futureExp,
+      createdAt: "2026-12-16T00:00:00Z",
+    },
+    key: rawSecret,
+  });
+  await submitPromise;
+  await settle();
+  h.take("/api/preauth-keys").reply({ preAuthKeys: [] });
+  await settle();
+
+  assert.equal(modal.textContent.includes("control.example.com"), false, "Must not interpolate fake control.example.com");
+  assert.equal(modal.querySelector(".preauth-secret-code").textContent, rawSecret);
+  assert.ok(modal.textContent.includes("Control server URL is unavailable"));
+  assert.equal(modal.querySelectorAll("button").some((b) => b.textContent === "Copy command"), false);
+  const copyKeyBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Copy key");
+  assert.ok(copyKeyBtn, "Copy key button is shown");
+  await copyKeyBtn.dispatch("click");
+  await settle();
+  assert.equal(h.copied.at(-1), rawSecret);
+
+  modal.close();
+  assert.equal(modal.textContent.includes(rawSecret), false);
 });
 
 test("bridge reconciliation strip displays connected, syncing, polling, client_not_ready, offline, and never_seen states", async () => {

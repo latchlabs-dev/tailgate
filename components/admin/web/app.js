@@ -30,6 +30,8 @@ let data = null,
   auditLimit = 25,
   auditResult = null,
   auditReqSeq = 0,
+  preAuthKeysState = { keys: [], loading: false, error: "", loaded: false },
+  preAuthKeysReqSeq = 0,
   lastAppliedHash = "",
   timer,
   pollTimer,
@@ -415,6 +417,8 @@ function clearProtectedState() {
   auditOffset = 0;
   auditResult = null;
   auditReqSeq++;
+  preAuthKeysState = { keys: [], loading: false, error: "", loaded: false };
+  preAuthKeysReqSeq++;
   lastAppliedHash = "";
   pendingFocusRestore = null;
   closeDrawer({ restoreFocus: false });
@@ -1699,6 +1703,13 @@ function addDevice() {
   const platformStatus = liveStatus({ srOnly: true });
   const onboarding = TailgateOnboarding.renderOnboardingPanel({
     controlURL: data.settings.controlURL,
+    includeLinuxServer: true,
+    workflowActive: Boolean(data.workflow),
+    onNavigateSettings: () => {
+      modal.close();
+      location.hash = "#settings";
+      render();
+    },
     onStatus: toast,
     onPlatformChange: (platform, spec) => {
       platformStatus.announce(`${platform} selected. ${spec.guidance}`);
@@ -3095,33 +3106,204 @@ function serviceDevice(id) {
   const owner = data.workflow?.devices.find(n => n.id === id)?.email;
   return n ? `${deviceName(n)}${owner ? " · " + owner : ""}` : `Unavailable device #${id}`;
 }
+function hasActiveServiceGrants(service) {
+  const w = data.workflow;
+  if (!w) return false;
+  const destination = (w.devices || []).find(n => n.id === service.destination_id);
+  const direct = serviceRecipients(service);
+  if (destination?.approved && direct.length > 0) return true;
+  if ((w.plan?.grants || []).some(g => (g.destination_ids || []).includes(service.destination_id) && (g.ports || []).includes(service.port))) return true;
+  if ((w.plan?.device_grants || []).some(dg => dg.destination_id === service.destination_id && dg.port === service.port && (dg.device_ids || []).length > 0)) return true;
+  return false;
+}
+function formatPeopleList(people) {
+  if (!people.length) return "";
+  if (people.length === 1) return personName(people[0]);
+  if (people.length === 2) return `${personName(people[0])} and ${personName(people[1])}`;
+  const rest = people.length - 2;
+  return `${personName(people[0])}, ${personName(people[1])}, and ${rest} ${rest === 1 ? "other" : "others"}`;
+}
 function editService(existing) {
   const w = data.workflow;
   const name = el("input", {type:"text", maxlength:80, value: existing?.name || ""});
-  const destination = el("select", {}, ...w.devices.filter(n => n.approved && n.eligible).map(n => el("option", {value:n.id}, n.name)));
+  const approvedDevices = (w.devices || []).filter(n => n.approved && n.eligible);
+  const destination = el("select", {}, ...approvedDevices.map(n => el("option", {value:n.id}, n.name)));
   const protocol = el("select", {}, el("option", {value:"tcp"}, "TCP"), el("option", {value:"udp"}, "UDP"));
   const port = el("input", {type:"number", min:1, max:65535, value:existing?.port.split(":")[1] || "443"});
   const privileged = el("input", {type:"checkbox", id:"service-privileged"});
   privileged.checked = !!existing?.privileged;
-  if (existing) {destination.value=existing.destination_id; protocol.value=existing.port.split(":")[0]; destination.disabled=true; protocol.disabled=true; port.disabled=true;}
+  if (existing) {
+    destination.value = existing.destination_id;
+    protocol.value = existing.port.split(":")[0];
+  } else if (approvedDevices.length) {
+    destination.value = approvedDevices[0].id;
+    protocol.value = "tcp";
+  }
+  const directRecipients = existing ? serviceRecipients(existing) : [];
+  const directPeople = existing ? permissionUsers().filter(u => directRecipients.includes(u.id)) : [];
+  const activeGrants = existing ? hasActiveServiceGrants(existing) : false;
   const error = el("div", {class:"modal-error", role:"alert"});
   error.hidden = true;
-  const save = button("Save service", "primary", () => {
+  const endpointChanged = () => Boolean(existing && (destination.value !== existing.destination_id || `${protocol.value}:${port.value}` !== existing.port));
+  const save = button("Save service", "primary", async () => {
     const current = data.workflow || w;
-    return workflowAction(
-      "service-save",
-      {revision:current.revision, inventory:current.inventory, service:{name:name.value, destination_id:destination.value, port:protocol.value+":"+port.value, privileged:privileged.checked}},
-      {errorEl:error, submitBtn:save},
-    );
+    const servicePayload = {
+      name: name.value,
+      destination_id: destination.value,
+      port: protocol.value + ":" + port.value,
+      ...(privileged.checked ? { privileged: true } : {}),
+    };
+    if (!existing) {
+      return workflowAction(
+        "service-save",
+        {revision:current.revision, inventory:current.inventory, service:servicePayload},
+        {errorEl:error, submitBtn:save},
+      );
+    }
+    const epoch = authEpoch;
+    save.disabled = true;
+    error.textContent = "";
+    error.hidden = true;
+    try {
+      const result = await request("/api/workflow/service-update", {
+        revision: current.revision,
+        inventory: current.inventory,
+        original_destination_id: existing.destination_id,
+        original_port: existing.port,
+        service: servicePayload,
+        comment: `Update service: ${(name.value || existing.name).trim()} (${existing.port} -> ${servicePayload.port})`,
+      });
+      if (epoch !== authEpoch) return;
+      if (!result?.proposal_id) {
+        closeOverlaysForRefresh();
+        await refresh();
+        if (epoch === authEpoch) toast("Service updated");
+        return;
+      }
+      await refresh();
+      if (epoch !== authEpoch || !data) return;
+      const reviewError = el("div", {class:"modal-error", role:"alert"});
+      reviewError.hidden = true;
+      const cancelProposal = button("Cancel proposal", "secondary", () => workflowAction("reject", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:cancelProposal}));
+      const applyChanges = button("Apply changes", "primary", () => workflowAction("approve", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:applyChanges}));
+      const reviewNames = Object.fromEntries(((data.workflow || w).devices || []).map(n => [n.id, n.name]));
+      const oldEndpoint = `${serviceDevice(existing.destination_id)} · ${existing.port.toUpperCase().replace(":", " ")}`;
+      const newEndpoint = `${serviceDevice(servicePayload.destination_id)} · ${servicePayload.port.toUpperCase().replace(":", " ")}`;
+      showDialog("Review service migration",
+        el("h3", {}, servicePayload.name.trim() || existing.name),
+        el("p", {}, `${oldEndpoint} → ${newEndpoint}`),
+        el("h4", {}, "Migrated recipients"),
+        ...(directPeople.length
+          ? directPeople.map(u => el("p", {}, `${personName(u)} · ${u.email}`))
+          : [el("p", {}, "Existing service grants will move to the new endpoint.")]),
+        edgeDiffCard("Exact device connection changes", { added_edges: result.added_edges || [], removed_edges: result.removed_edges || [] }, reviewNames),
+        el("p", {}, "Approving updates the service catalog, migrates access rules, and applies the compiled Headscale policy atomically."),
+        reviewError,
+        el("div", {class:"dialog-actions"}, cancelProposal, applyChanges));
+    } catch (e) {
+      if (epoch !== authEpoch || e instanceof StaleRequest) return;
+      error.textContent = e.message;
+      error.hidden = false;
+      await refresh();
+      if (epoch === authEpoch) save.disabled = false;
+    }
   });
-  showDialog(existing ? "Edit service" : "Add service", el("p", {}, "Choose an approved destination and one port. Saving a service does not grant access."),
+  const updateSubmitLabel = () => {
+    save.textContent = existing && activeGrants && endpointChanged() ? "Review migration" : "Save service";
+  };
+  destination.addEventListener("change", updateSubmitLabel);
+  protocol.addEventListener("change", updateSubmitLabel);
+  port.addEventListener("input", updateSubmitLabel);
+  port.addEventListener("change", updateSubmitLabel);
+  const migrationCallout = existing && activeGrants
+    ? el("div", {class:"service-migration-callout"},
+        el("p", {},
+          el("strong", {}, directPeople.length
+            ? `${directPeople.length} ${directPeople.length === 1 ? "person has" : "people have"} access. `
+            : "Active grants exist. "),
+          directPeople.length
+            ? `Saving an endpoint change will migrate ${formatPeopleList(directPeople)} after approval.`
+            : "Saving an endpoint change will create an approval proposal to migrate existing access."))
+    : null;
+  showDialog(existing ? "Edit service" : "Add service",
+    el("p", {}, existing
+      ? "Changing destination, protocol, or port creates an approval proposal to migrate active access."
+      : "Choose an approved destination and one port. Saving a service does not grant access."),
     labeledField("service-name", "Name", name),
     labeledField("service-destination", "Destination", destination),
-    labeledField("service-protocol", "Protocol", protocol),
-    labeledField("service-port", "Port", port),
+    el("div", {class:"service-form-row"},
+      labeledField("service-protocol", "Protocol", protocol),
+      labeledField("service-port", "Port", port)),
     el("label", {class:"checkbox-field"}, privileged, el("span", {}, "Privileged (device-only) — require explicit per-device grants and disallow user-wide access")),
+    migrationCallout,
     error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), save));
+}
+function deleteService(service) {
+  const w = data.workflow;
+  const directRecipients = serviceRecipients(service);
+  const directPeople = permissionUsers().filter(u => directRecipients.includes(u.id));
+  const activeGrants = hasActiveServiceGrants(service);
+  const error = el("div", {class:"modal-error", role:"alert"});
+  error.hidden = true;
+  const confirm = button(activeGrants ? "Review deletion" : "Delete service", "danger", async () => {
+    const epoch = authEpoch;
+    confirm.disabled = true;
+    error.textContent = "";
+    error.hidden = true;
+    try {
+      const current = data.workflow || w;
+      const result = await request("/api/workflow/service-delete", {
+        revision: current.revision,
+        inventory: current.inventory,
+        destination_id: service.destination_id,
+        port: service.port,
+        comment: `Delete service: ${service.name} (${service.port})`,
+      });
+      if (epoch !== authEpoch) return;
+      if (!result?.proposal_id) {
+        closeOverlaysForRefresh();
+        await refresh();
+        if (epoch === authEpoch) toast("Service deleted");
+        return;
+      }
+      await refresh();
+      if (epoch !== authEpoch || !data) return;
+      const reviewError = el("div", {class:"modal-error", role:"alert"});
+      reviewError.hidden = true;
+      const cancelProposal = button("Cancel proposal", "secondary", () => workflowAction("reject", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:cancelProposal}));
+      const applyChanges = button("Apply changes", "danger", () => workflowAction("approve", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:applyChanges}));
+      const reviewNames = Object.fromEntries(((data.workflow || w).devices || []).map(n => [n.id, n.name]));
+      showDialog("Review service deletion",
+        el("h3", {}, service.name),
+        el("p", {}, `${serviceDevice(service.destination_id)} · ${service.port.toUpperCase().replace(":", " ")}`),
+        el("h4", {}, "Users losing access"),
+        ...(directPeople.length
+          ? directPeople.map(u => el("p", {}, `${personName(u)} · ${u.email}`))
+          : [el("p", {}, "Existing service grants will be revoked.")]),
+        edgeDiffCard("Exact device connection changes", { added_edges: result.added_edges || [], removed_edges: result.removed_edges || [] }, reviewNames),
+        el("p", {}, "Approving removes the service from the catalog and revokes its grants in Headscale policy atomically."),
+        reviewError,
+        el("div", {class:"dialog-actions"}, cancelProposal, applyChanges));
+    } catch (e) {
+      if (epoch !== authEpoch || e instanceof StaleRequest) return;
+      error.textContent = e.message;
+      error.hidden = false;
+      await refresh();
+      if (epoch === authEpoch) confirm.disabled = false;
+    }
+  });
+  showDialog(`Delete ${service.name}?`,
+    el("p", {}, `${serviceDevice(service.destination_id)} · ${service.port.toUpperCase().replace(":", " ")}`),
+    ...(activeGrants
+      ? [
+          el("p", {}, "Deleting this service creates an approval proposal to revoke active access and remove it from the catalog."),
+          directPeople.length ? el("h4", {}, "Users losing access") : null,
+          ...directPeople.map(u => el("p", {}, `${personName(u)} · ${u.email}`)),
+        ]
+      : [el("p", {}, "This service has no active access grants. Deleting it removes it from the catalog immediately without changing network policy.")]),
+    error,
+    el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), confirm));
 }
 function manageService(service) {
   const w = data.workflow, before = serviceRecipients(service), selected = new Set(before);
@@ -3210,10 +3392,17 @@ function services() {
       ...inheritanceDetails(service), !service.privileged && !recipients.length && !w.inherited_unverified ? el("p", {class:"secondary-text"}, "No user permissions assigned.") : null,
       service.privileged ? el("p", {class:"secondary-text"}, "User-wide grants are disabled for privileged services. Assign explicit per-device grants in Access approvals.") : null,
       w.writes && !w.blocked && destination?.eligible && destination.approved
-        ? el("div", {class:"dialog-actions"},
-            button("Edit", "secondary", () => editService(service), { "data-focus-key": `service-rename:${service.destination_id}:${service.port}` }),
+        ? el("div", {class:"service-card-actions"},
+            el("div", {class:"service-card-secondary-actions"},
+              button("Edit", "secondary", () => editService(service), { "data-focus-key": `service-rename:${service.destination_id}:${service.port}` }),
+              button("Delete", "secondary", () => deleteService(service), { "data-focus-key": `service-delete:${service.destination_id}:${service.port}` })),
             !service.privileged ? button("Manage access", "primary", () => manageService(service), { "data-focus-key": `service-manage:${service.destination_id}:${service.port}` }) : null)
-        : el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable.")));
+        : el("div", {},
+            el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable."),
+            w.writes && !w.blocked
+              ? el("div", {class:"service-card-actions"},
+                  button("Delete", "danger-outline", () => deleteService(service), { "data-focus-key": `service-delete:${service.destination_id}:${service.port}` }))
+              : null)));
   }
   section.append(grid); return section;
 }
@@ -3380,8 +3569,404 @@ function dns() {
     ),
   );
 }
+function isPreAuthKeyExpired(k) {
+  if (!k?.expiration || k.expiration.startsWith("0001-")) return false;
+  const d = new Date(k.expiration);
+  return !Number.isNaN(d.valueOf()) && d <= new Date();
+}
+function isPreAuthKeyActive(k) {
+  if (isPreAuthKeyExpired(k)) return false;
+  if (!k?.reusable && k?.used) return false;
+  return true;
+}
+function formatKeyExpiry(value) {
+  if (!value || value.startsWith("0001-")) return "Not reported";
+  const d = new Date(value);
+  if (Number.isNaN(d.valueOf())) return "Not reported";
+  const diffMs = d.valueOf() - Date.now();
+  if (diffMs <= 0) {
+    const agoMins = Math.floor(-diffMs / 60000);
+    if (agoMins < 60) return "Expired";
+    if (agoMins < 1440) return `Expired ${Math.floor(agoMins / 60)}h ago`;
+    return `Expired ${Math.floor(agoMins / 1440)}d ago`;
+  }
+  const mins = Math.max(1, Math.round(diffMs / 60000));
+  if (mins < 60) return `In ${mins} min`;
+  const hours = Math.round(mins / 60);
+  if (hours === 1) return "In 1 hour";
+  if (hours < 48) return `In ${hours} hours`;
+  const days = Math.round(hours / 24);
+  return days === 1 ? "In 1 day" : `In ${days} days`;
+}
+function preAuthKeyType(k) {
+  const base = k?.reusable ? "Reusable" : "One-time";
+  return k?.ephemeral ? `${base} · Ephemeral` : base;
+}
+function updatePreAuthKeysMount() {
+  const mount = document.querySelector("#pre-auth-keys-body");
+  if (!mount) return;
+  mount.replaceChildren(renderPreAuthKeysBody());
+}
+async function loadPreAuthKeys({ force = false } = {}) {
+  if (!data) return;
+  if (!force && preAuthKeysState.loading) return;
+  const epoch = authEpoch;
+  const seq = ++preAuthKeysReqSeq;
+  const hadLoaded = preAuthKeysState.loaded;
+  const hadError = Boolean(preAuthKeysState.error);
+  preAuthKeysState = { ...preAuthKeysState, loading: true, error: "" };
+  if (!hadLoaded || hadError) {
+    updatePreAuthKeysMount();
+  }
+  try {
+    const result = await request("/api/preauth-keys");
+    if (epoch !== authEpoch || seq !== preAuthKeysReqSeq) return;
+    preAuthKeysState = {
+      keys: Array.isArray(result?.preAuthKeys) ? result.preAuthKeys : [],
+      loading: false,
+      error: "",
+      loaded: true,
+    };
+    updatePreAuthKeysMount();
+  } catch (e) {
+    if (epoch !== authEpoch || seq !== preAuthKeysReqSeq || e instanceof StaleRequest || e?.name === "AbortError") {
+      return;
+    }
+    preAuthKeysState = {
+      ...preAuthKeysState,
+      loading: false,
+      error: e?.message || "Pre-auth keys are unavailable",
+      loaded: false,
+    };
+    updatePreAuthKeysMount();
+  }
+}
+function showGeneratedKeySecret(rawKey, keyMeta) {
+  let secretKey = String(rawKey || "");
+  const controlURL = String(data?.settings?.controlURL || "").trim();
+  const hasControlURL = Boolean(controlURL);
+  const displayText = hasControlURL
+    ? `sudo tailscale up --login-server=${controlURL} --auth-key=${secretKey}`
+    : secretKey;
+  const commandCode = el("code", { class: "preauth-secret-code" }, displayText);
+  const copyCommandBtn = hasControlURL
+    ? button("Copy command", "primary", () => {
+        if (!secretKey) return;
+        void TailgateOnboarding.copyText(commandCode.textContent, {
+          targetElement: commandCode,
+          onStatus: toast,
+          label: "Command",
+        });
+      })
+    : null;
+  const copyKeyBtn = button("Copy key", hasControlURL ? "secondary" : "primary", () => {
+    if (!secretKey) return;
+    void TailgateOnboarding.copyText(secretKey, {
+      targetElement: hasControlURL ? null : commandCode,
+      onStatus: toast,
+      label: "Pre-auth key",
+    });
+  });
+  const doneBtn = button("Done", "secondary", () => modal.close());
+  let secretCleared = false;
+  const clearSecret = () => {
+    if (secretCleared) return;
+    secretCleared = true;
+    secretKey = "";
+    commandCode.textContent = "";
+    if (typeof modal.removeEventListener === "function") {
+      modal.removeEventListener("close", clearSecret);
+    }
+    modal.replaceChildren();
+  };
+  showDialog(
+    "Pre-auth key generated",
+    el(
+      "p",
+      { class: "preauth-secret-warning" },
+      "Copy this key now. Raw secrets are shown only once and cannot be retrieved after you close this dialog.",
+    ),
+    !hasControlURL
+      ? el(
+          "p",
+          { class: "preauth-footer-note", role: "alert" },
+          "Control server URL is unavailable in the current configuration. Copy the raw key below and pass your server URL to --login-server.",
+        )
+      : null,
+    keyMeta?.aclTags?.length
+      ? el(
+          "p",
+          { class: "secondary-text" },
+          `Scope: ${keyMeta.aclTags.join(", ")} · ${preAuthKeyType(keyMeta)} · ${formatKeyExpiry(keyMeta.expiration)}`,
+        )
+      : null,
+    el(
+      "div",
+      { class: "preauth-secret-box" },
+      commandCode,
+      el("div", { class: "preauth-secret-actions" }, copyKeyBtn, copyCommandBtn),
+    ),
+    data?.workflow
+      ? el(
+          "p",
+          { class: "preauth-footer-note workflow-active" },
+          "Approval workflow is active: pre-tagged servers also require a workload pin before they can be reviewed and granted access.",
+        )
+      : null,
+    el("div", { class: "dialog-actions" }, doneBtn),
+  );
+  modal.addEventListener("close", clearSecret);
+}
+function openGenerateKeyDialog(returnFocusTarget) {
+  const tagInput = el("input", {
+    type: "text",
+    placeholder: "tag:build",
+    autocomplete: "off",
+    spellcheck: "false",
+    autocapitalize: "none",
+  });
+  const expirySelect = el(
+    "select",
+    {},
+    el("option", { value: "1" }, "1 hour"),
+    el("option", { value: "12" }, "12 hours"),
+    el("option", { value: "24" }, "24 hours"),
+    el("option", { value: "168" }, "7 days"),
+    el("option", { value: "720", selected: "" }, "30 days"),
+    el("option", { value: "2160" }, "90 days"),
+  );
+  expirySelect.value = "720";
+  const reusableInput = el("input", { type: "checkbox", id: "preauth-reusable" });
+  const ephemeralInput = el("input", { type: "checkbox", id: "preauth-ephemeral" });
+  const error = el("p", { class: "error", role: "alert", hidden: "" });
+  const cancel = button("Cancel", "secondary", () => modal.close());
+  const submit = button("Generate key", "primary", async () => {
+    const tag = tagInput.value.trim();
+    if (!tag) {
+      error.textContent = "Enter a tag (for example, tag:build)";
+      error.hidden = false;
+      tagInput.focus();
+      return;
+    }
+    const hours = Number(expirySelect.value || "720");
+    if (!Number.isFinite(hours) || hours < 1 || hours > 2160) {
+      error.textContent = "Choose an expiration between 1 hour and 90 days";
+      error.hidden = false;
+      return;
+    }
+    const epoch = authEpoch;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const expiration = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+      const result = await request("/api/preauth-keys", {
+        aclTags: [tag],
+        reusable: Boolean(reusableInput.checked),
+        ephemeral: Boolean(ephemeralInput.checked),
+        expiration,
+      });
+      if (epoch !== authEpoch) return;
+      showGeneratedKeySecret(result.key, result.preAuthKey);
+      void loadPreAuthKeys({ force: true });
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  showDialog(
+    "Generate pre-auth key",
+    el(
+      "p",
+      {},
+      "Create a scoped enrollment key for unattended Linux servers. The raw secret is shown only once.",
+    ),
+    labeledField(
+      "preauth-tag",
+      "Tag",
+      tagInput,
+      "Lowercase tag:name format (for example, tag:build). Reserved tag:tailgate-* tags are not allowed.",
+    ),
+    labeledField(
+      "preauth-expiry",
+      "Expiration",
+      expirySelect,
+      "Finite lifetime between 1 hour and 90 days.",
+    ),
+    el(
+      "label",
+      { class: "checkbox-field", for: "preauth-reusable" },
+      reusableInput,
+      el("span", {}, "Reusable — allow multiple servers to enroll before this key expires"),
+    ),
+    el(
+      "label",
+      { class: "checkbox-field", for: "preauth-ephemeral" },
+      ephemeralInput,
+      el("span", {}, "Ephemeral — automatically remove servers when they go offline"),
+    ),
+    error,
+    el("div", { class: "dialog-actions" }, cancel, submit),
+    { returnFocusTarget },
+  );
+  tagInput.focus();
+}
+function openRevokeKeyDialog(keyMeta, returnFocusTarget) {
+  const error = el("p", { class: "error", role: "alert", hidden: "" });
+  const cancel = button("Cancel", "secondary", () => modal.close());
+  const confirm = button("Revoke key", "danger", async () => {
+    const epoch = authEpoch;
+    confirm.disabled = true;
+    error.hidden = true;
+    try {
+      await request(`/api/preauth-keys/${encodeURIComponent(keyMeta.id)}/expire`, {
+        confirm: true,
+      });
+      if (epoch !== authEpoch) return;
+      modal.close();
+      await loadPreAuthKeys({ force: true });
+      if (epoch !== authEpoch) return;
+      toast("Pre-auth key revoked");
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    } finally {
+      confirm.disabled = false;
+    }
+  });
+  showDialog(
+    "Revoke pre-auth key",
+    el(
+      "p",
+      {},
+      `Revoke ${keyMeta.prefix}? Servers that have not enrolled yet will no longer be able to use this key. Already-enrolled servers remain connected.`,
+    ),
+    error,
+    el("div", { class: "dialog-actions" }, cancel, confirm),
+    { returnFocusTarget },
+  );
+  cancel.focus();
+}
+function renderPreAuthKeysBody() {
+  if (preAuthKeysState.loading && !preAuthKeysState.loaded) {
+    return el("p", { class: "preauth-empty" }, "Loading pre-auth keys…");
+  }
+  if (preAuthKeysState.error) {
+    return el(
+      "div",
+      {},
+      el("p", { class: "error", role: "alert" }, preAuthKeysState.error),
+      button("Try again", "secondary", () => void loadPreAuthKeys({ force: true })),
+    );
+  }
+  const keys = preAuthKeysState.keys || [];
+  if (!keys.length) {
+    return el("p", { class: "preauth-empty" }, "No pre-auth keys have been created yet.");
+  }
+  const rows = keys.map((k) => {
+    const active = isPreAuthKeyActive(k);
+    const expiredKey = isPreAuthKeyExpired(k);
+    const statusLabel = expiredKey ? "Expired" : !k.reusable && k.used ? "Used" : "Active";
+    const statusPill = el("span", { class: active ? "pill" : "pill muted" }, statusLabel);
+    const tags = (k.aclTags || []).length
+      ? el(
+          "div",
+          { class: "preauth-tags" },
+          ...(k.aclTags || []).map((t) => el("span", { class: "badge mono" }, t)),
+        )
+      : el("span", { class: "preauth-revoked-label" }, "Untagged");
+    let actionCell;
+    if (active && data.keyWrites) {
+      const revokeBtn = button(
+        "Revoke",
+        "secondary preauth-revoke-btn",
+        () => openRevokeKeyDialog(k, revokeBtn),
+        { "data-key-id": k.id },
+      );
+      actionCell = revokeBtn;
+    } else if (!active) {
+      actionCell = el("span", { class: "preauth-revoked-label" }, expiredKey ? "Revoked" : "Used");
+    } else {
+      actionCell = el("span", { class: "preauth-revoked-label" }, "Read-only");
+    }
+    return el(
+      "tr",
+      { "data-key-id": k.id },
+      el("td", { class: "mono" }, k.prefix || "key…"),
+      el("td", {}, tags),
+      el("td", {}, preAuthKeyType(k)),
+      el("td", {}, formatKeyExpiry(k.expiration)),
+      el("td", {}, statusPill),
+      el("td", { class: "preauth-actions-col" }, actionCell),
+    );
+  });
+  return el(
+    "div",
+    { class: "preauth-table-scroll" },
+    dataTable(
+      [
+        "Key prefix",
+        "Tags",
+        "Type",
+        "Expires",
+        "Status",
+        { label: "Actions", class: "preauth-actions-col" },
+      ],
+      rows,
+      { id: "pre-auth-keys-table", class: "preauth-table" },
+    ),
+  );
+}
+function preAuthKeysCard() {
+  const generateBtn = data.keyWrites
+    ? button(
+        "Generate key",
+        "primary",
+        () => openGenerateKeyDialog(generateBtn),
+        { "data-focus-key": "preauth-generate-key" },
+      )
+    : el("span", { class: "pill muted" }, "Read-only");
+  const workflowNote = data.workflow
+    ? el(
+        "p",
+        { class: "preauth-footer-note workflow-active" },
+        "Approval workflow is active: pre-tagged servers also require a workload pin before they can be reviewed and granted access.",
+      )
+    : el(
+        "p",
+        { class: "preauth-footer-note" },
+        "Pre-tagged servers also require a workload pin when the approval workflow is enabled.",
+      );
+  return el(
+    "article",
+    { class: "card full", id: "pre-auth-keys-card" },
+    el(
+      "div",
+      { class: "preauth-card-header" },
+      el(
+        "div",
+        {},
+        el("h2", {}, "Pre-auth keys"),
+        el(
+          "p",
+          { class: "preauth-subtitle" },
+          "Issue scoped enrollment keys for unattended Linux servers. Raw secrets are shown only once at creation.",
+        ),
+      ),
+      generateBtn,
+    ),
+    el("div", { id: "pre-auth-keys-body" }, renderPreAuthKeysBody()),
+    workflowNote,
+  );
+}
 function settings() {
   const s = data.settings;
+  void loadPreAuthKeys({ force: true });
   return el(
     "section",
     {},
@@ -3423,6 +4008,8 @@ function settings() {
           ),
           el("dt", {}, "Device changes"),
           el("dd", {}, data.writes ? "Enabled" : "Read-only"),
+          el("dt", {}, "Pre-auth keys"),
+          el("dd", {}, data.keyWrites ? "Enabled" : "Read-only"),
           el("dt", {}, "Access controls"),
           el("dd", {}, data.workflow ? "Reviewed approvals" : "Read-only policy"),
           el("dt", {}, "DNS settings"),
@@ -3436,6 +4023,7 @@ function settings() {
             : "Only authorized administrators should use this console.",
         ),
       ),
+      preAuthKeysCard(),
       systemHealth(),
     ),
   );
