@@ -2542,14 +2542,14 @@ function openSSHRuleDialog(existing) {
   const hostAccount = el("input", { type: "text", maxlength: 32, value: existing?.user || "", placeholder: "deploy" });
 
   const actionSelect = el("select", {});
-  const optCheck = el("option", { value: "check" }, "check — require Google re-auth");
   const optAccept = el("option", { value: "accept" }, "accept — allow without re-auth");
-  actionSelect.append(optCheck, optAccept);
-  actionSelect.value = existing ? (existing.action || "accept") : (ruleType === "identity" ? "check" : "accept");
+  const optCheck = el("option", { value: "check", disabled: true }, "check — unsupported on tagged sources");
+  actionSelect.append(optAccept, optCheck);
+  actionSelect.value = "accept";
 
-  const checkPeriod = el("input", { type: "text", maxlength: 16, value: existing?.check_period || "12h", placeholder: "12h" });
+  const checkPeriod = el("input", { type: "text", maxlength: 16, value: "", placeholder: "N/A", disabled: true });
   const actionRow = el("div", { class: "ssh-grid-2" },
-    labeledField("ssh-action", "Action", actionSelect),
+    labeledField("ssh-action", "Action", actionSelect, "Tailgate-approved sources are tagged nodes; Headscale 0.29.x requires accept."),
     labeledField("ssh-check-period", "Check period", checkPeriod));
 
   const previewLine = el("div", { class: "ssh-preview-line" });
@@ -2565,14 +2565,9 @@ function openSSHRuleDialog(existing) {
     tabDevice.setAttribute("aria-selected", ruleType === "device" ? "true" : "false");
     sourceUserField.hidden = ruleType !== "identity";
     sourceDeviceField.hidden = ruleType !== "device";
-    if (ruleType === "device") {
-      optCheck.disabled = true;
-      actionSelect.value = "accept";
-    } else {
-      optCheck.disabled = false;
-    }
-    const isCheck = ruleType === "identity" && actionSelect.value === "check";
-    checkPeriod.disabled = !isCheck;
+    optCheck.disabled = true;
+    actionSelect.value = "accept";
+    checkPeriod.disabled = true;
     updatePreview();
   };
 
@@ -2580,8 +2575,7 @@ function openSSHRuleDialog(existing) {
     const dstID = destSelect.value;
     const dstText = dstID ? `${names[dstID] || "device"} (#${dstID})` : "destination";
     const acct = hostAccount.value.trim() || "account";
-    const act = ruleType === "device" ? "accept" : actionSelect.value;
-    const period = act === "check" ? (checkPeriod.value.trim() || "12h") : "";
+    const act = "accept";
     let srcText = "";
     let srcDevices = [];
     if (ruleType === "identity") {
@@ -2595,7 +2589,7 @@ function openSSHRuleDialog(existing) {
     }
     const granted = planGrantsTCP22(w.plan, srcDevices, dstID);
     const statusText = granted ? "Active (tcp:22 granted)" : "Inactive (no tcp:22 grant in current plan)";
-    previewLine.textContent = `${srcText} -> ${dstText} as ${acct} · ${act}${period ? " every " + period : ""} · ${statusText}`;
+    previewLine.textContent = `${srcText} -> ${dstText} as ${acct} · ${act} · ${statusText}`;
   };
 
   tabIdentity.addEventListener("click", () => { ruleType = "identity"; syncMode(); });
@@ -2611,7 +2605,7 @@ function openSSHRuleDialog(existing) {
     const epoch = authEpoch;
     const acct = hostAccount.value.trim();
     if (!acct) { error.textContent = "Enter a non-root host account name."; error.hidden = false; return; }
-    const act = ruleType === "device" ? "accept" : actionSelect.value;
+    const act = "accept";
     const rule = {
       type: ruleType,
       source_id: ruleType === "device" ? sourceDeviceSelect.value : undefined,
@@ -2619,7 +2613,7 @@ function openSSHRuleDialog(existing) {
       destination_id: destSelect.value,
       user: acct,
       action: act,
-      check_period: act === "check" ? checkPeriod.value.trim() : "",
+      check_period: "",
     };
     const payload = {
       ssh_operation: existing ? "edit" : "add",
@@ -2653,11 +2647,11 @@ function openSSHRuleDialog(existing) {
         reviewNames,
       );
     } catch (e) {
-      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
-        error.textContent = e.message;
-        error.hidden = false;
-        submit.disabled = false;
-      }
+      if (epoch !== authEpoch || e instanceof StaleRequest) return;
+      error.textContent = e.message;
+      error.hidden = false;
+      await refresh();
+      if (epoch === authEpoch) submit.disabled = false;
     }
   });
 
@@ -2710,11 +2704,11 @@ function revokeSSHRuleDialog(rule, names) {
         reviewNames,
       );
     } catch (e) {
-      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
-        error.textContent = e.message;
-        error.hidden = false;
-        submit.disabled = false;
-      }
+      if (epoch !== authEpoch || e instanceof StaleRequest) return;
+      error.textContent = e.message;
+      error.hidden = false;
+      await refresh();
+      if (epoch === authEpoch) submit.disabled = false;
     }
   });
   showDialog("Revoke SSH rule",

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"time"
 )
 
 // SSH pins authorize a specific host account between approved device identities.
@@ -261,10 +262,27 @@ func (w *workflow) resolveVerifiedGoogleUser(nodes []approvalNode, userID string
 	if foundUser == nil {
 		return "", "", false
 	}
-	for _, r := range w.state.Requests {
-		if r.Status == "approved" && permissionIdentity("accounts.google.com/"+r.Subject) == userID {
-			return r.Email, r.Subject, true
+	var latestReq *companyRequest
+	for i := range w.state.Requests {
+		r := &w.state.Requests[i]
+		if (r.Status != "approved" && r.Status != "revoked" && r.Status != "rejected") ||
+			permissionIdentity("accounts.google.com/"+r.Subject) != userID {
+			continue
 		}
+		reviewed, _ := time.Parse(time.RFC3339Nano, r.ReviewedAt)
+		if latestReq != nil {
+			prev, _ := time.Parse(time.RFC3339Nano, latestReq.ReviewedAt)
+			if reviewed.Before(prev) || (reviewed.Equal(prev) && latestReq.Status != "approved") {
+				continue
+			}
+		}
+		latestReq = r
+	}
+	if latestReq != nil {
+		if latestReq.Status == "approved" {
+			return latestReq.Email, latestReq.Subject, true
+		}
+		return "", "", false
 	}
 	for _, receipt := range w.state.Receipts {
 		if !receipt.Workload && permissionIdentity(receipt.ProviderID) == userID {

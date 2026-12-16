@@ -159,14 +159,9 @@ func TestSSHIdentityActionAndCheckPeriodValidation(t *testing.T) {
 	}{
 		{"default accept", "", "", "deploy", true},
 		{"explicit accept", "accept", "", "deploy", true},
-		{"check default period", "check", "", "deploy", true},
-		{"check 1m", "check", "1m", "deploy", true},
-		{"check 12h", "check", "12h", "deploy", true},
-		{"check 168h", "check", "168h", "deploy", true},
+		{"check disallowed", "check", "", "deploy", false},
+		{"check with period disallowed", "check", "12h", "deploy", false},
 		{"accept with period", "accept", "12h", "deploy", false},
-		{"check below min", "check", "30s", "deploy", false},
-		{"check above max", "check", "169h", "deploy", false},
-		{"check invalid duration", "check", "soon", "deploy", false},
 		{"invalid action", "deny", "", "deploy", false},
 		{"root forbidden", "accept", "", "root", false},
 	} {
@@ -218,7 +213,7 @@ func TestLedgerSSHProposalAddEditRevokeIdentityAndDevice(t *testing.T) {
 		return v
 	}
 
-	// 1. Add identity-based SSH rule with check mode and 12h period (no hashes supplied).
+	// 1. Add identity-based SSH rule with accept mode (no hashes supplied).
 	v := snap()
 	r := f.request("ssh-propose", map[string]any{
 		"ssh_operation": "add",
@@ -227,8 +222,7 @@ func TestLedgerSSHProposalAddEditRevokeIdentityAndDevice(t *testing.T) {
 			"source_user_id": aliceID,
 			"destination_id": "2",
 			"user":           "deploy",
-			"action":         "check",
-			"check_period":   "12h",
+			"action":         "accept",
 		},
 		"revision":  v.Revision,
 		"inventory": v.Inventory,
@@ -250,7 +244,7 @@ func TestLedgerSSHProposalAddEditRevokeIdentityAndDevice(t *testing.T) {
 	if len(projected) != 2 {
 		t.Fatalf("expected 2 projected SSH logins (config + proposed identity), got %+v", projected)
 	}
-	if projected[1].User != "deploy" || projected[1].Action != "check" || projected[1].CheckPeriod != "12h" || !projected[1].Active {
+	if projected[1].User != "deploy" || projected[1].Action != "accept" || projected[1].CheckPeriod != "" || !projected[1].Active {
 		t.Fatalf("unexpected projected identity SSH status: %+v", projected[1])
 	}
 	// Approve and verify Headscale policy + ledger persistence.
@@ -261,7 +255,7 @@ func TestLedgerSSHProposalAddEditRevokeIdentityAndDevice(t *testing.T) {
 	if err := json.Unmarshal([]byte(f.policy), &pol); err != nil || len(pol.SSH) != 2 {
 		t.Fatalf("expected 2 compiled SSH rules in Headscale policy, got %s", f.policy)
 	}
-	if pol.SSH[1].Action != "check" || pol.SSH[1].CheckPeriod != "12h" || pol.SSH[1].Users[0] != "deploy" {
+	if pol.SSH[1].Action != "accept" || pol.SSH[1].CheckPeriod != "" || pol.SSH[1].Users[0] != "deploy" {
 		t.Fatalf("unexpected compiled identity SSH rule: %+v", pol.SSH[1])
 	}
 	// Verify session remains valid and workflowView labels origins properly.
@@ -270,7 +264,7 @@ func TestLedgerSSHProposalAddEditRevokeIdentityAndDevice(t *testing.T) {
 		t.Fatalf("unexpected ssh_rules origins: %+v", v.SSHRules)
 	}
 
-	// 2. Edit the ledger identity rule (update check_period to 24h and user to ops).
+	// 2. Edit the ledger identity rule (update host account user to ops).
 	r = f.request("ssh-propose", map[string]any{
 		"ssh_operation": "edit",
 		"ssh_target": map[string]any{
@@ -284,8 +278,7 @@ func TestLedgerSSHProposalAddEditRevokeIdentityAndDevice(t *testing.T) {
 			"source_user_id": aliceID,
 			"destination_id": "2",
 			"user":           "ops",
-			"action":         "check",
-			"check_period":   "24h",
+			"action":         "accept",
 		},
 		"revision":  v.Revision,
 		"inventory": v.Inventory,
@@ -298,7 +291,7 @@ func TestLedgerSSHProposalAddEditRevokeIdentityAndDevice(t *testing.T) {
 		t.Fatalf("approve edit failed: %d %s", r.Code, r.Body.String())
 	}
 	pol = compiledPolicy{}
-	if err := json.Unmarshal([]byte(f.policy), &pol); err != nil || len(pol.SSH) != 2 || pol.SSH[1].Users[0] != "ops" || pol.SSH[1].CheckPeriod != "24h" {
+	if err := json.Unmarshal([]byte(f.policy), &pol); err != nil || len(pol.SSH) != 2 || pol.SSH[1].Users[0] != "ops" || pol.SSH[1].Action != "accept" {
 		t.Fatalf("edited SSH rule not applied: %s", f.policy)
 	}
 
@@ -432,13 +425,13 @@ func TestLedgerSSHProposalValidationAndGuardrails(t *testing.T) {
 		"inventory":     v.Inventory,
 	}, "root")
 
-	// Invalid check period
-	assertRejected("invalid check period", map[string]any{
+	// Check action disallowed for tagged sources
+	assertRejected("check action disallowed", map[string]any{
 		"ssh_operation": "add",
-		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "check", "check_period": "200h"},
+		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "check", "check_period": "12h"},
 		"revision":      v.Revision,
 		"inventory":     v.Inventory,
-	}, "1m and 168h")
+	}, "unsupported")
 
 	// Unapproved destination
 	assertRejected("unapproved destination", map[string]any{
@@ -467,7 +460,7 @@ func TestLedgerSSHProposalValidationAndGuardrails(t *testing.T) {
 	// Adding SSH rule without tcp:22 grant succeeds as inactive and never creates a tcp:22 grant.
 	r := f.request("ssh-propose", map[string]any{
 		"ssh_operation": "add",
-		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "check", "check_period": "12h"},
+		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "accept"},
 		"revision":      v.Revision,
 		"inventory":     v.Inventory,
 	})
@@ -491,5 +484,34 @@ func TestLedgerSSHProposalValidationAndGuardrails(t *testing.T) {
 				t.Fatalf("SSH rule unexpectedly created tcp:22 grant: %s", f.policy)
 			}
 		}
+	}
+}
+
+func TestResolveVerifiedGoogleUserChecksLatestReviewedRequest(t *testing.T) {
+	subject := "subject-latest"
+	userID := permissionIdentity("accounts.google.com/" + subject)
+
+	// Older approved request followed by a newer rejected request must NOT resolve as approved.
+	w := &workflow{
+		domains: map[string]bool{"example.com": true},
+		state: workflowState{
+			Requests: []companyRequest{
+				{ID: "req-1", Email: "carol@example.com", Subject: subject, Status: "approved", ReviewedAt: "2026-01-01T10:00:00Z"},
+				{ID: "req-2", Email: "carol@example.com", Subject: subject, Status: "rejected", ReviewedAt: "2026-01-02T10:00:00Z"},
+			},
+		},
+	}
+	if email, subj, ok := w.resolveVerifiedGoogleUser(nil, userID); ok {
+		t.Fatalf("expected user superseded by rejected request to fail resolution, got %q %q", email, subj)
+	}
+
+	// Older rejected request followed by a newer approved request MUST resolve as approved.
+	w.state.Requests = []companyRequest{
+		{ID: "req-1", Email: "carol@example.com", Subject: subject, Status: "rejected", ReviewedAt: "2026-01-01T10:00:00Z"},
+		{ID: "req-2", Email: "carol@example.com", Subject: subject, Status: "approved", ReviewedAt: "2026-01-02T10:00:00Z"},
+	}
+	email, subj, ok := w.resolveVerifiedGoogleUser(nil, userID)
+	if !ok || email != "carol@example.com" || subj != subject {
+		t.Fatalf("expected user with latest approved request to resolve, got ok=%v email=%q subj=%q", ok, email, subj)
 	}
 }

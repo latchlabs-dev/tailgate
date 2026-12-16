@@ -3207,8 +3207,7 @@ test("SSH logins card shows origin badges, hides Edit/Revoke for config-pinned r
       source_email: "alice@example.com",
       destination_id: "2",
       user: "deploy",
-      action: "check",
-      check_period: "12h",
+      action: "accept",
       active: true,
     },
     {
@@ -3225,7 +3224,7 @@ test("SSH logins card shows origin badges, hides Edit/Revoke for config-pinned r
 
   const rows = h.element("main").querySelectorAll(".ssh-rule-row");
   assert.equal(rows.length, 2);
-  assert.match(rows[0].textContent, /alice@example\.com -> prod-bastion \(#2\) as deploy · check every 12h/);
+  assert.match(rows[0].textContent, /alice@example\.com -> prod-bastion \(#2\) as deploy · accept/);
   assert.ok(rows[0].querySelectorAll("button").some(b => b.textContent === "Edit"));
   assert.ok(rows[0].querySelectorAll("button").some(b => b.textContent === "Revoke"));
   assert.match(rows[1].textContent, /dev-laptop \(#1\) -> prod-bastion \(#2\) as reviewer · accept/);
@@ -3244,7 +3243,7 @@ test("SSH logins card shows origin badges, hides Edit/Revoke for config-pinned r
   const hostInput = modal.querySelector("#ssh-host-account");
   hostInput.value = "opsuser";
   await hostInput.dispatch("input");
-  assert.match(modal.querySelector(".ssh-preview-line").textContent, /alice@example\.com -> prod-bastion \(#2\) as opsuser · check every 12h · Active \(tcp:22 granted\)/);
+  assert.match(modal.querySelector(".ssh-preview-line").textContent, /alice@example\.com -> prod-bastion \(#2\) as opsuser · accept · Active \(tcp:22 granted\)/);
 
   const createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
   const proposeAction = createBtn.dispatch("click");
@@ -3256,18 +3255,104 @@ test("SSH logins card shows origin badges, hides Edit/Revoke for config-pinned r
   assert.equal(body.ssh_rule.source_user_id, "a".repeat(64));
   assert.equal(body.ssh_rule.destination_id, "2");
   assert.equal(body.ssh_rule.user, "opsuser");
-  assert.equal(body.ssh_rule.action, "check");
-  assert.equal(body.ssh_rule.check_period, "12h");
+  assert.equal(body.ssh_rule.action, "accept");
+  assert.equal(body.ssh_rule.check_period, "");
   req.reply({
     ok: true,
     proposal_id: "prop-ssh-1",
-    projected_ssh: [{ source_id: "1", destination_id: "2", user: "opsuser", action: "check", check_period: "12h", active: true }],
+    projected_ssh: [{ source_id: "1", destination_id: "2", user: "opsuser", action: "accept", active: true }],
   });
   await settle();
   h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: sshWorkflow });
   await proposeAction;
   assert.match(h.element("modal").textContent, /Review SSH rule proposal/);
   assert.ok(h.element("modal").querySelectorAll("button").some(b => b.textContent === "Approve and apply"));
+});
+
+test("SSH add and revoke dialogs refresh workflow state on 409 conflict before retry", async () => {
+  const h = await signedIn();
+  const sshWorkflow = structuredClone(workflowFixture);
+  sshWorkflow.revision = 5;
+  sshWorkflow.inventory = "inv-old";
+  sshWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: ["1"], status: "approved" },
+  ];
+  sshWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  sshWorkflow.ssh_rules = [
+    {
+      type: "identity",
+      origin: "ledger",
+      source_user_id: "a".repeat(64),
+      source_email: "alice@example.com",
+      destination_id: "2",
+      user: "deploy",
+      action: "accept",
+      active: true,
+    },
+  ];
+  const refreshedWorkflow = structuredClone(sshWorkflow);
+  refreshedWorkflow.revision = 6;
+  refreshedWorkflow.inventory = "inv-new";
+
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+
+  // 1. Add dialog refreshes on 409 and sends updated revision/inventory on retry.
+  const addBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule");
+  await addBtn.dispatch("click");
+  const modal = h.element("modal");
+  const hostInput = modal.querySelector("#ssh-host-account");
+  hostInput.value = "opsuser";
+  await hostInput.dispatch("input");
+  const createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+
+  const firstTry = createBtn.dispatch("click");
+  const req1 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(req1.options.body).revision, 5);
+  assert.equal(JSON.parse(req1.options.body).inventory, "inv-old");
+  req1.reply({ error: "stale revision" }, 409);
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await firstTry;
+  assert.equal(createBtn.disabled, false);
+  assert.match(modal.querySelector(".modal-error").textContent, /stale revision/);
+
+  const secondTry = createBtn.dispatch("click");
+  const req2 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(req2.options.body).revision, 6);
+  assert.equal(JSON.parse(req2.options.body).inventory, "inv-new");
+  req2.reply({ ok: true, proposal_id: "prop-ssh-retry", projected_ssh: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await secondTry;
+
+  // 2. Revoke dialog refreshes on 409 and sends updated revision/inventory on retry.
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+  const revokeBtn = h.element("main").querySelectorAll(".ssh-revoke-btn")[0];
+  await revokeBtn.dispatch("click");
+  const revokeModal = h.element("modal");
+  const confirmBtn = revokeModal.querySelectorAll("button").find(b => b.textContent === "Create revoke proposal");
+
+  const revTry1 = confirmBtn.dispatch("click");
+  const rreq1 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(rreq1.options.body).revision, 5);
+  rreq1.reply({ error: "stale revision" }, 409);
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await revTry1;
+  assert.equal(confirmBtn.disabled, false);
+  assert.match(revokeModal.querySelector(".modal-error").textContent, /stale revision/);
+
+  const revTry2 = confirmBtn.dispatch("click");
+  const rreq2 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(rreq2.options.body).revision, 6);
+  assert.equal(JSON.parse(rreq2.options.body).inventory, "inv-new");
+  rreq2.reply({ ok: true, proposal_id: "prop-ssh-rev-retry", projected_ssh: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await revTry2;
 });
 
 test("Revoke SSH rule opens removal confirmation dialog and sends revoke operation", async () => {
@@ -3288,8 +3373,7 @@ test("Revoke SSH rule opens removal confirmation dialog and sends revoke operati
       source_email: "alice@example.com",
       destination_id: "2",
       user: "deploy",
-      action: "check",
-      check_period: "12h",
+      action: "accept",
       active: true,
     },
   ];

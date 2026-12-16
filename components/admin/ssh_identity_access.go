@@ -4,7 +4,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"time"
 )
 
 // An identity rule selects receipts for an exact Google account. The saved
@@ -16,8 +15,10 @@ type sshIdentityAccess struct {
 	Destination            string `json:"destination_id"`
 	DestinationFingerprint string `json:"destination_fingerprint"`
 	User                   string `json:"user"`
-	Action                 string `json:"action,omitempty"`
-	CheckPeriod            string `json:"check_period,omitempty"`
+	// Action must be "accept" (the default). Headscale 0.29.x check mode needs a
+	// user-owned source, and Tailgate-approved sources are tagged devices.
+	Action      string `json:"action,omitempty"`
+	CheckPeriod string `json:"check_period,omitempty"`
 }
 
 type sshIdentityRuleKey struct {
@@ -39,13 +40,7 @@ func (rule sshIdentityAccess) key() sshIdentityRuleKey {
 }
 
 func (rule sshIdentityAccess) action() (string, string) {
-	if rule.Action != "check" {
-		return "accept", ""
-	}
-	if rule.CheckPeriod == "" {
-		return "check", defaultCheckPeriod
-	}
-	return "check", rule.CheckPeriod
+	return "accept", ""
 }
 
 func (w *workflow) validateSSHIdentityAccess(rules []sshIdentityAccess) error {
@@ -67,17 +62,15 @@ func (w *workflow) validateSSHIdentityAccess(rules []sshIdentityAccess) error {
 		switch rule.Action {
 		case "", "accept":
 			if rule.CheckPeriod != "" {
-				return errors.New("SSH check_period requires action check")
+				return errors.New("SSH check_period is not supported")
 			}
 		case "check":
-			if rule.CheckPeriod != "" {
-				d, err := time.ParseDuration(rule.CheckPeriod)
-				if err != nil || d < time.Minute || d > 168*time.Hour {
-					return errors.New("SSH check_period must be between 1m and 168h")
-				}
-			}
+			// Every Tailgate-approved source is a tagged device without a user
+			// owner; Headscale 0.29.x refuses check mode for such sources at
+			// login time, so a check rule would look active but never admit anyone.
+			return errors.New("SSH action check is unsupported for Tailgate-approved (tagged) sources; use accept")
 		default:
-			return errors.New("SSH action must be accept or check")
+			return errors.New("SSH action must be accept")
 		}
 		k := rule.key()
 		if seen[k] {
