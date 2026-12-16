@@ -3,7 +3,8 @@ const main = document.querySelector("#main"),
   modal = document.querySelector("#modal"),
   drawer = document.querySelector("#drawer");
 const POLL_INTERVAL_MS = 30000,
-  FRESHNESS_INTERVAL_MS = 15000;
+  FRESHNESS_INTERVAL_MS = 15000,
+  BRIDGE_TELEMETRY_INTERVAL_MS = 2000;
 let data = null,
   csrf = "",
   query = "",
@@ -20,8 +21,11 @@ let data = null,
   showAllRequests = false,
   auditQuery = "",
   auditCategory = "all",
+  auditAction = "all",
   auditActor = "all",
   auditRange = "30d",
+  auditFrom = "",
+  auditTo = "",
   auditOffset = 0,
   auditLimit = 25,
   auditResult = null,
@@ -30,6 +34,7 @@ let data = null,
   timer,
   pollTimer,
   freshnessTimer,
+  bridgeTelemetryTimer,
   authEpoch = 0,
   refreshID = 0,
   inFlightRefreshes = 0,
@@ -41,6 +46,7 @@ let data = null,
   publicSiteURL = "",
   drawerReturnFocus = null,
   drawerRestoreFocus = true,
+  drawerFooterObserver = null,
   modalReturnFocus = null,
   modalRestoreFocus = true,
   pendingFocusRestore = null,
@@ -49,10 +55,14 @@ const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 const pendingRequests = new Set(),
   selectedDevices = new Set(),
-  liveStatusTimers = new Set();
-function clearLiveStatusTimers() {
-  for (const id of liveStatusTimers) clearTimeout(id);
-  liveStatusTimers.clear();
+  liveStatusTimers = new Map();
+function clearLiveStatusTimers(container = null) {
+  for (const [id, element] of liveStatusTimers) {
+    if (!container || !element.isConnected || container.contains?.(element)) {
+      clearTimeout(id);
+      liveStatusTimers.delete(id);
+    }
+  }
 }
 const el = (tag, attrs = {}, ...children) => {
   const n = document.createElement(tag);
@@ -128,13 +138,15 @@ const liveStatus = ({ className = "", srOnly = false, debounceMs = 250 } = {}) =
       return;
     }
     const epoch = authEpoch;
+    const wasConnected = element.isConnected;
     pendingTimer = setTimeout(() => {
       liveStatusTimers.delete(pendingTimer);
       pendingTimer = null;
       if (epoch !== authEpoch) return;
+      if (wasConnected && (!element.isConnected || element.closest?.("dialog:not([open])"))) return;
       target.textContent = message;
     }, debounceMs);
-    liveStatusTimers.add(pendingTimer);
+    liveStatusTimers.set(pendingTimer, element);
   };
   const update = (
     visualNodes,
@@ -287,6 +299,8 @@ function clearPollingTimers() {
   pollTimer = undefined;
   clearTimeout(freshnessTimer);
   freshnessTimer = undefined;
+  clearTimeout(bridgeTelemetryTimer);
+  bridgeTelemetryTimer = undefined;
 }
 function isEditableFocus(node) {
   const tag = node?.tagName?.toLowerCase?.();
@@ -393,8 +407,11 @@ function clearProtectedState() {
   showAllRequests = false;
   auditQuery = "";
   auditCategory = "all";
+  auditAction = "all";
   auditActor = "all";
   auditRange = "30d";
+  auditFrom = "";
+  auditTo = "";
   auditOffset = 0;
   auditResult = null;
   auditReqSeq++;
@@ -957,6 +974,41 @@ function closeOverlaysForRefresh() {
   closeModal({ restoreFocus: false });
   closeDrawer({ restoreFocus: false });
 }
+function clearDrawerFooterSync() {
+  if (drawerFooterObserver) {
+    drawerFooterObserver.disconnect();
+    drawerFooterObserver = null;
+  }
+  drawer.classList?.remove?.("has-footer");
+  drawer.style?.removeProperty?.("--drawer-footer-height");
+}
+function syncDrawerFooter() {
+  if (drawerFooterObserver) {
+    drawerFooterObserver.disconnect();
+    drawerFooterObserver = null;
+  }
+  const footer = drawer.querySelector(".drawer-footer");
+  if (!footer) {
+    drawer.classList?.remove?.("has-footer");
+    drawer.style?.removeProperty?.("--drawer-footer-height");
+    return;
+  }
+  drawer.classList?.add?.("has-footer");
+  const updateFooterHeight = () => {
+    const height = footer.getBoundingClientRect?.().height;
+    if (typeof height === "number" && height > 0) {
+      drawer.style?.setProperty?.(
+        "--drawer-footer-height",
+        `${Math.ceil(height)}px`,
+      );
+    }
+  };
+  updateFooterHeight();
+  if (typeof ResizeObserver === "function") {
+    drawerFooterObserver = new ResizeObserver(updateFooterHeight);
+    drawerFooterObserver.observe(footer);
+  }
+}
 function openDrawer(nodes, returnFocusTarget) {
   if (returnFocusTarget) drawerReturnFocus = captureFocusTarget(returnFocusTarget);
   else if (!drawer.open) drawerReturnFocus = captureFocusTarget();
@@ -965,6 +1017,7 @@ function openDrawer(nodes, returnFocusTarget) {
     ...nodes.filter((node) => node !== null && node !== undefined),
   );
   if (!drawer.open) drawer.showModal();
+  syncDrawerFooter();
   drawer.querySelector(".close")?.focus();
 }
 function closeDrawer({ restoreFocus = true } = {}) {
@@ -991,6 +1044,7 @@ function showDialog(title, ...content) {
   if (returnFocusTarget) modalReturnFocus = captureFocusTarget(returnFocusTarget);
   else if (!modal.open) modalReturnFocus = captureFocusTarget();
   modalRestoreFocus = true;
+  clearLiveStatusTimers(modal);
   modal.replaceChildren(
     closeButton("Close dialog", () => modal.close()),
     el("h2", { id: "modal-title" }, title),
@@ -2768,33 +2822,204 @@ function serviceDevice(id) {
   const owner = data.workflow?.devices.find(n => n.id === id)?.email;
   return n ? `${deviceName(n)}${owner ? " · " + owner : ""}` : `Unavailable device #${id}`;
 }
+function hasActiveServiceGrants(service) {
+  const w = data.workflow;
+  if (!w) return false;
+  const destination = (w.devices || []).find(n => n.id === service.destination_id);
+  const direct = serviceRecipients(service);
+  if (destination?.approved && direct.length > 0) return true;
+  if ((w.plan?.grants || []).some(g => (g.destination_ids || []).includes(service.destination_id) && (g.ports || []).includes(service.port))) return true;
+  if ((w.plan?.device_grants || []).some(dg => dg.destination_id === service.destination_id && dg.port === service.port && (dg.device_ids || []).length > 0)) return true;
+  return false;
+}
+function formatPeopleList(people) {
+  if (!people.length) return "";
+  if (people.length === 1) return personName(people[0]);
+  if (people.length === 2) return `${personName(people[0])} and ${personName(people[1])}`;
+  const rest = people.length - 2;
+  return `${personName(people[0])}, ${personName(people[1])}, and ${rest} ${rest === 1 ? "other" : "others"}`;
+}
 function editService(existing) {
   const w = data.workflow;
   const name = el("input", {type:"text", maxlength:80, value: existing?.name || ""});
-  const destination = el("select", {}, ...w.devices.filter(n => n.approved && n.eligible).map(n => el("option", {value:n.id}, n.name)));
+  const approvedDevices = (w.devices || []).filter(n => n.approved && n.eligible);
+  const destination = el("select", {}, ...approvedDevices.map(n => el("option", {value:n.id}, n.name)));
   const protocol = el("select", {}, el("option", {value:"tcp"}, "TCP"), el("option", {value:"udp"}, "UDP"));
   const port = el("input", {type:"number", min:1, max:65535, value:existing?.port.split(":")[1] || "443"});
   const privileged = el("input", {type:"checkbox", id:"service-privileged"});
   privileged.checked = !!existing?.privileged;
-  if (existing) {destination.value=existing.destination_id; protocol.value=existing.port.split(":")[0]; destination.disabled=true; protocol.disabled=true; port.disabled=true;}
+  if (existing) {
+    destination.value = existing.destination_id;
+    protocol.value = existing.port.split(":")[0];
+  } else if (approvedDevices.length) {
+    destination.value = approvedDevices[0].id;
+    protocol.value = "tcp";
+  }
+  const directRecipients = existing ? serviceRecipients(existing) : [];
+  const directPeople = existing ? permissionUsers().filter(u => directRecipients.includes(u.id)) : [];
+  const activeGrants = existing ? hasActiveServiceGrants(existing) : false;
   const error = el("div", {class:"modal-error", role:"alert"});
   error.hidden = true;
-  const save = button("Save service", "primary", () => {
+  const endpointChanged = () => Boolean(existing && (destination.value !== existing.destination_id || `${protocol.value}:${port.value}` !== existing.port));
+  const save = button("Save service", "primary", async () => {
     const current = data.workflow || w;
-    return workflowAction(
-      "service-save",
-      {revision:current.revision, inventory:current.inventory, service:{name:name.value, destination_id:destination.value, port:protocol.value+":"+port.value, privileged:privileged.checked}},
-      {errorEl:error, submitBtn:save},
-    );
+    const servicePayload = {
+      name: name.value,
+      destination_id: destination.value,
+      port: protocol.value + ":" + port.value,
+      ...(privileged.checked ? { privileged: true } : {}),
+    };
+    if (!existing) {
+      return workflowAction(
+        "service-save",
+        {revision:current.revision, inventory:current.inventory, service:servicePayload},
+        {errorEl:error, submitBtn:save},
+      );
+    }
+    const epoch = authEpoch;
+    save.disabled = true;
+    error.textContent = "";
+    error.hidden = true;
+    try {
+      const result = await request("/api/workflow/service-update", {
+        revision: current.revision,
+        inventory: current.inventory,
+        original_destination_id: existing.destination_id,
+        original_port: existing.port,
+        service: servicePayload,
+        comment: `Update service: ${(name.value || existing.name).trim()} (${existing.port} -> ${servicePayload.port})`,
+      });
+      if (epoch !== authEpoch) return;
+      if (!result?.proposal_id) {
+        closeOverlaysForRefresh();
+        await refresh();
+        if (epoch === authEpoch) toast("Service updated");
+        return;
+      }
+      await refresh();
+      if (epoch !== authEpoch || !data) return;
+      const reviewError = el("div", {class:"modal-error", role:"alert"});
+      reviewError.hidden = true;
+      const cancelProposal = button("Cancel proposal", "secondary", () => workflowAction("reject", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:cancelProposal}));
+      const applyChanges = button("Apply changes", "primary", () => workflowAction("approve", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:applyChanges}));
+      const reviewNames = Object.fromEntries(((data.workflow || w).devices || []).map(n => [n.id, n.name]));
+      const oldEndpoint = `${serviceDevice(existing.destination_id)} · ${existing.port.toUpperCase().replace(":", " ")}`;
+      const newEndpoint = `${serviceDevice(servicePayload.destination_id)} · ${servicePayload.port.toUpperCase().replace(":", " ")}`;
+      showDialog("Review service migration",
+        el("h3", {}, servicePayload.name.trim() || existing.name),
+        el("p", {}, `${oldEndpoint} → ${newEndpoint}`),
+        el("h4", {}, "Migrated recipients"),
+        ...(directPeople.length
+          ? directPeople.map(u => el("p", {}, `${personName(u)} · ${u.email}`))
+          : [el("p", {}, "Existing service grants will move to the new endpoint.")]),
+        edgeDiffCard("Exact device connection changes", { added_edges: result.added_edges || [], removed_edges: result.removed_edges || [] }, reviewNames),
+        el("p", {}, "Approving updates the service catalog, migrates access rules, and applies the compiled Headscale policy atomically."),
+        reviewError,
+        el("div", {class:"dialog-actions"}, cancelProposal, applyChanges));
+    } catch (e) {
+      if (epoch !== authEpoch || e instanceof StaleRequest) return;
+      error.textContent = e.message;
+      error.hidden = false;
+      await refresh();
+      if (epoch === authEpoch) save.disabled = false;
+    }
   });
-  showDialog(existing ? "Edit service" : "Add service", el("p", {}, "Choose an approved destination and one port. Saving a service does not grant access."),
+  const updateSubmitLabel = () => {
+    save.textContent = existing && activeGrants && endpointChanged() ? "Review migration" : "Save service";
+  };
+  destination.addEventListener("change", updateSubmitLabel);
+  protocol.addEventListener("change", updateSubmitLabel);
+  port.addEventListener("input", updateSubmitLabel);
+  port.addEventListener("change", updateSubmitLabel);
+  const migrationCallout = existing && activeGrants
+    ? el("div", {class:"service-migration-callout"},
+        el("p", {},
+          el("strong", {}, directPeople.length
+            ? `${directPeople.length} ${directPeople.length === 1 ? "person has" : "people have"} access. `
+            : "Active grants exist. "),
+          directPeople.length
+            ? `Saving an endpoint change will migrate ${formatPeopleList(directPeople)} after approval.`
+            : "Saving an endpoint change will create an approval proposal to migrate existing access."))
+    : null;
+  showDialog(existing ? "Edit service" : "Add service",
+    el("p", {}, existing
+      ? "Changing destination, protocol, or port creates an approval proposal to migrate active access."
+      : "Choose an approved destination and one port. Saving a service does not grant access."),
     labeledField("service-name", "Name", name),
     labeledField("service-destination", "Destination", destination),
-    labeledField("service-protocol", "Protocol", protocol),
-    labeledField("service-port", "Port", port),
+    el("div", {class:"service-form-row"},
+      labeledField("service-protocol", "Protocol", protocol),
+      labeledField("service-port", "Port", port)),
     el("label", {class:"checkbox-field"}, privileged, el("span", {}, "Privileged (device-only) — require explicit per-device grants and disallow user-wide access")),
+    migrationCallout,
     error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), save));
+}
+function deleteService(service) {
+  const w = data.workflow;
+  const directRecipients = serviceRecipients(service);
+  const directPeople = permissionUsers().filter(u => directRecipients.includes(u.id));
+  const activeGrants = hasActiveServiceGrants(service);
+  const error = el("div", {class:"modal-error", role:"alert"});
+  error.hidden = true;
+  const confirm = button(activeGrants ? "Review deletion" : "Delete service", "danger", async () => {
+    const epoch = authEpoch;
+    confirm.disabled = true;
+    error.textContent = "";
+    error.hidden = true;
+    try {
+      const current = data.workflow || w;
+      const result = await request("/api/workflow/service-delete", {
+        revision: current.revision,
+        inventory: current.inventory,
+        destination_id: service.destination_id,
+        port: service.port,
+        comment: `Delete service: ${service.name} (${service.port})`,
+      });
+      if (epoch !== authEpoch) return;
+      if (!result?.proposal_id) {
+        closeOverlaysForRefresh();
+        await refresh();
+        if (epoch === authEpoch) toast("Service deleted");
+        return;
+      }
+      await refresh();
+      if (epoch !== authEpoch || !data) return;
+      const reviewError = el("div", {class:"modal-error", role:"alert"});
+      reviewError.hidden = true;
+      const cancelProposal = button("Cancel proposal", "secondary", () => workflowAction("reject", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:cancelProposal}));
+      const applyChanges = button("Apply changes", "danger", () => workflowAction("approve", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:applyChanges}));
+      const reviewNames = Object.fromEntries(((data.workflow || w).devices || []).map(n => [n.id, n.name]));
+      showDialog("Review service deletion",
+        el("h3", {}, service.name),
+        el("p", {}, `${serviceDevice(service.destination_id)} · ${service.port.toUpperCase().replace(":", " ")}`),
+        el("h4", {}, "Users losing access"),
+        ...(directPeople.length
+          ? directPeople.map(u => el("p", {}, `${personName(u)} · ${u.email}`))
+          : [el("p", {}, "Existing service grants will be revoked.")]),
+        edgeDiffCard("Exact device connection changes", { added_edges: result.added_edges || [], removed_edges: result.removed_edges || [] }, reviewNames),
+        el("p", {}, "Approving removes the service from the catalog and revokes its grants in Headscale policy atomically."),
+        reviewError,
+        el("div", {class:"dialog-actions"}, cancelProposal, applyChanges));
+    } catch (e) {
+      if (epoch !== authEpoch || e instanceof StaleRequest) return;
+      error.textContent = e.message;
+      error.hidden = false;
+      await refresh();
+      if (epoch === authEpoch) confirm.disabled = false;
+    }
+  });
+  showDialog(`Delete ${service.name}?`,
+    el("p", {}, `${serviceDevice(service.destination_id)} · ${service.port.toUpperCase().replace(":", " ")}`),
+    ...(activeGrants
+      ? [
+          el("p", {}, "Deleting this service creates an approval proposal to revoke active access and remove it from the catalog."),
+          directPeople.length ? el("h4", {}, "Users losing access") : null,
+          ...directPeople.map(u => el("p", {}, `${personName(u)} · ${u.email}`)),
+        ]
+      : [el("p", {}, "This service has no active access grants. Deleting it removes it from the catalog immediately without changing network policy.")]),
+    error,
+    el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), confirm));
 }
 function manageService(service) {
   const w = data.workflow, before = serviceRecipients(service), selected = new Set(before);
@@ -2812,9 +3037,23 @@ function manageService(service) {
   });
   const noMatches = el("p", {class:"secondary-text"}, "No matching users.");
   noMatches.hidden = true;
+  const searchStatus = liveStatus({ srOnly: true });
   const search = el("input", {type:"search", placeholder:"Search by name or email…", "aria-label":"Find service recipients", oninput:() => {
-    rows.forEach(r => r.row.hidden = !r.text.includes(search.value.toLowerCase()));
-    noMatches.hidden = rows.some(r => !r.row.hidden);
+    const query = search.value.toLowerCase();
+    let visible = 0;
+    rows.forEach(r => {
+      const match = r.text.includes(query);
+      r.row.hidden = !match;
+      if (match) visible++;
+    });
+    noMatches.hidden = visible > 0;
+    if (!visible) {
+      searchStatus.announce("No matching users.", { debounce: true });
+    } else if (visible < rows.length) {
+      searchStatus.announce(`${visible} of ${rows.length} users shown.`, { debounce: true });
+    } else {
+      searchStatus.announce(`${visible} ${visible === 1 ? "user" : "users"} shown.`, { debounce: true });
+    }
   }});
   const review = button("Review changes", "primary", async () => {
     const epoch = authEpoch, desired = [...selected];
@@ -2845,7 +3084,7 @@ function manageService(service) {
   updateCount();
   review.disabled = !candidates.length;
   showDialog("Access to "+service.name, el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
-    el("p", {}, "Select people for direct access. Group access is managed by the inventory rules."), ...inheritanceDetails(service), search, count, list, noMatches,
+    el("p", {}, "Select people for direct access. Group access is managed by the inventory rules."), ...inheritanceDetails(service), search, searchStatus.element, count, list, noMatches,
     !candidates.length ? el("p", {}, "Approve a company member before assigning service access.") : null, error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), review));
 }
@@ -2869,10 +3108,17 @@ function services() {
       ...inheritanceDetails(service), !service.privileged && !recipients.length && !w.inherited_unverified ? el("p", {class:"secondary-text"}, "No user permissions assigned.") : null,
       service.privileged ? el("p", {class:"secondary-text"}, "User-wide grants are disabled for privileged services. Assign explicit per-device grants in Access approvals.") : null,
       w.writes && !w.blocked && destination?.eligible && destination.approved
-        ? el("div", {class:"dialog-actions"},
-            button("Edit", "secondary", () => editService(service), { "data-focus-key": `service-rename:${service.destination_id}:${service.port}` }),
+        ? el("div", {class:"service-card-actions"},
+            el("div", {class:"service-card-secondary-actions"},
+              button("Edit", "secondary", () => editService(service), { "data-focus-key": `service-rename:${service.destination_id}:${service.port}` }),
+              button("Delete", "secondary", () => deleteService(service), { "data-focus-key": `service-delete:${service.destination_id}:${service.port}` })),
             !service.privileged ? button("Manage access", "primary", () => manageService(service), { "data-focus-key": `service-manage:${service.destination_id}:${service.port}` }) : null)
-        : el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable.")));
+        : el("div", {},
+            el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable."),
+            w.writes && !w.blocked
+              ? el("div", {class:"service-card-actions"},
+                  button("Delete", "danger-outline", () => deleteService(service), { "data-focus-key": `service-delete:${service.destination_id}:${service.port}` }))
+              : null)));
   }
   section.append(grid); return section;
 }
@@ -3099,6 +3345,210 @@ function settings() {
     ),
   );
 }
+const BRIDGE_EMAIL_LOCAL_RE = /^[a-z0-9._+-]{1,64}$/;
+const BRIDGE_EMAIL_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function validateBridgeEmail(raw) {
+  const trimmed = String(raw || "").trim();
+  const normalized = trimmed.toLowerCase();
+  if (!normalized) {
+    return { ok: false, email: "", error: "Enter an email address." };
+  }
+  const parts = normalized.split("@");
+  if (
+    normalized.length > 254 ||
+    parts.length !== 2 ||
+    !BRIDGE_EMAIL_LOCAL_RE.test(parts[0]) ||
+    !parts[1].includes(".")
+  ) {
+    return {
+      ok: false,
+      email: trimmed,
+      error: `Invalid email "${trimmed}": use a lowercase account email without groups or wildcards.`,
+    };
+  }
+  for (const label of parts[1].split(".")) {
+    if (!BRIDGE_EMAIL_LABEL_RE.test(label)) {
+      return {
+        ok: false,
+        email: trimmed,
+        error: `Invalid domain in "${trimmed}".`,
+      };
+    }
+  }
+  return { ok: true, email: normalized, normalizedCase: normalized !== trimmed };
+}
+
+function bridgeDirectoryUsers() {
+  const byEmail = new Map();
+  const statusLabels = { approved: "Approved", revoked: "Revoked", legacy: "Legacy" };
+  const add = (u, fromWorkflow) => {
+    const email = String(u?.email || "").trim().toLowerCase();
+    if (!email || !validateBridgeEmail(email).ok) return;
+    const existing = byEmail.get(email);
+    const displayName = u?.displayName || personName(u);
+    const name = displayName && displayName.toLowerCase() !== email ? displayName : existing?.name || "";
+    let statusLabel = existing?.statusLabel || "";
+    if (fromWorkflow && data?.workflow) {
+      const st = userAdmissionStatus(u);
+      statusLabel = statusLabels[st] || "";
+    }
+    byEmail.set(email, { email, name, statusLabel });
+  };
+  for (const u of data?.workflow?.users || []) add(u, true);
+  for (const u of data?.users || []) add(u, false);
+  return [...byEmail.values()].sort((a, b) =>
+    (a.name || a.email).localeCompare(b.name || b.email),
+  );
+}
+
+function formatHeartbeatAge(iso) {
+  if (!iso) return "";
+  const ts = new Date(iso).valueOf();
+  if (Number.isNaN(ts)) return "";
+  const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (secs < 60) return `${Math.max(1, secs)}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+function bridgeTelemetryStatusMeta(status) {
+  switch (status) {
+    case "connected":
+      return { label: "Connected · Synced", tone: "connected" };
+    case "syncing":
+      return { label: "Syncing", tone: "syncing" };
+    case "polling":
+      return { label: "Polling", tone: "polling" };
+    case "client_not_ready":
+      return { label: "Client not ready", tone: "warning" };
+    case "offline":
+      return { label: "Offline", tone: "offline" };
+    default:
+      return { label: "Never seen", tone: "muted" };
+  }
+}
+
+function buildBridgeReconciliationStrip(id, telemetry, savedRevision) {
+  const t = telemetry || { status: "never_seen" };
+  const meta = bridgeTelemetryStatusMeta(t.status);
+  const segments = [
+    el(
+      "span",
+      { class: `bridge-strip-status ${meta.tone}` },
+      el("span", { class: "bridge-strip-dot", "aria-hidden": "true" }),
+      meta.label,
+    ),
+  ];
+  const hasApplied =
+    t.applied_revision !== undefined && t.applied_revision !== null;
+  if (hasApplied) {
+    segments.push(
+      el("span", { class: "bridge-strip-item" }, `Applied revision ${t.applied_revision} of ${savedRevision}`),
+    );
+  } else if (t.served_revision) {
+    segments.push(
+      el(
+        "span",
+        { class: "bridge-strip-item" },
+        `Served revision ${t.served_revision} of ${savedRevision} (poll-only)`,
+      ),
+    );
+  } else {
+    segments.push(el("span", { class: "bridge-strip-item" }, "No polls recorded yet"));
+  }
+  const clientParts = [];
+  if (t.client_state) clientParts.push(`Client: ${t.client_state}`);
+  if (t.permitted_devices !== undefined && t.permitted_devices !== null) {
+    clientParts.push(
+      `${t.permitted_devices} permitted ${t.permitted_devices === 1 ? "device" : "devices"}`,
+    );
+  }
+  if (clientParts.length) {
+    segments.push(el("span", { class: "bridge-strip-item" }, clientParts.join(" · ")));
+  }
+  if (t.last_poll_at) {
+    segments.push(
+      el(
+        "span",
+        { class: "bridge-strip-item" },
+        "Heartbeat ",
+        el("time", { datetime: t.last_poll_at, title: t.last_poll_at }, formatHeartbeatAge(t.last_poll_at)),
+      ),
+    );
+  }
+  const children = [];
+  segments.forEach((seg, idx) => {
+    if (idx > 0) children.push(el("span", { class: "bridge-strip-sep", "aria-hidden": "true" }));
+    children.push(seg);
+  });
+  return el(
+    "div",
+    {
+      class: `bridge-reconciliation-strip ${meta.tone}`,
+      "data-gateway-id": id,
+      "data-status": t.status || "never_seen",
+    },
+    ...children,
+  );
+}
+
+function updateBridgeTelemetryDOM(latest) {
+  if (!latest || !data?.bridge) return;
+  if (latest.telemetry) {
+    data.bridge.telemetry = latest.telemetry;
+  }
+  const revisionChanged =
+    typeof latest.revision === "number" && latest.revision !== data.bridge.revision;
+  if (revisionChanged) {
+    const hasDraft =
+      Boolean(main.querySelector(".bridge-diff-pill")) ||
+      [...main.querySelectorAll(".bridge-picker-input")].some((el) => el.value.trim() !== "");
+    if (!hasDraft && !inFlightRefreshes) {
+      void refresh({ background: true });
+    }
+  }
+  const savedRev = latest.revision || data.bridge.revision;
+  for (const strip of main.querySelectorAll(".bridge-reconciliation-strip")) {
+    const id = strip.getAttribute("data-gateway-id");
+    if (!id) continue;
+    const next = buildBridgeReconciliationStrip(id, latest.telemetry?.[id], savedRev);
+    strip.className = next.className;
+    strip.setAttribute("data-status", next.getAttribute("data-status"));
+    strip.replaceChildren(...(next.children || next.childNodes || []));
+  }
+}
+
+function scheduleBridgeTelemetryPoll() {
+  clearTimeout(bridgeTelemetryTimer);
+  bridgeTelemetryTimer = undefined;
+  if (!data || !data.bridge || data.bridge.error || document.hidden) return;
+  if (parseRoute().page !== "bridge") return;
+  const epoch = authEpoch;
+  bridgeTelemetryTimer = setTimeout(async () => {
+    bridgeTelemetryTimer = undefined;
+    if (epoch !== authEpoch || !data || document.hidden || parseRoute().page !== "bridge") return;
+    try {
+      const latest = await request("/api/bridge-config");
+      if (epoch !== authEpoch || !data || parseRoute().page !== "bridge") return;
+      updateBridgeTelemetryDOM(latest);
+    } catch {
+      // Ignore transient telemetry poll errors; next tick will retry.
+    }
+    if (epoch === authEpoch && data && !document.hidden && parseRoute().page === "bridge") {
+      scheduleBridgeTelemetryPoll();
+    }
+  }, BRIDGE_TELEMETRY_INTERVAL_MS);
+}
+
+function formatBridgeDiffList(items) {
+  if (items.length <= 2) return items.join(", ");
+  return `${items.slice(0, 2).join(", ")}, +${items.length - 2} more`;
+}
+
 function bridge() {
   const config = data.bridge;
   const content = el("div", {class:"bridge-page"}, heading("Migration bridge", "Choose which hosted-network accounts may access this network during migration."));
@@ -3109,26 +3559,334 @@ function bridge() {
   content.append(el("div", {class:"bridge-notice"},
     el("strong", {}, "Access is limited to listed accounts."),
     el("span", {}, " Destination permissions are managed in ", el("a", {href:"#access"}, "Access controls"), ".")));
+  const directory = bridgeDirectoryUsers();
   const rules = el("div", {class:"bridge-rules"});
   for (const [id, rule] of Object.entries(config.gateways)) {
-    const accounts = el("textarea", {id:`bridge-users-${id}`, rows:"5", placeholder:"alice@example.com", spellcheck:"false", autocapitalize:"none", "aria-describedby":`bridge-users-help-${id}`});
-    accounts.disabled = !config.writes;
-    accounts.value = (rule.allowed_users || []).join("\n");
+    const savedUsers = [...(rule.allowed_users || [])];
+    const savedSet = new Set(savedUsers);
+    let selectedUsers = [...savedUsers];
+    let activeOptionIndex = 0;
+    let currentOptions = [];
+    let listboxOpen = false;
+
     const enabled = el("input", {type:"checkbox", id:`bridge-enabled-${id}`, "aria-labelledby":`bridge-enable-label-${id}`, "aria-describedby":`bridge-enable-help-${id}`});
     enabled.checked = rule.enabled;
     enabled.disabled = !config.writes;
+
+    const chipsHost = el("div", {class:"bridge-chips"});
+    const input = el("input", {
+      type: "text",
+      id: `bridge-users-${id}`,
+      class: "bridge-picker-input",
+      role: "combobox",
+      "aria-autocomplete": "list",
+      "aria-expanded": "false",
+      "aria-controls": `bridge-listbox-${id}`,
+      "aria-describedby": `bridge-users-help-${id}`,
+      placeholder: selectedUsers.length ? "Add account…" : "Search users or add email…",
+      autocomplete: "off",
+      spellcheck: "false",
+      autocapitalize: "none",
+    });
+    input.disabled = !config.writes;
+
+    const pickerBox = el("div", {class:`bridge-picker-box${!config.writes ? " disabled" : ""}`}, chipsHost, input);
+    const listbox = el("div", {
+      id: `bridge-listbox-${id}`,
+      class: "bridge-listbox",
+      role: "listbox",
+      "aria-label": "Matching workspace accounts",
+      hidden: true,
+    });
+    const pickerError = el("p", {class:"bridge-picker-error", role:"alert"});
+    const diffHost = el("div", {class:"bridge-diff", "aria-live":"polite"});
     const feedback = el("p", {class:"bridge-feedback", role:"status", "aria-live":"polite"});
+
+    const parseUncommitted = () => {
+      const raw = input.value.trim();
+      if (!raw) return { emails: [], error: "" };
+      const tokens = raw.split(/[\r\n,;]+/).map(t => t.trim()).filter(Boolean);
+      const seen = new Set(selectedUsers);
+      const added = [];
+      for (const token of tokens) {
+        const res = validateBridgeEmail(token);
+        if (!res.ok) return { emails: [], error: res.error };
+        if (seen.has(res.email)) {
+          return { emails: [], error: `Duplicate account email "${res.email}" is already in the list.` };
+        }
+        seen.add(res.email);
+        added.push(res.email);
+      }
+      return { emails: added, error: "" };
+    };
+
+    const updateDiff = () => {
+      const draftSet = new Set(selectedUsers);
+      const uncommitted = parseUncommitted();
+      if (!uncommitted.error) {
+        for (const email of uncommitted.emails) draftSet.add(email);
+      }
+      const added = [...draftSet].filter(u => !savedSet.has(u));
+      const removed = savedUsers.filter(u => !draftSet.has(u));
+      const pills = [];
+      if (enabled.checked !== rule.enabled) {
+        pills.push(el("span", {class:"bridge-diff-pill toggle"}, enabled.checked ? "Bridging enabled" : "Bridging disabled"));
+      }
+      if (added.length) {
+        pills.push(el("span", {class:"bridge-diff-pill added"}, `+${added.length} added (${formatBridgeDiffList(added)})`));
+      }
+      if (removed.length) {
+        pills.push(el("span", {class:"bridge-diff-pill removed"}, `-${removed.length} removed (${formatBridgeDiffList(removed)})`));
+      }
+      diffHost.replaceChildren(...pills);
+    };
+
+    const renderChips = () => {
+      const nodes = selectedUsers.map(email => {
+        const removeBtn = el("button", {
+          type: "button",
+          class: "bridge-chip-remove",
+          "aria-label": `Remove ${email}`,
+          disabled: !config.writes,
+          onclick: () => {
+            if (!config.writes) return;
+            selectedUsers = selectedUsers.filter(u => u !== email);
+            pickerError.textContent = "";
+            renderChips();
+            renderListbox();
+            updateDiff();
+            input.focus();
+          },
+        }, "×");
+        return el("span", {class:"bridge-chip", "data-email":email}, el("span", {}, email), removeBtn);
+      });
+      chipsHost.replaceChildren(...nodes);
+      input.placeholder = selectedUsers.length ? "Add account…" : "Search users or add email…";
+    };
+
+    const commitTokens = (rawText) => {
+      const tokens = String(rawText || "").split(/[\r\n,;]+/).map(t => t.trim()).filter(Boolean);
+      if (!tokens.length) return true;
+      const errors = [];
+      const seen = new Set(selectedUsers);
+      let addedCount = 0;
+      for (const token of tokens) {
+        const res = validateBridgeEmail(token);
+        if (!res.ok) {
+          errors.push(res.error);
+          continue;
+        }
+        if (seen.has(res.email)) {
+          errors.push(`"${res.email}" is already in the list.`);
+          continue;
+        }
+        seen.add(res.email);
+        selectedUsers.push(res.email);
+        addedCount++;
+      }
+      if (addedCount > 0) {
+        renderChips();
+        updateDiff();
+      }
+      if (errors.length) {
+        pickerError.textContent = errors[0];
+        return false;
+      }
+      pickerError.textContent = "";
+      return true;
+    };
+
+    const closeListbox = () => {
+      listboxOpen = false;
+      listbox.hidden = true;
+      input.setAttribute("aria-expanded", "false");
+    };
+
+    const renderListbox = () => {
+      if (!config.writes || !listboxOpen) {
+        listbox.hidden = true;
+        input.setAttribute("aria-expanded", "false");
+        return;
+      }
+      const q = input.value.trim().toLowerCase();
+      const selectedSet = new Set(selectedUsers);
+      const matches = directory.filter(u => {
+        if (selectedSet.has(u.email)) return false;
+        if (!q) return true;
+        return u.email.includes(q) || (u.name && u.name.toLowerCase().includes(q));
+      }).slice(0, 8);
+
+      currentOptions = matches.map(u => ({ kind: "user", email: u.email, user: u }));
+      const customCheck = q ? validateBridgeEmail(q) : { ok: false };
+      if (
+        customCheck.ok &&
+        !selectedSet.has(customCheck.email) &&
+        !matches.some(u => u.email === customCheck.email)
+      ) {
+        currentOptions.push({ kind: "custom", email: customCheck.email });
+      }
+
+      if (!currentOptions.length) {
+        listbox.hidden = true;
+        input.setAttribute("aria-expanded", "false");
+        return;
+      }
+      if (activeOptionIndex >= currentOptions.length) activeOptionIndex = 0;
+      if (activeOptionIndex < 0) activeOptionIndex = currentOptions.length - 1;
+
+      const optionNodes = currentOptions.map((opt, idx) => {
+        const selected = idx === activeOptionIndex;
+        const choose = (e) => {
+          e?.preventDefault?.();
+          if (commitTokens(opt.email)) {
+            input.value = "";
+            closeListbox();
+            updateDiff();
+            input.focus();
+          }
+        };
+        const preventBlur = (e) => {
+          e?.preventDefault?.();
+        };
+        if (opt.kind === "user") {
+          const u = opt.user;
+          return el(
+            "button",
+            {
+              type: "button",
+              role: "option",
+              class: `bridge-option${selected ? " active" : ""}`,
+              "aria-selected": String(selected),
+              onmousedown: preventBlur,
+              onclick: choose,
+            },
+            el(
+              "span",
+              {},
+              u.name ? `${u.name} — ` : "",
+              el("span", {class:"bridge-option-email"}, u.email),
+              u.statusLabel ? el("span", {class:"bridge-option-status"}, ` (${u.statusLabel})`) : null,
+            ),
+          );
+        }
+        return el(
+          "button",
+          {
+            type: "button",
+            role: "option",
+            class: `bridge-option custom${selected ? " active" : ""}`,
+            "aria-selected": String(selected),
+            onmousedown: preventBlur,
+            onclick: choose,
+          },
+          "Add custom hosted email: ",
+          el("strong", {}, opt.email),
+        );
+      });
+      listbox.replaceChildren(...optionNodes);
+      listbox.hidden = false;
+      input.setAttribute("aria-expanded", "true");
+    };
+
+    pickerBox.addEventListener("click", (e) => {
+      if (!config.writes) return;
+      if (e.target === pickerBox || e.target === chipsHost) input.focus();
+    });
+    input.addEventListener("focus", () => {
+      if (!config.writes) return;
+      listboxOpen = true;
+      renderListbox();
+    });
+    input.addEventListener("blur", () => {
+      closeListbox();
+    });
+    input.addEventListener("input", () => {
+      pickerError.textContent = "";
+      activeOptionIndex = 0;
+      listboxOpen = true;
+      renderListbox();
+      updateDiff();
+    });
+    input.addEventListener("paste", (e) => {
+      if (!config.writes) return;
+      const text = e.clipboardData?.getData?.("text") || "";
+      if (/[\r\n,;]/.test(text)) {
+        e.preventDefault();
+        if (commitTokens(text)) {
+          input.value = "";
+          closeListbox();
+        }
+        updateDiff();
+      }
+    });
+    input.addEventListener("keydown", (e) => {
+      if (!config.writes) return;
+      if (e.key === "ArrowDown" && listboxOpen && currentOptions.length) {
+        e.preventDefault();
+        activeOptionIndex = (activeOptionIndex + 1) % currentOptions.length;
+        renderListbox();
+        return;
+      }
+      if (e.key === "ArrowUp" && listboxOpen && currentOptions.length) {
+        e.preventDefault();
+        activeOptionIndex = (activeOptionIndex - 1 + currentOptions.length) % currentOptions.length;
+        renderListbox();
+        return;
+      }
+      if (e.key === "Escape") {
+        closeListbox();
+        return;
+      }
+      if (e.key === "Backspace" && !input.value && selectedUsers.length) {
+        e.preventDefault();
+        selectedUsers.pop();
+        pickerError.textContent = "";
+        renderChips();
+        renderListbox();
+        updateDiff();
+        return;
+      }
+      if (e.key === "Enter" || e.key === ",") {
+        e.preventDefault();
+        if (e.key === "Enter" && listboxOpen && currentOptions[activeOptionIndex] && !/[\r\n,;]/.test(input.value)) {
+          if (commitTokens(currentOptions[activeOptionIndex].email)) {
+            input.value = "";
+            closeListbox();
+            updateDiff();
+          }
+          return;
+        }
+        if (input.value.trim()) {
+          if (commitTokens(input.value)) {
+            input.value = "";
+            closeListbox();
+            updateDiff();
+          }
+        }
+      }
+    });
+    enabled.addEventListener("change", () => updateDiff());
+
     const save = button("Save bridge rules", "btn primary", async () => {
       const epoch = authEpoch;
       const focusKey = focusKeyOf(save);
       if (document.activeElement === save && focusKey) {
         pendingFocusRestore = { target: { element: save, focusKey }, fallback: main };
       }
+      feedback.textContent = "";
+      pickerError.textContent = "";
+      const uncommitted = parseUncommitted();
+      if (uncommitted.error) {
+        pickerError.textContent = uncommitted.error;
+        pendingFocusRestore = null;
+        return;
+      }
+      const allowedUsers = [...selectedUsers, ...uncommitted.emails];
       save.disabled = true;
       try {
         await request("/api/bridge-config", {
-          id, revision:config.revision, enabled:enabled.checked,
-          allowed_users:accounts.value.split(/\r?\n/).map(v => v.trim()).filter(Boolean),
+          id, revision: config.revision, enabled: enabled.checked,
+          allowed_users: allowedUsers,
         });
         if (epoch !== authEpoch) return;
         await refresh();
@@ -3144,22 +3902,31 @@ function bridge() {
       } finally { save.disabled = !config.writes; }
     }, { "data-focus-key": `bridge-save:${id}` });
     save.disabled = !config.writes;
+
+    renderChips();
+    updateDiff();
+
+    const strip = buildBridgeReconciliationStrip(id, config.telemetry?.[id], config.revision);
     rules.append(el("section", {class:"bridge-config", "aria-labelledby":`bridge-title-${id}`},
       el("div", {class:"bridge-card-head"},
         el("div", {}, el("h2", {id:`bridge-title-${id}`}, id), el("p", {class:"bridge-meta"}, `Saved revision ${config.revision}`)),
         el("span", {class:`bridge-state${rule.enabled ? " enabled" : ""}`}, rule.enabled ? "Enabled" : "Disabled")),
+      strip,
       el("div", {class:"bridge-card-body"},
         el("label", {class:"bridge-enable", for:`bridge-enabled-${id}`}, enabled,
           el("span", {}, el("strong", {id:`bridge-enable-label-${id}`}, "Enable bridging for listed accounts"),
             el("span", {class:"bridge-control-help", id:`bridge-enable-help-${id}`}, "When disabled, no accounts can cross through this gateway."))),
         el("div", {class:"bridge-field"},
           el("label", {for:`bridge-users-${id}`}, "Allowed account emails"),
-          el("p", {class:"bridge-field-hint"}, "Enter one hosted-network account email per line."), accounts,
+          el("p", {class:"bridge-field-hint"}, "Search workspace accounts, type a hosted-network email, or paste a list."),
+          pickerBox,
+          listbox,
+          pickerError,
           el("p", {class:"bridge-field-help", id:`bridge-users-help-${id}`}, "An empty list blocks everyone. Only devices owned by these accounts can bridge; tagged and shared devices remain excluded."))),
       el("div", {class:"bridge-card-footer"},
-        el("div", {class:"bridge-save-row"}, save,
-          el("p", {}, config.writes ? "Saved rules are fetched automatically by gateways." : "Bridge rules are read-only in this console.")),
-        el("p", {class:"bridge-connection-note"}, "Saving rules does not confirm that the gateway is connected."), feedback)));
+        el("div", {class:"bridge-save-row"}, save, diffHost,
+          el("p", {class:"bridge-reconcile-note"}, config.writes ? "Gateway reconciles applied revision automatically within 2 seconds." : "Bridge rules are read-only in this console.")),
+        feedback)));
   }
   const audit = el("section", {class:"bridge-audit", "aria-labelledby":"bridge-audit-title"},
     el("div", {class:"bridge-audit-head"}, el("h2", {id:"bridge-audit-title"}, "Recent changes"),
@@ -3194,8 +3961,14 @@ function buildAuditParams({ includePagination = true, format = "" } = {}) {
   if (format) push("format", format);
   if (auditQuery.trim()) push("q", auditQuery.trim());
   if (auditCategory && auditCategory !== "all") push("category", auditCategory);
+  if (auditAction && auditAction !== "all") push("action", auditAction);
   if (auditActor && auditActor !== "all") push("actor", auditActor);
-  if (auditRange && auditRange !== "all") push("range", auditRange);
+  if (auditRange === "custom") {
+    if (auditFrom) push("from", auditFrom);
+    if (auditTo) push("to", auditTo);
+  } else if (auditRange && auditRange !== "all") {
+    push("range", auditRange);
+  }
   if (includePagination) {
     push("limit", auditLimit);
     push("offset", auditOffset);
@@ -3230,6 +4003,11 @@ function auditPage() {
   );
   categorySelect.value = auditCategory;
 
+  const actionSelect = el(
+    "select",
+    { "aria-label": "Filter by action" },
+    el("option", { value: "all" }, "All actions"),
+  );
   const actorSelect = el(
     "select",
     { "aria-label": "Filter by actor" },
@@ -3242,8 +4020,69 @@ function auditPage() {
     el("option", { value: "7d" }, "Last 7 days"),
     el("option", { value: "24h" }, "Last 24 hours"),
     el("option", { value: "all" }, "All time"),
+    el("option", { value: "custom" }, "Custom range"),
   );
   rangeSelect.value = auditRange;
+
+  const fromInput = el("input", {
+    type: "date",
+    id: "audit-date-from",
+    value: auditFrom,
+  });
+  const toInput = el("input", {
+    type: "date",
+    id: "audit-date-to",
+    value: auditTo,
+  });
+  const dateRangeRow = el(
+    "div",
+    { class: "audit-date-range" },
+    el("div", { class: "audit-date-field" }, el("label", { for: "audit-date-from" }, "From"), fromInput),
+    el("div", { class: "audit-date-field" }, el("label", { for: "audit-date-to" }, "To"), toInput),
+  );
+
+  const hasActiveFilters = () =>
+    Boolean(
+      auditQuery.trim() ||
+        auditCategory !== "all" ||
+        auditAction !== "all" ||
+        auditActor !== "all" ||
+        auditRange !== "30d" ||
+        auditFrom ||
+        auditTo,
+    );
+
+  const secondaryRow = el("div", { class: "audit-toolbar-secondary" });
+  const clearBtn = button("Clear filters", "secondary clear-filters", () => {
+    auditQuery = "";
+    auditCategory = "all";
+    auditAction = "all";
+    auditActor = "all";
+    auditRange = "30d";
+    auditFrom = "";
+    auditTo = "";
+    auditOffset = 0;
+    searchInput.value = "";
+    categorySelect.value = "all";
+    actionSelect.value = "all";
+    actorSelect.value = "all";
+    rangeSelect.value = "30d";
+    fromInput.value = "";
+    toInput.value = "";
+    syncFilterControls();
+    loadAudit();
+    searchInput.focus();
+  });
+  secondaryRow.append(dateRangeRow, clearBtn);
+
+  const syncFilterControls = () => {
+    const isCustom = auditRange === "custom";
+    const active = hasActiveFilters();
+    dateRangeRow.hidden = !isCustom;
+    clearBtn.hidden = !active;
+    secondaryRow.hidden = !isCustom && !active;
+  };
+  syncFilterControls();
 
   const body = el("tbody");
   const statusContainer = el("div", { class: "audit-status" });
@@ -3269,11 +4108,20 @@ function auditPage() {
     );
     actorSelect.value = auditActor;
   };
+  const populateActions = (actions) => {
+    const list = [...new Set([...(actions || []), ...(auditAction !== "all" ? [auditAction] : [])])];
+    actionSelect.replaceChildren(
+      el("option", { value: "all" }, "All actions"),
+      ...list.map((a) => el("option", { value: a }, a)),
+    );
+    actionSelect.value = auditAction;
+  };
 
   const renderRows = (res) => {
     statusContainer.replaceChildren();
     body.replaceChildren();
     populateActors(res.actors);
+    populateActions(res.actions);
     const events = res.events || [];
     const total = res.total || 0;
     if (!events.length) {
@@ -3330,21 +4178,49 @@ function auditPage() {
   searchInput.addEventListener("input", () => {
     auditQuery = searchInput.value;
     auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   categorySelect.addEventListener("change", () => {
     auditCategory = categorySelect.value;
     auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  actionSelect.addEventListener("change", () => {
+    auditAction = actionSelect.value;
+    auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   actorSelect.addEventListener("change", () => {
     auditActor = actorSelect.value;
     auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   rangeSelect.addEventListener("change", () => {
     auditRange = rangeSelect.value;
+    if (auditRange !== "custom") {
+      auditFrom = "";
+      auditTo = "";
+      fromInput.value = "";
+      toInput.value = "";
+    }
     auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  fromInput.addEventListener("change", () => {
+    auditFrom = fromInput.value;
+    auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  toInput.addEventListener("change", () => {
+    auditTo = toInput.value;
+    auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
 
@@ -3373,8 +4249,13 @@ function auditPage() {
     el(
       "div",
       { class: "audit-toolbar" },
-      el("div", { class: "search audit-search" }, el("span", { "aria-hidden": "true" }, "⌕"), searchInput),
-      el("div", { class: "audit-filters" }, categorySelect, actorSelect, rangeSelect),
+      el(
+        "div",
+        { class: "audit-toolbar-primary" },
+        el("div", { class: "search audit-search" }, el("span", { "aria-hidden": "true" }, "⌕"), searchInput),
+        el("div", { class: "audit-filters" }, categorySelect, actionSelect, actorSelect, rangeSelect),
+      ),
+      secondaryRow,
     ),
     statusContainer,
     el("div", { class: "table-scroll audit-table-scroll" }, table),
@@ -3386,7 +4267,10 @@ function auditPage() {
     ),
   );
 
-  if (auditResult) populateActors(auditResult.actors);
+  if (auditResult) {
+    populateActors(auditResult.actors);
+    populateActions(auditResult.actions);
+  }
   loadAudit();
 
   return el(
@@ -3476,6 +4360,12 @@ function render() {
     { fallback: main, pending },
   );
   setConsoleVisible(true);
+  if (page === "bridge") {
+    scheduleBridgeTelemetryPoll();
+  } else {
+    clearTimeout(bridgeTelemetryTimer);
+    bridgeTelemetryTimer = undefined;
+  }
 }
 async function refresh({ background = false } = {}) {
   const epoch = authEpoch,
@@ -3662,6 +4552,7 @@ document.addEventListener("visibilitychange", () => {
   if (!data) return;
   updateFreshnessLabel();
   scheduleFreshnessTimer();
+  if (parseRoute().page === "bridge") scheduleBridgeTelemetryPoll();
   const elapsed = lastUpdatedAt ? Date.now() - lastUpdatedAt : POLL_INTERVAL_MS;
   if (pollDeferred || elapsed >= POLL_INTERVAL_MS) {
     if (isUserBusy()) {
@@ -3749,6 +4640,7 @@ function trapTabInDialog(dialogEl) {
   });
 }
 drawer.addEventListener("close", () => {
+  clearDrawerFooterSync();
   const target = drawerRestoreFocus ? drawerReturnFocus : null;
   drawerReturnFocus = null;
   drawerRestoreFocus = true;
@@ -3756,6 +4648,7 @@ drawer.addEventListener("close", () => {
   resumeDeferredPoll();
 });
 modal.addEventListener("close", () => {
+  clearLiveStatusTimers(modal);
   const target = modalRestoreFocus ? modalReturnFocus : null;
   modalReturnFocus = null;
   modalRestoreFocus = true;
