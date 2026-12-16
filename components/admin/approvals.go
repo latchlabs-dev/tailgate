@@ -75,9 +75,6 @@ type workloadPin struct {
 }
 type accessProposal struct {
 	UserAccess      []userServiceAccess `json:"user_access,omitempty"`
-	ClearUserAccess bool                `json:"clear_user_access,omitempty"`
-	Services        []serviceDefinition `json:"services,omitempty"`
-	ClearServices   bool                `json:"clear_services,omitempty"`
 	InventoryPolicy *inventoryPolicy    `json:"inventory_policy,omitempty"`
 	ID              string              `json:"id"`
 	Revision        uint64              `json:"revision"`
@@ -803,56 +800,44 @@ func actor(s session) string {
 	}
 	return "private operator"
 }
-type prefetchedPolicy struct {
-	raw string
-	err error
-}
-
 func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return a.workflowSnapshotFromNodes(ctx, nodes, nil)
+	return a.workflowSnapshotFromNodes(ctx, nodes)
 }
-func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode, prefetched *prefetchedPolicy) (*workflowView, error) {
+func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode) (*workflowView, error) {
+	return a.workflowSnapshotFromNodesWithPolicy(ctx, nodes, "", nil, false)
+}
+func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []approvalNode, prefetchedPolicy string, prefetchedPolicyErr error, hasPrefetchedPolicy bool) (*workflowView, error) {
 	w := a.workflow
-	// Perform outbound Headscale HTTP, policy parsing, and inventory snapshot
-	// disk reads before taking w.mu.RLock so slow I/O can never stall workflow
-	// state writers.
+	// Perform outbound Headscale HTTP and inventory snapshot disk reads before
+	// taking w.mu.RLock so slow I/O can never stall workflow state writers.
 	w.mu.RLock()
 	needPolicy := len(w.state.InventoryGrants) > 0
-	invConfig := w.inventoryAccess
+	invCfg := w.inventoryAccess
 	w.mu.RUnlock()
 
-	var parsedPolicy parsedLivePolicy
-	if needPolicy {
-		var raw string
-		var err error
-		if prefetched != nil {
-			raw, err = prefetched.raw, prefetched.err
-		} else {
-			raw, err = a.currentPolicy(ctx)
-		}
-		if err == nil {
-			parsedPolicy = parseLivePolicy(raw)
-		}
+	policyRaw := prefetchedPolicy
+	policyErr := prefetchedPolicyErr
+	policyAttempted := hasPrefetchedPolicy
+	if needPolicy && !policyAttempted {
+		policyRaw, policyErr = a.currentPolicy(ctx)
+		policyAttempted = true
 	}
-
 	now := time.Now()
 	var (
-		invSnap   inventorySnapshot
-		invDigest string
-		snapErr   *inventoryError
-		guardOK   bool
-		guardMod  time.Time
-		guardErr  *inventoryError
+		invSnap  inventorySnapshot
+		snapErr  *inventoryError
+		guardOK  bool
+		guardMod time.Time
+		guardErr *inventoryError
 	)
-	if invConfig != nil {
-		invSnap, invDigest, snapErr = invConfig.loadDetailedCached(now)
+	if invCfg != nil {
+		invSnap, snapErr = invCfg.loadDetailed(now)
 		guardOK, guardMod, guardErr = w.guardStatus(now)
 	}
-	inventory := inventoryDigest(nodes)
 	w.mu.RLock()
 	services := serviceInventory(w.state)
 	access := w.effectiveUserAccessWithServices(nodes, services)
@@ -860,8 +845,12 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventory, Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
-	v.Inherited, v.InheritedUnverified = w.inventoryAudience(parsedPolicy)
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	if !policyAttempted && len(w.state.InventoryGrants) > 0 {
+		v.InheritedUnverified = true
+	} else {
+		v.Inherited, v.InheritedUnverified = w.inventoryAudienceFromPolicy(policyRaw, policyErr)
+	}
 	usersByID := map[string]*permissionUser{}
 	for i := range v.Users {
 		usersByID[v.Users[i].ID] = &v.Users[i]
@@ -878,8 +867,8 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			}
 		}
 	}
-	if invConfig != nil {
-		v.InventoryRules, v.InventoryGroups, v.InventoryBindings, v.InventoryStatus, v.InventoryUnavailable, v.InventoryCounts, v.InventoryTags, v.InventoryLabels = w.buildInventoryView(nodes, invSnap, invDigest, snapErr, guardOK, guardMod, guardErr)
+	if invCfg != nil {
+		v.InventoryRules, v.InventoryGroups, v.InventoryBindings, v.InventoryStatus, v.InventoryUnavailable, v.InventoryCounts, v.InventoryTags, v.InventoryLabels = w.buildInventoryView(nodes, invSnap, "", snapErr, guardOK, guardMod, guardErr)
 	}
 	effectivePlan := w.effectiveBaselinePlan()
 	v.SSHAccess = w.sshAccessUnder(effectivePlan)
@@ -1097,15 +1086,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	revision := w.state.Revision
 	services := append([]serviceDefinition{}, w.state.Services...)
-	if p.Services != nil || p.ClearServices {
-		services = append([]serviceDefinition{}, p.Services...)
-	}
 	w.mu.RUnlock()
-	if p.Services != nil || p.ClearServices {
-		if err := validateServices(services); err != nil {
-			return err
-		}
-	}
 	if err := validateUserAccessAgainstServices(p.UserAccess, services); err != nil {
 		return err
 	}
@@ -1195,8 +1176,8 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		return a.reconcileWorkflow(ctx, false, who)
 	}
 	w.mu.RLock()
-	if p.UserAccess == nil && !p.ClearUserAccess && len(w.state.UserAccess) > 0 {
-		p.Plan = compileUserServicesWithServices(p.Plan, w.state.UserAccess, services, nodes, w)
+	if p.UserAccess == nil && len(w.state.UserAccess) > 0 {
+		p.Plan = compileUserServices(p.Plan, w.state.UserAccess, nodes, w)
 	}
 	effectivePlan := copyPlan(p.Plan)
 	hasQuarantined := false
@@ -1392,10 +1373,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		w.state.LastPlan = nil
 	}
 	w.state.BlockedDetail = ""
-	if p.Services != nil || p.ClearServices {
-		w.state.Services = p.Services
-	}
-	if p.UserAccess != nil || p.ClearUserAccess {
+	if p.UserAccess != nil {
 		w.state.UserAccess = p.UserAccess
 	}
 	w.state.PolicyHash, _ = canonicalPolicy(final)
@@ -1430,22 +1408,20 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		return
 	}
 	var in struct {
-		Transfer            *sharedTransfer   `json:"transfer"`
-		Disabled            *bool             `json:"disabled"`
-		DeviceClass         string            `json:"device_class"`
-		ExcludeUserGrants   *bool             `json:"exclude_user_grants"`
-		Destination         string            `json:"destination_id"`
-		Port                string            `json:"port"`
-		OriginalDestination string            `json:"original_destination_id"`
-		OriginalPort        string            `json:"original_port"`
-		UserIDs             []string          `json:"user_ids"`
-		Service             serviceDefinition `json:"service"`
-		InventoryPolicy     *inventoryPolicy  `json:"inventory_policy"`
-		Revision            uint64            `json:"revision"`
-		Inventory           string            `json:"inventory"`
-		Plan                accessPlan        `json:"plan"`
-		Comment             string            `json:"comment"`
-		ID                  string            `json:"id"`
+		Transfer          *sharedTransfer   `json:"transfer"`
+		Disabled          *bool             `json:"disabled"`
+		DeviceClass       string            `json:"device_class"`
+		ExcludeUserGrants *bool             `json:"exclude_user_grants"`
+		Destination       string            `json:"destination_id"`
+		Port              string            `json:"port"`
+		UserIDs           []string          `json:"user_ids"`
+		Service           serviceDefinition `json:"service"`
+		InventoryPolicy   *inventoryPolicy  `json:"inventory_policy"`
+		Revision          uint64            `json:"revision"`
+		Inventory         string            `json:"inventory"`
+		Plan              accessPlan        `json:"plan"`
+		Comment           string            `json:"comment"`
+		ID                string            `json:"id"`
 	}
 	if !body(out, r, &in) {
 		return
@@ -1481,22 +1457,6 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		}
 	case "/api/workflow/service-save":
 		err = a.saveService(ctx, in.Service, in.Revision, in.Inventory, actor(s))
-	case "/api/workflow/service-update":
-		var res serviceMutationResult
-		res, err = a.updateService(ctx, in.OriginalDestination, in.OriginalPort, in.Service, in.Revision, in.Inventory, in.Comment, actor(s))
-		if err == nil && res.ProposalID != "" {
-			response["proposal_id"] = res.ProposalID
-			response["added_edges"] = res.AddedEdges
-			response["removed_edges"] = res.RemovedEdges
-		}
-	case "/api/workflow/service-delete":
-		var res serviceMutationResult
-		res, err = a.deleteService(ctx, in.Destination, in.Port, in.Revision, in.Inventory, in.Comment, actor(s))
-		if err == nil && res.ProposalID != "" {
-			response["proposal_id"] = res.ProposalID
-			response["added_edges"] = res.AddedEdges
-			response["removed_edges"] = res.RemovedEdges
-		}
 	case "/api/workflow/propose", "/api/workflow/service-propose":
 		w.mu.RLock()
 		blocked := w.state.Blocked != ""
@@ -1832,17 +1792,9 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 	}
 	w.mu.Lock()
 	w.state.Plan = plan
-	targetSet := make(map[string]bool, len(targets))
 	for _, id := range targets {
-		targetSet[id] = true
 		delete(w.state.Quarantined, id)
 	}
-	w.state.Services = slices.DeleteFunc(append([]serviceDefinition{}, w.state.Services...), func(s serviceDefinition) bool {
-		return targetSet[s.Destination]
-	})
-	w.state.UserAccess = slices.DeleteFunc(append([]userServiceAccess{}, w.state.UserAccess...), func(u userServiceAccess) bool {
-		return targetSet[u.Destination]
-	})
 	if len(w.state.Quarantined) == 0 {
 		w.state.Quarantined = nil
 		w.state.EffectivePlan = nil
