@@ -38,7 +38,7 @@ type options struct {
 	listen, origin, upstream, keyFile, loginFile, configFile, googleFile             string
 	workflowFile, operationsFile, publicSite, configServiceFile                      string
 	deviceMetadataFile, deviceAuditFile, operatorSocket                              string
-	verifyLease, withdrawOnly, demo, writes, keyWrites, accessWrites, configWrites, trustRealIP bool
+	verifyLease, withdrawOnly, demo, writes, accessWrites, configWrites, trustRealIP bool
 }
 type session struct {
 	id      string
@@ -103,7 +103,6 @@ type snapshot struct {
 	Bridge          json.RawMessage   `json:"bridge,omitempty"`
 	Demo            bool              `json:"demo"`
 	Writes          bool              `json:"writes"`
-	KeyWrites       bool              `json:"keyWrites"`
 	Nodes           []node            `json:"nodes"`
 	Users           []user            `json:"users"`
 	Settings        settings          `json:"settings"`
@@ -126,8 +125,6 @@ type app struct {
 	sessions        map[string]session
 	attempts        map[string]attempt
 	demo            snapshot
-	demoKeys        []preAuthKeyMeta
-	demoKeySeq      int
 }
 
 func secret(path string, minimum int) (string, error) {
@@ -159,7 +156,7 @@ func newApp(o options) (*app, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("origin must be an exact HTTP(S) origin")
 	}
-	a := &app{o: o, sessions: map[string]session{}, attempts: map[string]attempt{}, demo: demoData(), demoKeys: demoPreAuthKeys(), demoKeySeq: 3}
+	a := &app{o: o, sessions: map[string]session{}, attempts: map[string]attempt{}, demo: demoData()}
 	if o.publicSite != "" {
 		public, err := url.Parse(o.publicSite)
 		if err != nil || public.Scheme != "https" || public.Host == "" || public.User != nil || (public.Path != "" && public.Path != "/") || public.RawQuery != "" || public.Fragment != "" || !publicSiteDomain.MatchString(public.Hostname()) || net.ParseIP(public.Hostname()) != nil || strings.HasSuffix(public.Hostname(), ".localhost") || (public.Port() != "" && public.Port() != "443") {
@@ -443,14 +440,6 @@ func (a *app) handler() http.Handler {
 			}
 			if strings.HasPrefix(r.URL.Path, "/api/workflow") {
 				a.workflowRequest(w, r, s)
-				return
-			}
-			if r.URL.Path == "/api/preauth-keys" {
-				a.preAuthKeys(w, r, s)
-				return
-			}
-			if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/preauth-keys/") {
-				a.preAuthKeyAction(w, r, s)
 				return
 			}
 			if r.Method == "POST" && r.URL.Path == "/api/machines/bulk" {
@@ -797,20 +786,21 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	var policyPrefetch *prefetchedPolicy
+	var (
+		policyErr     error
+		policyFetched bool
+	)
 	if s.PolicyMode == "database" {
-		policyPrefetch = &prefetchedPolicy{}
+		policyFetched = true
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var v struct {
 				Policy string `json:"policy"`
 			}
-			if err := a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v); err == nil {
+			policyErr = a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v)
+			if policyErr == nil {
 				p = v.Policy
-				policyPrefetch.raw = v.Policy
-			} else {
-				policyPrefetch.err = err
 			}
 		}()
 	}
@@ -829,7 +819,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	var workflowData *workflowView
 	if a.workflow != nil {
 		var err error
-		workflowData, err = a.workflowSnapshotFromNodes(r.Context(), approvalNodes, policyPrefetch)
+		workflowData, err = a.workflowSnapshotFromNodesWithPolicy(r.Context(), approvalNodes, p, policyErr, policyFetched)
 		if err != nil {
 			fail(w, 502, err.Error())
 			return
@@ -850,7 +840,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	if users.Users == nil {
 		users.Users = []user{}
 	}
-	respondSnapshot(w, r, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, KeyWrites: a.o.keyWrites, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
+	respondSnapshot(w, r, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
 }
 
 var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
@@ -1235,6 +1225,17 @@ func hasExitRoute(routes []string) bool {
 	return slices.Contains(routes, "0.0.0.0/0") || slices.Contains(routes, "::/0")
 }
 
+// routeSummary lists exact CIDRs for the audit trail, bounded for storage.
+func routeSummary(routes []string) string {
+	if len(routes) == 0 {
+		return "none"
+	}
+	if len(routes) > 16 {
+		return strings.Join(routes[:16], ",") + fmt.Sprintf(",+%d more", len(routes)-16)
+	}
+	return strings.Join(routes, ",")
+}
+
 func validateRoutes(submitted, available, approved []string) ([]string, error) {
 	if submitted == nil {
 		return nil, errors.New("Route selection is required")
@@ -1278,13 +1279,10 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 	if !body(w, r, &in) {
 		return
 	}
-	var (
-		clean      []string
-		previous   []string
-		deviceName string
-	)
+	var clean []string
 	if a.o.demo {
 		a.mu.Lock()
+		defer a.mu.Unlock()
 		index := -1
 		for i, v := range a.demo.Nodes {
 			if v.ID == id {
@@ -1293,24 +1291,16 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 			}
 		}
 		if index < 0 {
-			a.mu.Unlock()
 			fail(w, 404, "Device not found")
 			return
 		}
 		var err error
 		clean, err = validateRoutes(in.Routes, a.demo.Nodes[index].AvailableRoutes, a.demo.Nodes[index].Routes)
 		if err != nil {
-			a.mu.Unlock()
 			fail(w, 400, err.Error())
 			return
 		}
-		previous = append([]string(nil), a.demo.Nodes[index].Routes...)
-		deviceName = a.demo.Nodes[index].GivenName
-		if deviceName == "" {
-			deviceName = a.demo.Nodes[index].Name
-		}
 		a.demo.Nodes[index].Routes = clean
-		a.mu.Unlock()
 	} else {
 		if a.workflow != nil {
 			// Route approval changes the effective network, so it follows the same
@@ -1345,11 +1335,7 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 				return
 			}
 		}
-		previous = append([]string(nil), v.Node.Routes...)
-		deviceName = v.Node.GivenName
-		if deviceName == "" {
-			deviceName = v.Node.Name
-		}
+		previous := append([]string(nil), v.Node.Routes...)
 		payload := struct {
 			Routes []string `json:"routes"`
 		}{Routes: clean}
@@ -1358,20 +1344,22 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 			fail(w, 502, e.Error())
 			return
 		}
-	}
-	actorLabel := a.auditActor(s)
-	added, removed := diffAccounts(previous, clean)
-	entry := deviceAudit{
-		At:            time.Now().UTC().Format(time.RFC3339),
-		Actor:         actorLabel,
-		Action:        "device-routes-updated",
-		DeviceID:      id,
-		Device:        deviceName,
-		AddedRoutes:   added,
-		RemovedRoutes: removed,
-	}
-	if err := a.deviceAudit.record(entry); err != nil {
-		log.Printf("device_audit_error action=routes id=%s actor=%q err=%v", id, actorLabel, err)
+		if a.workflow != nil {
+			a.workflow.mu.Lock()
+			prevAudit := append([]workflowAudit{}, a.workflow.state.Audit...)
+			actionDesc := fmt.Sprintf("updated routes for device %s: %s -> %s", id, routeSummary(previous), routeSummary(clean))
+			if len(clean) == 0 {
+				actionDesc = fmt.Sprintf("cleared routes for device %s (was %s)", id, routeSummary(previous))
+			}
+			a.workflow.record(actor(s), actionDesc, "")
+			if a.workflow.store != nil {
+				if err := a.workflow.store.write(a.workflow.state); err != nil {
+					a.workflow.state.Audit = prevAudit
+					log.Printf("device_audit_error action=routes id=%s routes=%d err=%v", id, len(clean), err)
+				}
+			}
+			a.workflow.mu.Unlock()
+		}
 	}
 	log.Printf("device_action action=routes id=%s routes=%d result=success demo=%t", id, len(clean), a.o.demo)
 	respond(w, 200, map[string]bool{"ok": true})
@@ -1394,7 +1382,7 @@ func demoData() snapshot {
 			nodes[i].Expiry = now.Add(60 * 24 * time.Hour).Format(time.RFC3339)
 		}
 	}
-	return snapshot{Demo: true, Writes: true, KeyWrites: true, ConfigAvailable: true, Nodes: nodes, Users: []user{alice, bob}, Policy: "{\n  \"grants\": []\n}\n", Settings: settings{ControlURL: "https://control.example.com", DeviceDomain: "mesh.example.com", MagicDNS: true, PolicyMode: "file", OwnRelaysOnly: true, Records: []record{{Name: "dashboard.apps.example.com", Type: "A", Value: "100.64.0.10"}}}}
+	return snapshot{Demo: true, Writes: true, ConfigAvailable: true, Nodes: nodes, Users: []user{alice, bob}, Policy: "{\n  \"grants\": []\n}\n", Settings: settings{ControlURL: "https://control.example.com", DeviceDomain: "mesh.example.com", MagicDNS: true, PolicyMode: "file", OwnRelaysOnly: true, Records: []record{{Name: "dashboard.apps.example.com", Type: "A", Value: "100.64.0.10"}}}}
 }
 func (a *app) close() {
 	if a == nil {
@@ -1461,7 +1449,6 @@ func main() {
 	flag.StringVar(&o.origin, "origin", "", "exact browser origin (defaults to http://listen)")
 	flag.BoolVar(&o.demo, "demo", false, "local, fictitious in-memory preview")
 	flag.BoolVar(&o.writes, "allow-device-changes", false, "enable authenticated rename/expire/remove")
-	flag.BoolVar(&o.keyWrites, "allow-key-changes", false, "enable authenticated pre-auth key creation and revocation")
 	flag.StringVar(&o.upstream, "headscale-url", "", "private Headscale HTTP(S) origin")
 	flag.StringVar(&o.keyFile, "api-key-file", "", "owner-only Headscale API credential file")
 	flag.BoolVar(&o.trustRealIP, "trust-proxy-real-ip", false, "key sign-in rate limits on X-Real-IP from a loopback reverse proxy that overwrites it with the client address")
@@ -1541,7 +1528,7 @@ func main() {
 	s := &http.Server{Addr: o.listen, Handler: a.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	srvErr := make(chan error, 1)
 	go func() {
-		log.Printf("Tailgate admin listening on %s demo=%t device_changes=%t key_changes=%t", o.listen, o.demo, o.writes, o.keyWrites)
+		log.Printf("Tailgate admin listening on %s demo=%t device_changes=%t", o.listen, o.demo, o.writes)
 		if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			srvErr <- err
 		}
