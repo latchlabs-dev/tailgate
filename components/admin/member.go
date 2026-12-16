@@ -767,6 +767,10 @@ func (a *app) inviteUser(out http.ResponseWriter, r *http.Request, s session) {
 		fail(out, 403, "Administrator review required")
 		return
 	}
+	if a.google == nil {
+		fail(out, 403, "Google sign-in must be enabled to invite users")
+		return
+	}
 	var in struct {
 		Email      string         `json:"email"`
 		Note       string         `json:"note"`
@@ -915,7 +919,7 @@ func (a *app) cancelInvite(out http.ResponseWriter, r *http.Request, s session) 
 // redeemCompanyInvite binds an active email invitation to the verified Google
 // subject upon sign-in at /start, converting it into an approved companyRequest.
 func (a *app) redeemCompanyInvite(email, subject string) (bool, error) {
-	if a == nil || a.workflow == nil || !googleMemberSubject.MatchString(subject) {
+	if a == nil || a.workflow == nil || a.google == nil || !googleMemberSubject.MatchString(subject) {
 		return false, nil
 	}
 	normalized, domain, ok := normalizeInviteEmail(email)

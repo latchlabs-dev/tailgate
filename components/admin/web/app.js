@@ -2289,7 +2289,7 @@ function cancelUserInvite(u) {
 }
 function inviteUserDialog(returnFocusTarget) {
   const w = data.workflow;
-  if (!w) return;
+  if (!w || !w.writes || authMode !== "google") return;
   const emailInput = el("input", {
     type: "email",
     placeholder: "name@example.com",
@@ -2481,7 +2481,8 @@ function sortUserItems(items) {
 function users() {
   const workflow = !!data.workflow;
   const people = workflow ? permissionUsers() : (data.users || []);
-  const inviteAction = workflow && data.workflow.writes
+  const canInvite = workflow && data.workflow.writes && authMode === "google";
+  const inviteAction = canInvite
     ? button("Invite user", "primary", (e) => inviteUserDialog(e?.currentTarget || e?.target), {
         "data-focus-key": "users-invite",
       })
@@ -2504,7 +2505,7 @@ function users() {
         "div",
         { class: "empty" },
         el("h2", {}, "No users yet"),
-        el("p", {}, workflow && data.workflow.writes ? "Approved or invited members appear here." : "Approved members appear here."),
+        el("p", {}, canInvite ? "Approved or invited members appear here." : "Approved members appear here."),
       ),
     );
     return section;

@@ -3311,9 +3311,17 @@ test("Invite user dialog creates invite with copyable /start link and Cancel inv
   ];
   h.run(`data.workflow=${JSON.stringify(fixture)};location.hash="#users";render();`);
 
-  // Click Invite user CTA in header.
+  // In token-auth mode, Invite user CTA must not be shown.
+  assert.equal(
+    h.element("main").querySelectorAll("button").find(b => b.textContent === "Invite user"),
+    undefined,
+    "Invite user button is hidden in token-auth mode",
+  );
+
+  // Switch to Google mode and verify Invite user CTA appears and works.
+  h.run(`authMode="google";render();`);
   const inviteBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Invite user");
-  assert.ok(inviteBtn, "header displays Invite user button");
+  assert.ok(inviteBtn, "header displays Invite user button in Google mode");
   await inviteBtn.dispatch("click");
 
   const modal = h.element("modal");

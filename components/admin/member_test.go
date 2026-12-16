@@ -941,6 +941,12 @@ func TestCompanyInviteLifecycleAndSubjectBoundRedemption(t *testing.T) {
 		{Name: "Satellite", Destination: "2", Port: "tcp:8443"},
 		{Name: "RootSSH", Destination: "2", Port: "tcp:22", Privileged: true},
 	}
+
+	// Token-auth mode (a.google == nil) rejects invite creation with 403.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"maya@example.com"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("invite allowed without Google auth: %d %s", w.Code, w.Body.String())
+	}
+
 	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
 	admin, adminCSRF := memberSession(t, f.a, "admin@example.com", "admin-subject", false)
 	member, memberCSRF := memberSession(t, f.a, "alice@example.com", "alice-subject", true)
