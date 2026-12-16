@@ -2401,75 +2401,933 @@ async function workflowAction(action, payload, { errorEl, submitBtn } = {}) {
     if (epoch === authEpoch && submitBtn) submitBtn.disabled = false;
   }
 }
+const PLAN_TEAM_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const PLAN_EXACT_PORT_RE = /^(tcp|udp):([1-9][0-9]{0,4})$/;
+
+function isValidExactPort(value) {
+  const m = PLAN_EXACT_PORT_RE.exec(value);
+  if (!m) return false;
+  const num = Number(m[2]);
+  return Number.isInteger(num) && num >= 1 && num <= 65535;
+}
+
+function clonePlanState(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const out = {
+    device_ids: Array.isArray(src.device_ids) ? [...new Set(src.device_ids.map(String))] : [],
+    teams: Array.isArray(src.teams)
+      ? src.teams.map((t) => ({
+          name: String(t?.name || ""),
+          device_ids: Array.isArray(t?.device_ids) ? [...new Set(t.device_ids.map(String))] : [],
+        }))
+      : [],
+    grants: Array.isArray(src.grants)
+      ? src.grants.map((g) => ({
+          team: String(g?.team || ""),
+          destination_ids: Array.isArray(g?.destination_ids) ? [...new Set(g.destination_ids.map(String))] : [],
+          ports: Array.isArray(g?.ports) ? [...new Set(g.ports.map(String))] : [],
+        }))
+      : [],
+  };
+  if (Array.isArray(src.device_grants) && src.device_grants.length) {
+    out.device_grants = src.device_grants.map((dg) => ({
+      destination_id: String(dg?.destination_id || ""),
+      port: String(dg?.port || ""),
+      device_ids: Array.isArray(dg?.device_ids) ? [...new Set(dg.device_ids.map(String))] : [],
+    }));
+  }
+  if (Array.isArray(src.transport_grants) && src.transport_grants.length) {
+    out.transport_grants = src.transport_grants.map((tg) => ({
+      kind: String(tg?.kind || ""),
+      source_ids: Array.isArray(tg?.source_ids) ? [...new Set(tg.source_ids.map(String))] : [],
+      destination_id: String(tg?.destination_id || ""),
+    }));
+  }
+  return out;
+}
+
+function rawJsonDisclosure(plan) {
+  return el(
+    "details",
+    { class: "raw-json-disclosure" },
+    el("summary", {}, "View raw JSON"),
+    el("pre", { class: "code" }, JSON.stringify(plan, null, 2)),
+  );
+}
+
+function planDiffCard(title, diff, names) {
+  const label = (id) => (names[id] || "device") + " (#" + id + ")";
+  const rows = [];
+  const pushRow = (kind, symbol, subject, detail, badge) => {
+    rows.push(
+      el(
+        "div",
+        { class: `plan-diff-row plan-diff-${kind}` },
+        el("span", { class: "plan-diff-symbol", "aria-hidden": "true" }, symbol),
+        el(
+          "div",
+          { class: "plan-diff-body" },
+          el("span", { class: "plan-diff-subject" }, subject),
+          el("span", { class: "plan-diff-detail" }, detail),
+        ),
+        el("span", { class: "plan-diff-badge" }, badge),
+      ),
+    );
+  };
+  for (const id of diff?.added_devices || []) {
+    pushRow("added", "+", `device:${names[id] || id}`, `Approve ${label(id)}`, "Added");
+  }
+  for (const id of diff?.removed_devices || []) {
+    pushRow("removed", "−", `device:${names[id] || id}`, `Withdraw ${label(id)}`, "Removed");
+  }
+  for (const t of diff?.added_teams || []) {
+    pushRow("added", "+", `team:${t.name}`, `Members: ${(t.device_ids || []).map(label).join(", ")}`, "Added");
+  }
+  for (const t of diff?.removed_teams || []) {
+    pushRow("removed", "−", `team:${t.name}`, `Members: ${(t.device_ids || []).map(label).join(", ")}`, "Removed");
+  }
+  for (const ut of diff?.updated_teams || []) {
+    const parts = [];
+    if (ut.added_devices?.length) parts.push("Added " + ut.added_devices.map(label).join(", "));
+    if (ut.removed_devices?.length) parts.push("Removed " + ut.removed_devices.map(label).join(", "));
+    pushRow("modified", "~", `team:${ut.name}`, parts.join(" · "), "Modified");
+  }
+  for (const g of diff?.added_grants || []) {
+    pushRow("added", "+", `grant:${g.team}`, `Allow ${(g.ports || []).join(", ")} to ${(g.destination_ids || []).map(label).join(", ")}`, "Added");
+  }
+  for (const g of diff?.removed_grants || []) {
+    pushRow("removed", "−", `grant:${g.team}`, `Allow ${(g.ports || []).join(", ")} to ${(g.destination_ids || []).map(label).join(", ")}`, "Removed");
+  }
+  for (const tg of diff?.added_transport || []) {
+    pushRow("added", "+", `transport:${tg.kind}`, `${(tg.source_ids || []).map(label).join(", ")} via ${label(tg.destination_id)}`, "Added");
+  }
+  for (const tg of diff?.removed_transport || []) {
+    pushRow("removed", "−", `transport:${tg.kind}`, `${(tg.source_ids || []).map(label).join(", ")} via ${label(tg.destination_id)}`, "Removed");
+  }
+  for (const utg of diff?.updated_transport || []) {
+    const parts = [];
+    if (utg.added_sources?.length) parts.push("Added " + utg.added_sources.map(label).join(", "));
+    if (utg.removed_sources?.length) parts.push("Removed " + utg.removed_sources.map(label).join(", "));
+    pushRow("modified", "~", `transport:${utg.kind} (${label(utg.destination_id)})`, parts.join(" · "), "Modified");
+  }
+  return card(
+    title,
+    rows.length
+      ? el("div", { class: "plan-diff-list" }, ...rows)
+      : el("p", { class: "secondary-text" }, "No plan changes."),
+  );
+}
+
 function planEditor() {
   const w = data.workflow;
-  const selected = new Set(w.plan.device_ids || []);
-  const sources = new Set(), destinations = new Set();
-  const eligible = (w.devices || []).filter(n => n.eligible);
-  const approvedFieldset = deviceFieldset("Approved device set", eligible, selected);
-  const name = el("input", {type: "text", placeholder: "developers", maxlength: "32"});
-  const ports = el("input", {type: "text", placeholder: "tcp:443, tcp:22"});
-  const draft = el("textarea", {rows: "18", cols: "75"});
-  draft.value = JSON.stringify(w.plan, null, 2);
-  const comment = el("input", {type: "text", placeholder: "Reason for this change", maxlength: "512"});
-  const error = el("div", {class: "modal-error", role: "alert"});
+  const eligible = (w.devices || []).filter((n) => n.eligible);
+  const deviceById = Object.fromEntries((w.devices || []).map((n) => [n.id, n]));
+  const existingApproved = new Set((w.devices || []).filter((n) => n.approved).map((n) => n.id));
+  const devLabel = (id) => {
+    const d = deviceById[id];
+    return d ? `${d.name} (#${d.id})` : `device (#${id})`;
+  };
+
+  let planState = clonePlanState(w.plan);
+  let activeTab = "devices";
+  let editingTeamIdx = null;
+  let editingGrantIdx = null;
+  let deviceQuery = "";
+  let teamMemberQuery = "";
+  let grantDestQuery = "";
+
+  const draft = el("textarea", { rows: "12", cols: "75" });
+  draft.value = JSON.stringify(planState, null, 2);
+  const jsonError = el("div", { class: "inline-field-error", role: "alert" });
+  jsonError.hidden = true;
+  const setJsonError = (msg) => {
+    jsonError.textContent = msg;
+    jsonError.hidden = !msg;
+  };
+
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Describe why this access change is needed...",
+    maxlength: "512",
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
   error.hidden = true;
   const setError = (msg) => {
     error.textContent = msg;
     error.hidden = !msg;
   };
-  const build = () => {
-    try {
-      const plan = JSON.parse(draft.value);
-      plan.device_ids = Array.from(selected);
-      if (name.value.trim()) {
-        const team = name.value.trim();
-        plan.teams = (plan.teams || []).filter(t => t.name !== team);
-        plan.teams.push({name: team, device_ids: Array.from(sources)});
-        plan.grants = (plan.grants || []).filter(g => g.team !== team);
-        if (destinations.size) plan.grants.push({team, destination_ids: Array.from(destinations), ports: ports.value.split(",").map(p => p.trim()).filter(Boolean)});
-      }
-      draft.value = JSON.stringify(plan, null, 2);
-      setError("");
-    } catch { setError("The draft must be valid JSON"); }
+
+  const tabButtons = {};
+  const updateTabCounts = () => {
+    if (tabButtons.devices) tabButtons.devices.textContent = `Devices (${planState.device_ids.length})`;
+    if (tabButtons.teams) tabButtons.teams.textContent = `Teams (${planState.teams.length})`;
+    if (tabButtons.grants) tabButtons.grants.textContent = `Grants (${planState.grants.length})`;
+    for (const key of ["devices", "teams", "grants"]) {
+      const btn = tabButtons[key];
+      if (!btn) continue;
+      const isSelected = activeTab === key;
+      btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+      btn.className = "plan-tab" + (isSelected ? " active" : "");
+    }
   };
-  const loadLastPlan = w.last_plan
-    ? button("Load last approved plan", "secondary", () => {
-        draft.value = JSON.stringify(w.last_plan, null, 2);
-        selected.clear();
-        for (const id of w.last_plan.device_ids || []) selected.add(id);
-        for (const input of approvedFieldset.querySelectorAll('input[type="checkbox"]')) {
-          input.checked = selected.has(input.value);
+
+  const syncDraftFromState = () => {
+    draft.value = JSON.stringify(planState, null, 2);
+    setJsonError("");
+    updateTabCounts();
+  };
+
+  const panelHost = el("div", { class: "plan-tab-panel" });
+
+  const renderDevicesTab = () => {
+    const selectedSet = new Set(planState.device_ids);
+    const newCount = planState.device_ids.filter((id) => !existingApproved.has(id)).length;
+    const limitWarning =
+      planState.device_ids.length > 512
+        ? el("div", { class: "inline-field-error", role: "alert" }, "Plan exceeds the 512 approved devices limit.")
+        : newCount > 16
+          ? el("div", { class: "inline-field-error", role: "alert" }, `Approve at most 16 new devices per proposal (${newCount} selected).`)
+          : null;
+
+    const rowsWrap = el("div", { class: "plan-checklist-items" });
+    const renderRows = () => {
+      const q = deviceQuery.trim().toLowerCase();
+      const filtered = eligible.filter((n) =>
+        !q || `${n.name} ${n.email || ""} #${n.id}`.toLowerCase().includes(q),
+      );
+      if (!filtered.length) {
+        rowsWrap.replaceChildren(
+          el("p", { class: "secondary-text plan-empty-msg" }, eligible.length ? "No matching eligible devices." : "No eligible devices."),
+        );
+        return;
+      }
+      rowsWrap.replaceChildren(
+        ...filtered.map((n) => {
+          const input = el("input", {
+            type: "checkbox",
+            value: n.id,
+            onchange: () => {
+              if (input.checked) {
+                if (!planState.device_ids.includes(n.id)) planState.device_ids.push(n.id);
+              } else {
+                planState.device_ids = planState.device_ids.filter((id) => id !== n.id);
+                for (const t of planState.teams) {
+                  t.device_ids = t.device_ids.filter((id) => id !== n.id);
+                }
+                for (const g of planState.grants) {
+                  g.destination_ids = g.destination_ids.filter((id) => id !== n.id);
+                }
+              }
+              syncDraftFromState();
+              renderPanel();
+            },
+          });
+          input.checked = selectedSet.has(n.id);
+          return el(
+            "label",
+            { class: "plan-check-row" },
+            input,
+            el("span", { class: "plan-check-label" }, `${n.name} · ${n.email || "No owner"} (#${n.id})`),
+            el("span", { class: n.approved ? "pill" : "pill muted" }, n.approved ? "Approved" : "Pending"),
+          );
+        }),
+      );
+    };
+
+    const filterInput = el("input", {
+      type: "search",
+      class: "plan-filter-input",
+      placeholder: "Filter devices or users...",
+      "aria-label": "Filter eligible devices",
+      value: deviceQuery,
+      oninput: () => {
+        deviceQuery = filterInput.value;
+        renderRows();
+      },
+    });
+    renderRows();
+
+    const loadLastPlan = w.last_plan
+      ? button("Load last approved plan", "secondary", () => {
+          planState = clonePlanState(w.last_plan);
+          editingTeamIdx = null;
+          editingGrantIdx = null;
+          syncDraftFromState();
+          setError("");
+          renderPanel();
+        })
+      : null;
+
+    return el(
+      "div",
+      { class: "plan-section" },
+      el("p", { class: "plan-intro" }, "Choose exact devices. Enrollment alone grants no access. Each approved device receives a unique protected tag and retains its original Google owner in Tailgate's approval ledger."),
+      el(
+        "fieldset",
+        { class: "card approval-picker plan-device-fieldset" },
+        el("legend", {}, "Approved device set"),
+        el("div", { class: "plan-filter-bar" }, filterInput),
+        rowsWrap,
+      ),
+      limitWarning,
+      loadLastPlan ? el("div", { class: "plan-draft-tools" }, loadLastPlan) : null,
+    );
+  };
+
+  const renderTeamCard = (idx, initialTeam) => {
+    const isNew = idx === -1;
+    let draftName = initialTeam.name;
+    const memberSet = new Set(initialTeam.device_ids);
+    const cardErr = el("div", { class: "inline-field-error", role: "alert" });
+    cardErr.hidden = true;
+    const setCardErr = (msg) => {
+      cardErr.textContent = msg;
+      cardErr.hidden = !msg;
+    };
+
+    const countBadge = el("span", { class: "plan-card-count" }, `${memberSet.size} ${memberSet.size === 1 ? "member" : "members"} selected`);
+    const titleSpan = el("span", { class: "plan-card-title" }, draftName || "New team");
+
+    const validateTeamName = (candidate) => {
+      const trimmed = candidate.trim();
+      if (!PLAN_TEAM_NAME_RE.test(trimmed)) {
+        return "Team name must start with a lowercase letter and use only lowercase letters, numbers, and hyphens (max 32 characters).";
+      }
+      const dup = planState.teams.some((t, i) => i !== idx && t.name === trimmed);
+      if (dup) return `Team "${trimmed}" already exists.`;
+      return "";
+    };
+
+    const nameInput = el("input", {
+      type: "text",
+      placeholder: "developers",
+      maxlength: "32",
+      value: draftName,
+      oninput: () => {
+        draftName = nameInput.value.trim();
+        titleSpan.textContent = draftName || "New team";
+        const msg = validateTeamName(draftName);
+        setCardErr(msg);
+        if (!isNew && !msg) {
+          const oldName = planState.teams[idx].name;
+          planState.teams[idx].name = draftName;
+          if (oldName !== draftName) {
+            for (const g of planState.grants) {
+              if (g.team === oldName) g.team = draftName;
+            }
+          }
+          syncDraftFromState();
         }
-        setError("");
-      })
-    : null;
+      },
+    });
+
+    const candidateIds = [...new Set([...planState.device_ids, ...memberSet])];
+    const memberRows = el("div", { class: "plan-checklist-items" });
+    const renderMembers = () => {
+      const q = teamMemberQuery.trim().toLowerCase();
+      const visible = candidateIds.filter((id) => {
+        const d = deviceById[id];
+        const text = d ? `${d.name} ${d.email || ""} #${d.id}` : `device #${id}`;
+        return !q || text.toLowerCase().includes(q);
+      });
+      if (!visible.length) {
+        memberRows.replaceChildren(
+          el("p", { class: "secondary-text plan-empty-msg" }, candidateIds.length ? "No matching devices." : "Select approved devices in the Devices tab first."),
+        );
+        return;
+      }
+      memberRows.replaceChildren(
+        ...visible.map((id) => {
+          const input = el("input", {
+            type: "checkbox",
+            value: id,
+            onchange: () => {
+              if (input.checked) memberSet.add(id);
+              else memberSet.delete(id);
+              countBadge.textContent = `${memberSet.size} ${memberSet.size === 1 ? "member" : "members"} selected`;
+              if (!isNew) {
+                planState.teams[idx].device_ids = Array.from(memberSet);
+                syncDraftFromState();
+              }
+              if (memberSet.size > 0 && cardErr.textContent.includes("at least one")) {
+                setCardErr("");
+              }
+            },
+          });
+          input.checked = memberSet.has(id);
+          return el("label", { class: "plan-check-row" }, input, el("span", { class: "plan-check-label" }, devLabel(id)));
+        }),
+      );
+    };
+
+    const filterInput = el("input", {
+      type: "search",
+      class: "plan-filter-input",
+      placeholder: "Filter devices or users...",
+      "aria-label": "Filter team members",
+      value: teamMemberQuery,
+      oninput: () => {
+        teamMemberQuery = filterInput.value;
+        renderMembers();
+      },
+    });
+    renderMembers();
+
+    const deleteTeam = () => {
+      if (!isNew) {
+        const removedName = planState.teams[idx].name;
+        planState.teams.splice(idx, 1);
+        planState.grants = planState.grants.filter((g) => g.team !== removedName);
+        syncDraftFromState();
+      }
+      editingTeamIdx = null;
+      renderPanel();
+    };
+
+    const saveTeam = () => {
+      const trimmed = nameInput.value.trim();
+      const nameErr = validateTeamName(trimmed);
+      if (nameErr) {
+        setCardErr(nameErr);
+        return;
+      }
+      if (memberSet.size === 0) {
+        setCardErr("Select at least one approved device for this team.");
+        return;
+      }
+      if (isNew) {
+        if (planState.teams.length >= 64) {
+          setCardErr("Maximum of 64 teams reached.");
+          return;
+        }
+        planState.teams.push({ name: trimmed, device_ids: Array.from(memberSet) });
+      } else {
+        const oldName = planState.teams[idx].name;
+        planState.teams[idx] = { name: trimmed, device_ids: Array.from(memberSet) };
+        if (oldName !== trimmed) {
+          for (const g of planState.grants) {
+            if (g.team === oldName) g.team = trimmed;
+          }
+        }
+      }
+      editingTeamIdx = null;
+      syncDraftFromState();
+      renderPanel();
+    };
+
+    return el(
+      "div",
+      { class: "plan-item-card plan-item-editing" },
+      el("div", { class: "plan-card-head" }, titleSpan, countBadge),
+      el(
+        "div",
+        { class: "plan-card-body" },
+        labeledField("plan-team-name", "Team name", nameInput),
+        el(
+          "fieldset",
+          { class: "card approval-picker plan-member-fieldset" },
+          el("legend", {}, "Members"),
+          el("div", { class: "plan-filter-bar" }, filterInput),
+          memberRows,
+        ),
+        cardErr,
+        el(
+          "div",
+          { class: "plan-card-actions" },
+          button(isNew ? "Cancel" : "Delete team", "secondary danger-outline", deleteTeam),
+          button("Save team", "secondary", saveTeam),
+        ),
+      ),
+    );
+  };
+
+  const renderTeamsTab = () => {
+    const items = planState.teams.map((t, idx) => {
+      if (editingTeamIdx === idx) return renderTeamCard(idx, t);
+      return el(
+        "div",
+        { class: "plan-item-row" },
+        el(
+          "div",
+          { class: "plan-item-summary" },
+          el("strong", {}, t.name),
+          el("span", { class: "secondary-text" }, ` · ${t.device_ids.length} ${t.device_ids.length === 1 ? "member" : "members"}`),
+        ),
+        el(
+          "div",
+          { class: "plan-item-actions" },
+          button("Edit", "secondary", () => {
+            editingTeamIdx = idx;
+            teamMemberQuery = "";
+            renderPanel();
+          }),
+          button("Delete", "secondary danger-outline", () => {
+            const removedName = planState.teams[idx].name;
+            planState.teams.splice(idx, 1);
+            planState.grants = planState.grants.filter((g) => g.team !== removedName);
+            if (editingTeamIdx === idx) editingTeamIdx = null;
+            else if (editingTeamIdx !== null && editingTeamIdx > idx) editingTeamIdx--;
+            syncDraftFromState();
+            renderPanel();
+          }),
+        ),
+      );
+    });
+
+    if (editingTeamIdx === -1) {
+      items.push(renderTeamCard(-1, { name: "", device_ids: [] }));
+    }
+
+    const addBtn = button("+ Add team", "secondary", () => {
+      editingTeamIdx = -1;
+      teamMemberQuery = "";
+      renderPanel();
+    });
+    if (planState.teams.length >= 64 || editingTeamIdx === -1) addBtn.disabled = true;
+
+    return el(
+      "div",
+      { class: "plan-section" },
+      ...(items.length ? items : [el("p", { class: "secondary-text" }, "No teams yet. Add a team to group source devices for grants.")]),
+      el("div", { class: "plan-add-row" }, addBtn),
+    );
+  };
+
+  const renderGrantCard = (idx, initialGrant) => {
+    const isNew = idx === -1;
+    let draftTeam = initialGrant.team || planState.teams[0]?.name || "";
+    const destSet = new Set(initialGrant.destination_ids);
+    let portsList = [...initialGrant.ports];
+
+    const cardErr = el("div", { class: "inline-field-error", role: "alert" });
+    cardErr.hidden = true;
+    const setCardErr = (msg) => {
+      cardErr.textContent = msg;
+      cardErr.hidden = !msg;
+    };
+
+    const teamSelect = el(
+      "select",
+      {
+        onchange: () => {
+          draftTeam = teamSelect.value;
+          if (!isNew) {
+            planState.grants[idx].team = draftTeam;
+            syncDraftFromState();
+          }
+        },
+      },
+      ...planState.teams.map((t) => el("option", { value: t.name }, t.name)),
+    );
+    teamSelect.value = draftTeam;
+
+    const candidateIds = [...new Set([...planState.device_ids, ...destSet])];
+    const destRows = el("div", { class: "plan-checklist-items" });
+    const renderDests = () => {
+      const q = grantDestQuery.trim().toLowerCase();
+      const visible = candidateIds.filter((id) => {
+        const d = deviceById[id];
+        const text = d ? `${d.name} ${d.email || ""} #${d.id}` : `device #${id}`;
+        return !q || text.toLowerCase().includes(q);
+      });
+      if (!visible.length) {
+        destRows.replaceChildren(
+          el("p", { class: "secondary-text plan-empty-msg" }, candidateIds.length ? "No matching devices." : "Select approved devices in the Devices tab first."),
+        );
+        return;
+      }
+      destRows.replaceChildren(
+        ...visible.map((id) => {
+          const input = el("input", {
+            type: "checkbox",
+            value: id,
+            onchange: () => {
+              if (input.checked) destSet.add(id);
+              else destSet.delete(id);
+              if (!isNew) {
+                planState.grants[idx].destination_ids = Array.from(destSet);
+                syncDraftFromState();
+              }
+            },
+          });
+          input.checked = destSet.has(id);
+          return el("label", { class: "plan-check-row" }, input, el("span", { class: "plan-check-label" }, devLabel(id)));
+        }),
+      );
+    };
+
+    const filterInput = el("input", {
+      type: "search",
+      class: "plan-filter-input",
+      placeholder: "Filter destination devices...",
+      "aria-label": "Filter destination devices",
+      value: grantDestQuery,
+      oninput: () => {
+        grantDestQuery = filterInput.value;
+        renderDests();
+      },
+    });
+    renderDests();
+
+    const chipsWrap = el("div", { class: "port-chips" });
+    const renderChips = () => {
+      if (!portsList.length) {
+        chipsWrap.replaceChildren(el("span", { class: "secondary-text" }, "No ports added yet."));
+        return;
+      }
+      chipsWrap.replaceChildren(
+        ...portsList.map((port) =>
+          el(
+            "span",
+            { class: "port-chip" },
+            el("span", {}, port),
+            el(
+              "button",
+              {
+                type: "button",
+                class: "chip-remove",
+                "aria-label": `Remove port ${port}`,
+                onclick: () => {
+                  portsList = portsList.filter((p) => p !== port);
+                  if (!isNew) {
+                    planState.grants[idx].ports = [...portsList];
+                    syncDraftFromState();
+                  }
+                  renderChips();
+                },
+              },
+              "×",
+            ),
+          ),
+        ),
+      );
+    };
+    renderChips();
+
+    const portInput = el("input", {
+      type: "text",
+      placeholder: "tcp:443 or udp:53",
+      maxlength: "16",
+    });
+    const addPortValue = () => {
+      const raw = portInput.value.trim().toLowerCase();
+      if (!raw) return;
+      if (!isValidExactPort(raw)) {
+        setCardErr("Ports require exact tcp:443 or udp:53 (1–65535); ranges and wildcards are forbidden.");
+        return;
+      }
+      if (portsList.includes(raw)) {
+        setCardErr(`Port ${raw} is already included.`);
+        return;
+      }
+      if (portsList.length >= 32) {
+        setCardErr("Maximum of 32 ports per grant reached.");
+        return;
+      }
+      portsList.push(raw);
+      portInput.value = "";
+      setCardErr("");
+      if (!isNew) {
+        planState.grants[idx].ports = [...portsList];
+        syncDraftFromState();
+      }
+      renderChips();
+    };
+    portInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        addPortValue();
+      }
+    });
+
+    const deleteGrant = () => {
+      if (!isNew) {
+        planState.grants.splice(idx, 1);
+        syncDraftFromState();
+      }
+      editingGrantIdx = null;
+      renderPanel();
+    };
+
+    const saveGrant = () => {
+      if (portInput.value.trim()) {
+        addPortValue();
+        if (!cardErr.hidden) return;
+      }
+      if (!draftTeam || !planState.teams.some((t) => t.name === draftTeam)) {
+        setCardErr("Choose an existing team for this grant.");
+        return;
+      }
+      if (destSet.size === 0) {
+        setCardErr("Select at least one destination device.");
+        return;
+      }
+      if (portsList.length === 0) {
+        setCardErr("Add at least one concrete TCP or UDP port.");
+        return;
+      }
+      const nextGrant = {
+        team: draftTeam,
+        destination_ids: Array.from(destSet),
+        ports: [...portsList],
+      };
+      if (isNew) {
+        if (planState.grants.length >= 128) {
+          setCardErr("Maximum of 128 grants reached.");
+          return;
+        }
+        planState.grants.push(nextGrant);
+      } else {
+        planState.grants[idx] = nextGrant;
+      }
+      editingGrantIdx = null;
+      syncDraftFromState();
+      renderPanel();
+    };
+
+    return el(
+      "div",
+      { class: "plan-item-card plan-item-editing" },
+      el("div", { class: "plan-card-head" }, el("span", { class: "plan-card-title" }, isNew ? "New grant" : `grant:${draftTeam}`)),
+      el(
+        "div",
+        { class: "plan-card-body" },
+        labeledField("plan-grant-team", "Team", teamSelect),
+        el(
+          "fieldset",
+          { class: "card approval-picker plan-member-fieldset" },
+          el("legend", {}, "Destination devices"),
+          el("div", { class: "plan-filter-bar" }, filterInput),
+          destRows,
+        ),
+        el(
+          "div",
+          { class: "plan-ports-section" },
+          labeledField("plan-allowed-ports", "Allowed ports", portInput, "Enter an exact TCP or UDP port such as tcp:443 or udp:53."),
+          el("div", { class: "plan-port-add-row" }, button("Add port", "secondary", addPortValue)),
+          chipsWrap,
+        ),
+        cardErr,
+        el(
+          "div",
+          { class: "plan-card-actions" },
+          button(isNew ? "Cancel" : "Delete grant", "secondary danger-outline", deleteGrant),
+          button("Save grant", "secondary", saveGrant),
+        ),
+      ),
+    );
+  };
+
+  const renderGrantsTab = () => {
+    const items = planState.grants.map((g, idx) => {
+      if (editingGrantIdx === idx) return renderGrantCard(idx, g);
+      return el(
+        "div",
+        { class: "plan-item-row" },
+        el(
+          "div",
+          { class: "plan-item-summary" },
+          el("strong", {}, g.team),
+          el("span", { class: "secondary-text" }, ` → ${g.destination_ids.map(devLabel).join(", ") || "No destinations"}`),
+          el(
+            "div",
+            { class: "port-chips port-chips-inline" },
+            ...g.ports.map((p) => el("span", { class: "badge blue" }, p)),
+          ),
+        ),
+        el(
+          "div",
+          { class: "plan-item-actions" },
+          button("Edit", "secondary", () => {
+            editingGrantIdx = idx;
+            grantDestQuery = "";
+            renderPanel();
+          }),
+          button("Delete", "secondary danger-outline", () => {
+            planState.grants.splice(idx, 1);
+            if (editingGrantIdx === idx) editingGrantIdx = null;
+            else if (editingGrantIdx !== null && editingGrantIdx > idx) editingGrantIdx--;
+            syncDraftFromState();
+            renderPanel();
+          }),
+        ),
+      );
+    });
+
+    if (editingGrantIdx === -1) {
+      items.push(renderGrantCard(-1, { team: planState.teams[0]?.name || "", destination_ids: [], ports: [] }));
+    }
+
+    const addBtn = button("+ Add grant", "secondary", () => {
+      editingGrantIdx = -1;
+      grantDestQuery = "";
+      renderPanel();
+    });
+    if (!planState.teams.length || planState.grants.length >= 128 || editingGrantIdx === -1) {
+      addBtn.disabled = true;
+    }
+
+    return el(
+      "div",
+      { class: "plan-section" },
+      ...(items.length
+        ? items
+        : [
+            el(
+              "p",
+              { class: "secondary-text" },
+              planState.teams.length
+                ? "No grants yet. Add a grant to allow a team to reach specific destinations and ports."
+                : "Create a team in the Teams tab before adding grants.",
+            ),
+          ]),
+      el("div", { class: "plan-add-row" }, addBtn),
+    );
+  };
+
+  const renderPanel = () => {
+    updateTabCounts();
+    if (activeTab === "devices") panelHost.replaceChildren(renderDevicesTab());
+    else if (activeTab === "teams") panelHost.replaceChildren(renderTeamsTab());
+    else panelHost.replaceChildren(renderGrantsTab());
+  };
+
+  draft.addEventListener("input", () => {
+    try {
+      const parsed = JSON.parse(draft.value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setJsonError("The draft must be a JSON object.");
+        return;
+      }
+      planState = clonePlanState(parsed);
+      editingTeamIdx = null;
+      editingGrantIdx = null;
+      setJsonError("");
+      setError("");
+      renderPanel();
+    } catch {
+      setJsonError("The draft must be valid JSON");
+    }
+  });
+
+  const makeTab = (key) => {
+    const btn = el("button", {
+      type: "button",
+      role: "tab",
+      class: "plan-tab",
+      "data-plan-tab": key,
+      "aria-selected": activeTab === key ? "true" : "false",
+      onclick: () => {
+        activeTab = key;
+        renderPanel();
+      },
+    });
+    tabButtons[key] = btn;
+    return btn;
+  };
+
+  const tabBar = el(
+    "div",
+    { class: "plan-tabs", role: "tablist", "aria-label": "Access plan sections" },
+    makeTab("devices"),
+    makeTab("teams"),
+    makeTab("grants"),
+  );
+
+  const advancedDisclosure = el(
+    "details",
+    { class: "plan-advanced-json" },
+    el("summary", {}, "Advanced JSON (optional)"),
+    el(
+      "div",
+      { class: "plan-advanced-body" },
+      labeledField(
+        "plan-draft",
+        "Complete proposed access plan",
+        draft,
+        "Review or edit the full JSON plan, including transport_grants. Valid JSON syncs with the structured tabs above; wildcards, IP selectors and port ranges are rejected.",
+      ),
+      jsonError,
+    ),
+  );
+
   const submit = button("Submit for review", "primary", () => {
     let plan;
-    try { plan = JSON.parse(draft.value); }
-    catch { setError("The draft must be valid JSON"); return; }
+    try {
+      plan = JSON.parse(draft.value);
+    } catch {
+      setError("The draft must be valid JSON");
+      return;
+    }
     const current = data.workflow || w;
     return workflowAction(
       "propose",
-      {revision: current.revision, inventory: current.inventory, plan, comment: comment.value},
-      {errorEl: error, submitBtn: submit},
+      { revision: current.revision, inventory: current.inventory, plan, comment: comment.value },
+      { errorEl: error, submitBtn: submit },
     );
   });
-  showDialog("Propose access changes",
-    el("p", {}, "Choose exact devices. Enrollment alone grants no access. Each approved device receives a unique protected tag and retains its original Google owner in Tailgate's approval ledger."),
-    approvedFieldset,
-    el("h3", {}, "Add or replace a team"),
-    labeledField("plan-team-name", "Team name", name),
-    el("p", {}, "Select that team's source devices, then the destination devices and concrete TCP/UDP ports."),
-    deviceFieldset("Team source devices", eligible, sources),
-    deviceFieldset("Destination devices", eligible, destinations),
-    labeledField("plan-allowed-ports", "Allowed ports", ports),
-    el("div", {class: "plan-draft-tools"}, button("Update draft from selections", "secondary", build), loadLastPlan),
-    el("h3", {}, "Complete desired plan"),
-    labeledField("plan-draft", "Complete proposed access plan", draft, "Review this entire plan. Removing a device, team or grant withdraws that access. Advanced edits may be made directly below; wildcards, IP selectors and port ranges are rejected."),
+
+  renderPanel();
+
+  showDialog(
+    "Propose access changes",
+    tabBar,
+    panelHost,
+    advancedDisclosure,
     labeledField("plan-comment", "Change reason", comment),
     error,
-    el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), submit));
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
+}
+
+async function approveSingleDevice(device) {
+  const epoch = authEpoch;
+  const current = data.workflow;
+  if (!current) return;
+  try {
+    const result = await request("/api/workflow/device-approve", {
+      id: device.id,
+      revision: current.revision,
+      inventory: current.inventory,
+    });
+    if (epoch !== authEpoch) return;
+    await refresh();
+    if (epoch !== authEpoch || !data) return;
+    const latest = data.workflow || current;
+    const deviceNames = Object.fromEntries((latest.devices || []).map((n) => [n.id, n.name]));
+    const reviewError = el("div", { class: "modal-error", role: "alert" });
+    reviewError.hidden = true;
+    const cancelProposal = button("Cancel proposal", "secondary", () =>
+      workflowAction("reject", { id: result.proposal_id }, { errorEl: reviewError, submitBtn: cancelProposal }),
+    );
+    const approveBtn = button("Approve and apply", "primary", () =>
+      workflowAction("approve", { id: result.proposal_id }, { errorEl: reviewError, submitBtn: approveBtn }),
+    );
+    showDialog(
+      "Approve device",
+      el(
+        "p",
+        { class: "device-approve-target" },
+        el("strong", {}, device.name),
+        ` · ${device.email || "No original owner"} (#${device.id})`,
+      ),
+      el(
+        "p",
+        {},
+        "Approving this device converts a personal device into a protected tagged node: personal Taildrop and upstream ownership semantics change. Tailgate preserves its original Google identity in the approval ledger.",
+      ),
+      planDiffCard("Proposed changes", result.diff, deviceNames),
+      result.ssh_access?.length
+        ? sshAccessCard("SSH logins after approval", result.ssh_access, deviceNames)
+        : null,
+      reviewError,
+      el("div", { class: "dialog-actions" }, cancelProposal, approveBtn),
+    );
+  } catch (e) {
+    if (epoch !== authEpoch || e instanceof StaleRequest) return;
+    toast(e.message, { error: true });
+    await refresh();
+  }
 }
 function sshAccessCard(title, rows, names) {
   const label = id => (names[id] || "device") + " (#" + id + ")";
@@ -2703,6 +3561,9 @@ function approvals() {
             ? el("span", {class: "quarantine-reason"}, n.quarantine_reason || n.reason)
             : null)
       : el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
+    !n.approved && n.eligible && w.writes && !w.blocked && !w.writes_paused
+      ? button("Approve device", "secondary", () => approveSingleDevice(n), { "data-focus-key": `approval-device-approve:${n.id}` })
+      : null,
     n.transfer_to && w.writes
       ? button("Transfer shared login…", "secondary", () => transferSharedLogin(n, w))
       : null,
@@ -2723,8 +3584,9 @@ function approvals() {
   const deviceNames = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
   section.append(card("Pending proposals", ...(w.proposals || []).filter(p => p.status === "pending").map(p => el("div", {class:"card"},
     el("p", {}, p.comment || "Access change"), el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
+    planDiffCard("Proposed changes", (w.proposal_diffs || {})[p.id], deviceNames),
     edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
-    el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
+    rawJsonDisclosure(p.plan),
     sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
     w.writes && !w.blocked ? button("Review and approve", "primary", () => {
       const error = el("div", {class: "modal-error", role: "alert"});
@@ -2733,8 +3595,9 @@ function approvals() {
         workflowAction("approve", {id: p.id}, {errorEl: error, submitBtn: approve}));
       showDialog("Approve complete access plan",
         el("p", {}, "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."),
+        planDiffCard("Proposed changes", (w.proposal_diffs || {})[p.id], deviceNames),
         edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
-        el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
+        rawJsonDisclosure(p.plan),
         sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
         error,
         el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), approve));

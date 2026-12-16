@@ -3038,37 +3038,45 @@ test("planEditor renders explicit labels, hint description, and native device fi
   const h = await signedIn();
   h.run(`data.workflow = ${JSON.stringify(permissionsFixture)}; location.hash = '#access'; render(); planEditor();`);
   const modal = h.element("modal");
-  const expectedFields = [
-    ["plan-team-name", "Team name", "input"],
-    ["plan-allowed-ports", "Allowed ports", "input"],
+  // Devices tab is active initially with native fieldset and collapsed Advanced JSON disclosure.
+  const devicesFs = modal.querySelector("fieldset");
+  assert.ok(devicesFs, "missing Approved device set fieldset");
+  assert.equal(devicesFs.querySelector("legend")?.textContent, "Approved device set");
+  assert.ok(devicesFs.className.split(/\s+/).includes("card"));
+  assert.ok(devicesFs.className.split(/\s+/).includes("approval-picker"));
+  assert.equal(devicesFs.querySelectorAll('input[type="checkbox"]').length, 2);
+
+  // Advanced JSON disclosure is collapsed by default and contains labeled #plan-draft + hint.
+  const adv = modal.querySelector("details");
+  assert.ok(adv, "missing Advanced JSON disclosure");
+  assert.equal(adv.attributes.has("open"), false, "Advanced JSON disclosure is collapsed by default");
+  for (const [id, labelText, tag] of [
     ["plan-draft", "Complete proposed access plan", "textarea"],
     ["plan-comment", "Change reason", "input"],
-  ];
-  for (const [id, labelText, tag] of expectedFields) {
+  ]) {
     const label = modal.querySelector(`label[for="${id}"]`);
     const control = modal.querySelector(`#${id}`);
     assert.ok(label, `missing visible label for ${id}`);
     assert.equal(label.textContent, labelText);
     assert.ok(control, `missing control #${id}`);
     assert.equal(control.tagName, tag);
-    assert.equal(control.attributes.has("aria-label"), false, `${id} should not override visible label with aria-label`);
+    assert.equal(control.attributes.has("aria-label"), false);
   }
   const draft = modal.querySelector("#plan-draft");
   assert.equal(draft.attributes.get("aria-describedby"), "plan-draft-hint");
   const hint = modal.querySelector("#plan-draft-hint");
-  assert.ok(hint && hint.textContent.includes("Review this entire plan"));
+  assert.ok(hint && hint.textContent.includes("transport_grants"));
 
-  const fieldsets = modal.querySelectorAll("fieldset");
-  assert.equal(fieldsets.length, 3);
-  assert.deepEqual(
-    fieldsets.map((fs) => fs.querySelector("legend")?.textContent),
-    ["Approved device set", "Team source devices", "Destination devices"],
-  );
-  for (const fs of fieldsets) {
-    assert.ok(fs.className.split(/\s+/).includes("card"));
-    assert.ok(fs.className.split(/\s+/).includes("approval-picker"));
-    assert.equal(fs.querySelectorAll('input[type="checkbox"]').length, 2);
-  }
+  // Switching to Teams tab and adding a team exposes labeled #plan-team-name and Members fieldset.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  const addTeam = modal.querySelectorAll("button").find((b) => b.textContent === "+ Add team");
+  await addTeam.dispatch("click");
+  const teamLabel = modal.querySelector('label[for="plan-team-name"]');
+  const teamInput = modal.querySelector("#plan-team-name");
+  assert.ok(teamLabel && teamLabel.textContent === "Team name");
+  assert.ok(teamInput && teamInput.tagName === "input");
+  assert.equal(modal.querySelector("fieldset")?.querySelector("legend")?.textContent, "Members");
 });
 test("reviewCompanyRequest renders explicit labels across approve, decline, and revoke flows", async () => {
   const h = await signedIn();
@@ -3182,4 +3190,232 @@ test("device approval expiry requires confirmation and sends a bounded workflow 
     h.take("/api/snapshot").reply(privateSnapshot);
     await action;
   }
+});
+
+test("structured planEditor edits existing teams and grants without Advanced JSON and validates inputs inline", async () => {
+  const h = await signedIn();
+  const structuredFixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [
+        { name: "developers", device_ids: ["1"] },
+        { name: "legacy", device_ids: ["2"] },
+      ],
+      grants: [
+        { team: "developers", destination_ids: ["3"], ports: ["tcp:443", "tcp:22"] },
+      ],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(structuredFixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+
+  // Manual "Update draft from selections" button is removed.
+  assert.equal(modal.querySelectorAll("button").find((b) => b.textContent === "Update draft from selections"), undefined);
+
+  // Switch to Teams tab, edit developers to add device 2, and delete legacy team.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  const editBtns = modal.querySelectorAll("button").filter((b) => b.textContent === "Edit");
+  await editBtns[0].dispatch("click");
+
+  // Invalid team name shows inline error.
+  const nameInput = modal.querySelector("#plan-team-name");
+  nameInput.value = "Bad Name!";
+  await nameInput.dispatch("input");
+  assert.match(modal.querySelector(".inline-field-error").textContent, /lowercase letter/);
+  nameInput.value = "developers";
+  await nameInput.dispatch("input");
+
+  // Check workstation-leo (#2) in developers team.
+  const dev2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dev2Box.checked = true;
+  await dev2Box.dispatch("change");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Save team").dispatch("click");
+
+  // Delete legacy team.
+  const delBtns = modal.querySelectorAll("button").filter((b) => b.textContent === "Delete");
+  await delBtns[1].dispatch("click");
+  assert.equal(teamsTab.textContent, "Teams (1)");
+
+  // Switch to Grants tab, edit developers grant, validate bad port, remove tcp:22 chip, add tcp:5432.
+  const grantsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "grants");
+  await grantsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+
+  const portInput = modal.querySelector("#plan-allowed-ports");
+  portInput.value = "tcp:*";
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Add port").dispatch("click");
+  assert.match(modal.querySelector(".inline-field-error").textContent, /ranges and wildcards are forbidden/);
+
+  portInput.value = "tcp:5432";
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Add port").dispatch("click");
+
+  const removeTcp22 = modal.querySelectorAll("button").find((b) => b.attributes.get("aria-label") === "Remove port tcp:22");
+  assert.ok(removeTcp22, "expected removable chip for tcp:22");
+  await removeTcp22.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Save grant").dispatch("click");
+
+  // Submit for review without opening Advanced JSON.
+  modal.querySelector("#plan-comment").value = "Add Leo to developers and switch port";
+  const submit = modal.querySelectorAll("button").find((b) => b.textContent === "Submit for review");
+  const action = submit.dispatch("click");
+  const req = h.take("/api/workflow/propose");
+  const body = JSON.parse(req.options.body);
+  assert.deepEqual(body.plan, {
+    device_ids: ["1", "2", "3"],
+    teams: [{ name: "developers", device_ids: ["1", "2"] }],
+    grants: [{ team: "developers", destination_ids: ["3"], ports: ["tcp:443", "tcp:5432"] }],
+  });
+  assert.equal(body.comment, "Add Leo to developers and switch port");
+  req.reply({ ok: true, proposal_id: "prop-structured" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: structuredFixture });
+  await action;
+});
+
+test("planEditor Advanced JSON syncs bi-directionally and preserves structured state on invalid JSON", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "relay-eu", email: "", eligible: true, approved: true },
+    ],
+    plan: { device_ids: ["1"], teams: [], grants: [] },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const draft = modal.querySelector("#plan-draft");
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+
+  // Valid JSON edit updates structured state (including transport_grants preservation).
+  draft.value = JSON.stringify({
+    device_ids: ["1", "2"],
+    teams: [{ name: "ops", device_ids: ["1"] }],
+    grants: [],
+    transport_grants: [{ kind: "exit-node", source_ids: ["1"], destination_id: "2" }],
+  });
+  await draft.dispatch("input");
+  assert.equal(teamsTab.textContent, "Teams (1)");
+
+  // Invalid JSON shows inline error without losing structured state.
+  draft.value = "{not valid json";
+  await draft.dispatch("input");
+  const advErr = modal.querySelector(".plan-advanced-body .inline-field-error");
+  assert.equal(advErr.hidden, false);
+  assert.match(advErr.textContent, /valid JSON/);
+  assert.equal(teamsTab.textContent, "Teams (1)");
+});
+
+test("approvals renders structured proposal_diffs with collapsed raw JSON and supports single-device Approve device flow", async () => {
+  const h = await signedIn();
+  const diffWorkflow = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: false },
+    ],
+    proposals: [{
+      id: "prop-diff-1",
+      revision: 4,
+      actor: "maya@example.com",
+      status: "pending",
+      comment: "Add Leo and staging-db grant",
+      created_at: "2026-01-01T12:00:00Z",
+      plan: {
+        device_ids: ["1", "2"],
+        teams: [{ name: "developers", device_ids: ["1", "2"] }],
+        grants: [{ team: "developers", destination_ids: ["1"], ports: ["tcp:5432"] }],
+      },
+    }],
+    proposal_diffs: {
+      "prop-diff-1": {
+        added_devices: ["2"],
+        removed_devices: [],
+        added_teams: [],
+        removed_teams: [],
+        updated_teams: [{ name: "developers", added_devices: ["2"], removed_devices: [] }],
+        added_grants: [{ team: "developers", destination_ids: ["1"], ports: ["tcp:5432"] }],
+        removed_grants: [{ team: "legacy", destination_ids: ["1"], ports: ["tcp:22"] }],
+        added_transport: [],
+        removed_transport: [],
+        updated_transport: [],
+      },
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(diffWorkflow)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+
+  // Pending proposal renders structured diff rows and hides raw JSON in collapsed details.
+  assert.match(main.textContent, /team:developers/);
+  assert.match(main.textContent, /Added workstation-leo \(#2\)/);
+  assert.match(main.textContent, /grant:developers/);
+  assert.match(main.textContent, /tcp:5432/);
+  const details = main.querySelector("details");
+  assert.ok(details, "expected collapsed raw JSON disclosure on pending proposal");
+  assert.equal(details.attributes.has("open"), false);
+  assert.equal(details.querySelector("summary").textContent, "View raw JSON");
+
+  // Review and approve modal also displays structured diff and collapsed raw JSON.
+  await main.querySelectorAll("button").find((b) => b.textContent === "Review and approve").dispatch("click");
+  const modal = h.element("modal");
+  assert.match(modal.textContent, /team:developers/);
+  assert.equal(modal.querySelector("details").attributes.has("open"), false);
+  modal.close();
+
+  // Eligible pending device row has Approve device button (approved row does not).
+  const approveBtns = main.querySelectorAll("button").filter((b) => b.textContent === "Approve device");
+  assert.equal(approveBtns.length, 1);
+
+  // Clicking Approve device calls /api/workflow/device-approve and opens focused confirmation dialog.
+  const startApprove = approveBtns[0].dispatch("click");
+  const devReq = h.take("/api/workflow/device-approve");
+  assert.deepEqual(JSON.parse(devReq.options.body), {
+    id: "2",
+    revision: 4,
+    inventory: diffWorkflow.inventory,
+  });
+  devReq.reply({
+    ok: true,
+    proposal_id: "single-dev-prop",
+    diff: {
+      added_devices: ["2"],
+      removed_devices: [],
+      added_teams: [],
+      removed_teams: [],
+      updated_teams: [],
+      added_grants: [],
+      removed_grants: [],
+      added_transport: [],
+      removed_transport: [],
+      updated_transport: [],
+    },
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: diffWorkflow });
+  await startApprove;
+
+  assert.equal(modal.open, true);
+  assert.match(modal.textContent, /workstation-leo/);
+  assert.match(modal.textContent, /leo@example\.com/);
+  assert.match(modal.textContent, /personal Taildrop/);
+  assert.match(modal.textContent, /Approve workstation-leo \(#2\)/);
+
+  // Cancel proposal rejects the created single-device proposal cleanly.
+  const cancelBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Cancel proposal");
+  assert.ok(cancelBtn, "expected Cancel proposal button");
+  const cancelRun = cancelBtn.dispatch("click");
+  const rejectReq = h.take("/api/workflow/reject");
+  assert.deepEqual(JSON.parse(rejectReq.options.body), { id: "single-dev-prop" });
+  rejectReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: diffWorkflow });
+  await cancelRun;
+  assert.equal(modal.open, false);
 });
