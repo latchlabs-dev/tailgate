@@ -384,6 +384,67 @@ func TestMemberReadProjectionLiveServicesAndTelemetry(t *testing.T) {
 	}
 }
 
+func TestMemberDeviceReturnsQuarantinedWhenReceiptExpiredOrTagStripped(t *testing.T) {
+	f, _, _, admin, adminCSRF := memberFixture(t)
+	f.cookie, f.csrf = admin, adminCSRF
+	now := time.Now().UTC()
+	id := f.propose(t, fixturePlan())
+	if w := f.request("approve", map[string]string{"id": id}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+	f.a.workflow.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Initial onboarding",
+			Status:     "approved",
+			CreatedAt:  now.Format(time.RFC3339),
+			ReviewedAt: now.Format(time.RFC3339),
+			Reviewer:   "admin@example.com [admin-subject]",
+		},
+	}
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+
+	// 1. Receipt expired while Headscale node expiry is disabled (0001-01-01...).
+	f.nodes[0].Expiry = "0001-01-01T00:00:00Z"
+	receipt := f.a.workflow.state.Receipts["1"]
+	receipt.Expiry = now.Add(-time.Hour).Format(time.RFC3339)
+	f.a.workflow.state.Receipts["1"] = receipt
+
+	w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member (expired receipt): %d %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Devices []memberDevice `json:"devices"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Devices) != 1 || resp.Devices[0].Status != "quarantined" {
+		t.Fatalf("expected quarantined status for expired receipt, got %+v", resp.Devices)
+	}
+
+	// 2. Approval tag stripped (needing tag recovery) while Headscale key expiry is >30 days out.
+	receipt.Expiry = now.Add(90 * 24 * time.Hour).Format(time.RFC3339)
+	f.a.workflow.state.Receipts["1"] = receipt
+	f.nodes[0].Expiry = now.Add(90 * 24 * time.Hour).Format(time.RFC3339)
+	f.nodes[0].Tags = nil
+
+	w = call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member (stripped tag): %d %s", w.Code, w.Body.String())
+	}
+	resp.Devices = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Devices) != 1 || resp.Devices[0].Status != "quarantined" {
+		t.Fatalf("expected quarantined status for stripped tag, got %+v", resp.Devices)
+	}
+}
+
 func TestApprovedMemberFollowUpRequestAndBlockedGuard(t *testing.T) {
 	f, member, csrf, admin, adminCSRF := memberFixture(t)
 	// Initial request and approval.

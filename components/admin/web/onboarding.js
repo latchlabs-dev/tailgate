@@ -97,16 +97,18 @@
       switch (platform) {
         case "Windows":
           return {
-            guidance: "Open PowerShell or Command Prompt and run this command:",
-            command: `tailscale up --force-reauth --login-server=${controlURL}`,
+            guidance:
+              "Open PowerShell or Command Prompt and run this command (if you use multiple Tailscale accounts, switch to your company profile first):",
+            command: "tailscale up --force-reauth",
             copyLabel: "Copy command",
             copiedName: "Windows command",
             mobile: false,
           };
         case "Linux":
           return {
-            guidance: "Open your terminal and run this command:",
-            command: `sudo tailscale up --force-reauth --login-server=${controlURL}`,
+            guidance:
+              "Open your terminal and run this command (if you use multiple Tailscale accounts, switch to your company profile first):",
+            command: "sudo tailscale up --force-reauth",
             copyLabel: "Copy command",
             copiedName: "Linux command",
             mobile: false,
@@ -140,8 +142,9 @@
         case "macOS":
         default:
           return {
-            guidance: "Open Terminal on your Mac and run this command:",
-            command: `/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth --login-server=${controlURL}`,
+            guidance:
+              "Open Terminal on your Mac and run this command (if you use multiple Tailscale accounts, switch to your company profile first):",
+            command: "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth",
             copyLabel: "Copy command",
             copiedName: "macOS command",
             mobile: false,

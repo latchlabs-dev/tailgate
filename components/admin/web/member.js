@@ -189,7 +189,7 @@ function openReauthDrawer(device, data) {
       el("ol", {class: "member-steps"},
         el("li", {}, el("strong", {}, "Run the re-authentication command."), onboarding),
         el("li", {}, el("strong", {}, signInHeading), el("p", {}, "Complete the browser sign-in flow using your company Google account.")),
-        el("li", {}, el("strong", {}, "Confirm updated status."), el("p", {}, "Once sign-in finishes, verify that this device shows as Online."), button("Check device status", "secondary member-btn-sm", () => { closeDrawer(); void refresh(); }))
+        el("li", {}, el("strong", {}, "Confirm updated status."), el("p", {}, "After sign-in finishes, it may take up to ~30 seconds for Tailgate to restore approval and renew your device receipt before Check device status reflects Approved and Online."), button("Check device status", "secondary member-btn-sm", () => { closeDrawer(); void refresh(); }))
       )
     );
   } else {
@@ -396,9 +396,13 @@ function renderDeviceRow(device, data) {
   const isConfirming = confirmingDeviceId === device.id;
   const writesDisabled = data.deviceWrites === false || data.writes === false || data.blocked;
   const expiry = formatExpiry(device.expiry);
-  const badges = [
-    el("span", {class: "member-badge member-badge-neutral"}, device.status === "approved" ? "Approved" : "Finishing setup")
-  ];
+  const isQuarantined = device.status === "quarantined";
+  const statusBadge = device.status === "approved"
+    ? el("span", {class: "member-badge member-badge-neutral"}, "Approved")
+    : isQuarantined
+      ? el("span", {class: "member-badge member-badge-expired"}, "Needs re-authentication")
+      : el("span", {class: "member-badge member-badge-neutral"}, "Finishing setup");
+  const badges = [statusBadge];
   if (device.online) {
     badges.push(el("span", {class: "member-badge member-badge-online"}, el("span", {class: "member-status-dot", "aria-hidden": "true"}), "Online"));
   } else if (device.lastSeen && !device.lastSeen.startsWith("0001-")) {
@@ -428,7 +432,7 @@ function renderDeviceRow(device, data) {
     scheduleRefresh();
   }, {disabled: writesDisabled, "aria-expanded": isConfirming ? "true" : "false"});
   const actions = [];
-  if (expiry?.soon) {
+  if (expiry?.soon || isQuarantined) {
     actions.push(button("Re-authenticate", "secondary member-btn-sm", () => openReauthDrawer(device, data)));
   }
   actions.push(removeToggle);

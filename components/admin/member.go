@@ -240,6 +240,8 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 					if slices.Contains(w.state.Plan.Devices, n.ID) {
 						if ok, _ := w.eligible(n); ok {
 							status = "approved"
+						} else {
+							status = "quarantined"
 						}
 					}
 					ips := append([]string{}, n.IPs...)

@@ -1895,12 +1895,15 @@ test("member /start shows Key expired badge and Re-authenticate drawer with pre-
       { id: "dev-soon", name: "alex-linux-dev", status: "approved", online: true, os: "Linux", osVersion: "6.8", ipAddresses: ["100.64.0.14"], expiry: expiringSoonISO },
       { id: "dev-unknown-os", name: "alex-workstation", status: "approved", online: true, os: "", ipAddresses: ["100.64.0.15"], expiry: expiringSoonISO },
       { id: "dev-healthy", name: "alex-ipad", status: "approved", online: true, os: "iOS", ipAddresses: ["100.64.0.16"], expiry: healthyISO },
+      { id: "dev-quarantined-no-expiry", name: "alex-studio", status: "quarantined", online: true, os: "macOS", ipAddresses: ["100.64.0.17"], expiry: "0001-01-01T00:00:00Z" },
+      { id: "dev-quarantined-healthy-expiry", name: "alex-win-box", status: "quarantined", online: true, os: "Windows", ipAddresses: ["100.64.0.18"], expiry: healthyISO },
+      { id: "dev-waiting", name: "alex-new-phone", status: "waiting", online: true, os: "iOS", ipAddresses: ["100.64.0.19"], expiry: healthyISO },
     ],
   });
 
   try {
     const rows = portal.memberMain.querySelectorAll(".member-device-row");
-    assert.equal(rows.length, 4);
+    assert.equal(rows.length, 7);
 
     // Expired row: Key expired badge + Re-authenticate beside Remove
     assert.ok(rows[0].querySelector(".member-badge-expired"), "Expired row shows Key expired badge");
@@ -1918,6 +1921,22 @@ test("member /start shows Key expired badge and Re-authenticate drawer with pre-
     assert.equal(rows[3].querySelector(".member-badge-expired"), null);
     assert.equal(rows[3].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate"), undefined);
 
+    // Quarantined row with disabled expiry (0001-01-01...): shows Needs re-authentication (not Finishing setup) and Re-authenticate
+    assert.equal(rows[4].querySelector(".member-badge-expired").textContent, "Needs re-authentication");
+    assert.ok(!rows[4].textContent.includes("Finishing setup"));
+    const quarantinedNoExpiryBtn = rows[4].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    assert.ok(quarantinedNoExpiryBtn, "Quarantined row with disabled expiry shows Re-authenticate button");
+
+    // Quarantined row with >30d expiry: shows Needs re-authentication and Re-authenticate
+    assert.equal(rows[5].querySelector(".member-badge-expired").textContent, "Needs re-authentication");
+    assert.ok(!rows[5].textContent.includes("Finishing setup"));
+    assert.ok(rows[5].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate"), "Quarantined row with >30d expiry shows Re-authenticate button");
+
+    // Waiting row with healthy expiry: stays Finishing setup with no Re-authenticate button
+    assert.ok(rows[6].textContent.includes("Finishing setup"));
+    assert.equal(rows[6].querySelector(".member-badge-expired"), null);
+    assert.equal(rows[6].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate"), undefined);
+
     // Open Re-authenticate drawer for macOS device (even though UA is Windows)
     await expiredReauthBtn.dispatch("click");
     const drawer = portal.root.querySelector("dialog");
@@ -1925,29 +1944,34 @@ test("member /start shows Key expired badge and Re-authenticate drawer with pre-
     assert.equal(drawer.attributes.get("aria-label"), "Re-authenticate alex-macbook-pro");
     assert.equal(drawer.children.find((n) => n.tagName === "h2")?.textContent, "Re-authenticate alex-macbook-pro");
     assert.ok(drawer.textContent.includes("restores your approval and service access automatically"));
+    assert.ok(drawer.textContent.includes("~30 seconds"), "Drawer notes ~30-second reconciler delay before status updates");
 
     const tabs = drawer.querySelectorAll('[role="tab"]');
     assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
     assert.equal(tabs[0].attributes.get("aria-selected"), "true", "Pre-selects macOS tab from device.os");
     assert.equal(
       drawer.querySelector(".onboarding-command").textContent,
-      "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth --login-server=https://control.example.com",
+      "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth",
     );
+    assert.ok(!drawer.querySelector(".onboarding-command").textContent.includes("--login-server="), "macOS reauth command omits --login-server");
+    assert.ok(drawer.querySelector(".onboarding-guidance").textContent.includes("company profile first"), "macOS guidance notes switching to company profile");
 
     // Copy macOS --force-reauth command
     await drawer.querySelector(".onboarding-copy-command").dispatch("click");
     await settle();
     assert.equal(
       portal.copied.at(-1),
-      "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth --login-server=https://control.example.com",
+      "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth",
     );
     assert.equal(portal.toastEl.hidden, false);
 
     // Switch to Windows, Linux, iOS, and Android tabs in reauth mode
     await tabs[1].dispatch("click");
-    assert.equal(drawer.querySelector(".onboarding-command").textContent, "tailscale up --force-reauth --login-server=https://control.example.com");
+    assert.equal(drawer.querySelector(".onboarding-command").textContent, "tailscale up --force-reauth");
+    assert.ok(drawer.querySelector(".onboarding-guidance").textContent.includes("company profile first"));
     await tabs[2].dispatch("click");
-    assert.equal(drawer.querySelector(".onboarding-command").textContent, "sudo tailscale up --force-reauth --login-server=https://control.example.com");
+    assert.equal(drawer.querySelector(".onboarding-command").textContent, "sudo tailscale up --force-reauth");
+    assert.ok(drawer.querySelector(".onboarding-guidance").textContent.includes("company profile first"));
     await tabs[3].dispatch("click");
     assert.equal(drawer.querySelector(".onboarding-mobile-steps").hidden, false);
     assert.ok(drawer.querySelector(".onboarding-mobile-steps").textContent.includes("Re-authenticate"));
@@ -1982,7 +2006,7 @@ test("member /start shows Key expired badge and Re-authenticate drawer with pre-
     await linuxReauthBtn.dispatch("click");
     let currentDrawer = portal.root.querySelector("dialog");
     assert.equal(currentDrawer.querySelectorAll('[role="tab"]')[2].attributes.get("aria-selected"), "true");
-    assert.equal(currentDrawer.querySelector(".onboarding-command").textContent, "sudo tailscale up --force-reauth --login-server=https://control.example.com");
+    assert.equal(currentDrawer.querySelector(".onboarding-command").textContent, "sudo tailscale up --force-reauth");
 
     const unknownOsReauthBtn = refreshedRows[2].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
     await unknownOsReauthBtn.dispatch("click");
