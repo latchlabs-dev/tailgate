@@ -737,21 +737,20 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	var (
-		policyErr     error
-		policyFetched bool
-	)
+	var policyPrefetch *prefetchedPolicy
 	if s.PolicyMode == "database" {
-		policyFetched = true
+		policyPrefetch = &prefetchedPolicy{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var v struct {
 				Policy string `json:"policy"`
 			}
-			policyErr = a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v)
-			if policyErr == nil {
+			if err := a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v); err == nil {
 				p = v.Policy
+				policyPrefetch.raw = v.Policy
+			} else {
+				policyPrefetch.err = err
 			}
 		}()
 	}
@@ -770,7 +769,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	var workflowData *workflowView
 	if a.workflow != nil {
 		var err error
-		workflowData, err = a.workflowSnapshotFromNodesWithPolicy(r.Context(), approvalNodes, p, policyErr, policyFetched)
+		workflowData, err = a.workflowSnapshotFromNodes(r.Context(), approvalNodes, policyPrefetch)
 		if err != nil {
 			fail(w, 502, err.Error())
 			return

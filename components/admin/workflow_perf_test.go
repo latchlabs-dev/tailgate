@@ -791,3 +791,100 @@ func TestWorkflowOptimizationEdgeCases(t *testing.T) {
 	})
 }
 
+func BenchmarkWorkflowSnapshotInventoryAccess(b *testing.B) {
+	s := newPerfScenario(b, 64)
+	defer s.close()
+
+	invPath := filepath.Join(b.TempDir(), "inventory-512.json")
+	devices := make(map[string][]string, 512)
+	identities := make(map[string]string, 512)
+	labels := make(map[string]string, 16)
+	bindings := make(map[string]inventoryBinding, 64)
+	for i := range 16 {
+		tag := fmt.Sprintf("zone-%d", i)
+		labels[tag] = fmt.Sprintf("Zone %d", i)
+	}
+	for i := range 512 {
+		extID := fmt.Sprintf("ext-device-%03d", i)
+		fp := digest(extID)
+		identities[extID] = fp
+		devices[extID] = []string{fmt.Sprintf("zone-%d", i%16), "managed"}
+		if i < len(s.nodes) {
+			nodeID := s.nodes[i].ID
+			bindings[extID] = inventoryBinding{
+				ExternalFingerprint: fp,
+				Node:                nodeID,
+				Fingerprint:         s.w.state.Receipts[nodeID].Fingerprint,
+			}
+		}
+	}
+	now := time.Now().UTC()
+	invSnap := inventorySnapshot{
+		Version:    1,
+		Generated:  now,
+		Labels:     labels,
+		Identities: identities,
+		Devices:    devices,
+	}
+	rawSnap, err := json.Marshal(invSnap)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := os.WriteFile(invPath, rawSnap, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	s.w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      invPath,
+		MaxAgeSeconds: 3600,
+		Groups:        map[string][]string{"ops": {"subject-1"}},
+		Bindings:      bindings,
+		Rules:         []inventoryAccessRule{{Group: "ops", Tag: "zone-0", Ports: []string{"tcp:443"}}},
+	}
+	s.w.state.InventoryGeneration = now.Format(time.RFC3339Nano)
+	s.w.state.InventoryDigest = digest(invSnap)
+	invGrant := compiledGrant{
+		Src: []string{s.w.state.Receipts["1"].Tag},
+		Dst: []string{s.w.state.Receipts["2"].Tag},
+		IP:  []string{"tcp:443"},
+	}
+	s.w.state.InventoryGrants = []compiledGrant{invGrant}
+	s.w.state.InventoryOrigins = []inventoryAccessRule{{Group: "ops", Tag: "zone-0", Ports: []string{"tcp:443"}}}
+	baseGrants := make([]compiledGrant, len(s.w.state.Plan.Grants))
+	for i := range baseGrants {
+		baseGrants[i] = compiledGrant{Src: []string{"tag:src"}, Dst: []string{"tag:dst"}, IP: []string{"tcp:443"}}
+	}
+	livePolicyRaw, err := json.Marshal(compiledPolicy{
+		TagOwners: map[string][]string{},
+		Grants:    append(baseGrants, invGrant),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	s.w.state.PolicyHash, _ = canonicalPolicy(string(livePolicyRaw))
+	prefetched := &prefetchedPolicy{raw: string(livePolicyRaw)}
+	ctx := context.Background()
+
+	// Warm the inventory file cache once before measuring steady-state polling.
+	if _, err := s.app.workflowSnapshotFromNodes(ctx, s.nodes, prefetched); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("loadCached_512devices", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, _, err := s.w.inventoryAccess.loadCached(time.Now()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("workflowSnapshotFromNodes_prefetched_512devices", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := s.app.workflowSnapshotFromNodes(ctx, s.nodes, prefetched); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+

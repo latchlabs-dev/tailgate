@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -38,6 +40,25 @@ type inventoryAccessConfig struct {
 	Groups        map[string][]string         `json:"groups"`
 	Bindings      map[string]inventoryBinding `json:"bindings"`
 	Rules         []inventoryAccessRule       `json:"rules"`
+
+	cacheMu     sync.RWMutex
+	cache       *cachedInventorySnapshot
+	cacheParses atomic.Int64
+}
+
+type inventoryFileKey struct {
+	path    string
+	dev     uint64
+	ino     uint64
+	size    int64
+	modSec  int64
+	modNsec int64
+}
+
+type cachedInventorySnapshot struct {
+	key      inventoryFileKey
+	snapshot inventorySnapshot
+	digest   string
 }
 
 type inventoryAccessRule struct {
@@ -290,49 +311,94 @@ type inventorySnapshot struct {
 	Devices    map[string][]string `json:"devices"`
 }
 
-func (c *inventoryAccessConfig) loadDetailed(now time.Time) (inventorySnapshot, *inventoryError) {
+func (c *inventoryAccessConfig) loadDetailedCached(now time.Time) (inventorySnapshot, string, *inventoryError) {
 	var data inventorySnapshot
 	f, err := os.OpenFile(c.Snapshot, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return data, &inventoryError{Category: "missing", Message: "Inventory snapshot file is missing"}
+			return data, "", &inventoryError{Category: "missing", Message: "Inventory snapshot file is missing"}
 		}
-		return data, &inventoryError{Category: "missing", Message: "Inventory snapshot file cannot be opened"}
+		return data, "", &inventoryError{Category: "missing", Message: "Inventory snapshot file cannot be opened"}
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return data, &inventoryError{Category: "missing", Message: "Inventory snapshot metadata cannot be read"}
+		return data, "", &inventoryError{Category: "missing", Message: "Inventory snapshot metadata cannot be read"}
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	publisher := ok && c.PublisherUID != nil && stat.Uid == *c.PublisherUID && info.Mode().IsRegular() && info.Mode().Perm()&0027 == 0
 	if !publisher && !trustedWorkloadConfig(info) {
-		return data, &inventoryError{Category: "untrusted", Message: "Inventory snapshot ownership or permissions are untrusted"}
+		return data, "", &inventoryError{Category: "untrusted", Message: "Inventory snapshot ownership or permissions are untrusted"}
+	}
+	var key inventoryFileKey
+	if ok {
+		mod := info.ModTime()
+		key = inventoryFileKey{
+			path:    c.Snapshot,
+			dev:     uint64(stat.Dev),
+			ino:     uint64(stat.Ino),
+			size:    info.Size(),
+			modSec:  mod.Unix(),
+			modNsec: int64(mod.Nanosecond()),
+		}
+		c.cacheMu.RLock()
+		cached := c.cache
+		c.cacheMu.RUnlock()
+		if cached != nil && cached.key == key {
+			if cached.snapshot.Generated.After(now) {
+				return data, "", &inventoryError{Category: "expired", Message: "Inventory snapshot timestamp is in the future"}
+			}
+			if now.Sub(cached.snapshot.Generated) > time.Duration(c.MaxAgeSeconds)*time.Second {
+				return data, "", &inventoryError{Category: "expired", Message: "Inventory snapshot has exceeded its maximum age"}
+			}
+			return cached.snapshot, cached.digest, nil
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxResponse+1))
 	if err != nil || len(raw) > maxResponse || uniqueJSON(raw) != nil {
-		return data, &inventoryError{Category: "invalid", Message: "Inventory snapshot is malformed or exceeds size limit"}
+		return data, "", &inventoryError{Category: "invalid", Message: "Inventory snapshot is malformed or exceeds size limit"}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&data); err != nil || data.Version != 1 || data.Devices == nil {
-		return data, &inventoryError{Category: "invalid", Message: "Inventory snapshot format or version is invalid"}
+		return data, "", &inventoryError{Category: "invalid", Message: "Inventory snapshot format or version is invalid"}
 	}
 	if data.Generated.After(now) {
-		return data, &inventoryError{Category: "expired", Message: "Inventory snapshot timestamp is in the future"}
+		return data, "", &inventoryError{Category: "expired", Message: "Inventory snapshot timestamp is in the future"}
 	}
 	if now.Sub(data.Generated) > time.Duration(c.MaxAgeSeconds)*time.Second {
-		return data, &inventoryError{Category: "expired", Message: "Inventory snapshot has exceeded its maximum age"}
+		return data, "", &inventoryError{Category: "expired", Message: "Inventory snapshot has exceeded its maximum age"}
 	}
-	return data, nil
+	hash := digest(data)
+	c.cacheParses.Add(1)
+	if ok {
+		c.cacheMu.Lock()
+		c.cache = &cachedInventorySnapshot{
+			key:      key,
+			snapshot: data,
+			digest:   hash,
+		}
+		c.cacheMu.Unlock()
+	}
+	return data, hash, nil
+}
+
+func (c *inventoryAccessConfig) loadDetailed(now time.Time) (inventorySnapshot, *inventoryError) {
+	data, _, invErr := c.loadDetailedCached(now)
+	return data, invErr
+}
+
+func (c *inventoryAccessConfig) loadCached(now time.Time) (inventorySnapshot, string, error) {
+	data, hash, invErr := c.loadDetailedCached(now)
+	if invErr != nil {
+		return data, "", errors.New(invErr.Message)
+	}
+	return data, hash, nil
 }
 
 func (c *inventoryAccessConfig) load(now time.Time) (inventorySnapshot, error) {
-	data, invErr := c.loadDetailed(now)
-	if invErr != nil {
-		return data, errors.New(invErr.Message)
-	}
-	return data, nil
+	data, _, err := c.loadCached(now)
+	return data, err
 }
 
 func (w *workflow) inventoryGrantsFor(plan accessPlan, data inventorySnapshot) ([]compiledGrant, []inventoryAccessRule) {
@@ -520,31 +586,32 @@ type inventoryAudience struct {
 	Destinations []string            `json:"destinations"`
 }
 
-func (a *app) inventoryAudience(ctx context.Context) ([]inventoryAudience, bool) {
-	w := a.workflow
-	w.mu.RLock()
-	hasGrants := len(w.state.InventoryGrants) > 0
-	pending := w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
-	w.mu.RUnlock()
-	if !hasGrants {
-		return nil, pending
-	}
-	raw, err := a.currentPolicy(ctx)
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.inventoryAudienceFromPolicy(raw, err)
+type parsedLivePolicy struct {
+	ok   bool
+	hash string
+	live compiledPolicy
 }
 
-// Caller must hold w.mu (RLock or Lock); performs no network or disk I/O.
-func (w *workflow) inventoryAudienceFromPolicy(raw string, err error) ([]inventoryAudience, bool) {
+func parseLivePolicy(raw string) parsedLivePolicy {
+	hash, err := canonicalPolicy(raw)
+	if err != nil {
+		return parsedLivePolicy{}
+	}
+	var live compiledPolicy
+	if json.Unmarshal([]byte(raw), &live) != nil {
+		return parsedLivePolicy{}
+	}
+	return parsedLivePolicy{ok: true, hash: hash, live: live}
+}
+
+// Caller must hold w.mu (RLock or Lock); performs no network, disk, or JSON/hash work.
+func (w *workflow) inventoryAudience(policy parsedLivePolicy) ([]inventoryAudience, bool) {
 	if len(w.state.InventoryGrants) == 0 {
 		return nil, w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
 	}
-	hash, hashErr := canonicalPolicy(raw)
-	var live compiledPolicy
 	effective := w.effectiveBaselinePlan()
 	base := len(effective.Grants) + len(effective.DeviceGrants) + len(effective.Transport)
-	if err != nil || hashErr != nil || hash != w.state.PolicyHash || json.Unmarshal([]byte(raw), &live) != nil || base > len(live.Grants) {
+	if !policy.ok || policy.hash != w.state.PolicyHash || base > len(policy.live.Grants) {
 		return nil, true
 	}
 	includes := func(all, subset []string) bool {
@@ -556,7 +623,7 @@ func (w *workflow) inventoryAudienceFromPolicy(raw string, err error) ([]invento
 		return true
 	}
 	var out []inventoryAudience
-	for _, g := range live.Grants[base:] {
+	for _, g := range policy.live.Grants[base:] {
 		row := inventoryAudience{Rule: inventoryAccessRule{Ports: g.IP}}
 		for i, saved := range w.state.InventoryGrants {
 			if i < len(w.state.InventoryOrigins) && slices.Equal(g.IP, saved.IP) && includes(saved.Src, g.Src) && includes(saved.Dst, g.Dst) {
@@ -693,7 +760,7 @@ func isGuardOrSnapshotError(category string) bool {
 	}
 }
 
-func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySnapshot, snapErr *inventoryError, guardOK bool, guardMod time.Time, guardErr *inventoryError) (
+func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySnapshot, invDigest string, snapErr *inventoryError, guardOK bool, guardMod time.Time, guardErr *inventoryError) (
 	rules []inventoryAccessRule,
 	groups map[string][]string,
 	bindings []inventoryBindingView,
@@ -714,7 +781,10 @@ func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySn
 	effectiveErr := snapErr
 	if effectiveErr == nil {
 		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-		hash := digest(snapshot)
+		hash := invDigest
+		if hash == "" {
+			hash = digest(snapshot)
+		}
 		if snapshot.Generated.Before(prior) {
 			effectiveErr = &inventoryError{Category: "rollback", Message: "Inventory snapshot timestamp rolled back before the accepted generation"}
 		} else if snapshot.Generated.Equal(prior) && hash != w.state.InventoryDigest {
