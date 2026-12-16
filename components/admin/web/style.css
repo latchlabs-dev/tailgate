@@ -1768,6 +1768,36 @@ td.select-col {
   margin-top: 0;
   gap: 14px 16px;
 }
+.expiry-soon-text {
+  color: var(--badge-amber-text);
+  font-weight: 500;
+}
+.drawer-key-expiry-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+.drawer-key-expiry-section h3 {
+  font-size: 14px;
+  font-weight: 620;
+  margin: 0 0 10px;
+  color: #242622;
+}
+.drawer-key-expiry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.drawer-key-expiry-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.drawer-key-expiry-row button {
+  flex-shrink: 0;
+}
 .route-settings {
   margin-top: 22px;
   padding-top: 20px;

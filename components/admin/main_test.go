@@ -735,3 +735,110 @@ func TestDemoModeRouteToggleAndValidation(t *testing.T) {
 		t.Fatalf("demo snapshot routes not updated: %v", exitNode.Routes)
 	}
 }
+
+func TestMachineKeyExpiryToggleAndValidation(t *testing.T) {
+	var upstreamCalls []string
+	u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/api/v1/node/1" {
+			_, _ = io.WriteString(w, `{"node":{"id":"1","givenName":"exit-london","expiry":"2026-12-30T00:00:00Z"}}`)
+			return
+		}
+		if r.Method == "POST" && r.URL.Path == "/api/v1/node/1/expire" {
+			upstreamCalls = append(upstreamCalls, r.URL.Query().Get("expiry"))
+			_, _ = io.WriteString(w, `{}`)
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	defer u.Close()
+
+	ro := testApp(t, u.URL, false)
+	roCookie, roCSRF := authorized(t, ro)
+	if w := call(ro, "POST", "/api/machines/1/expiry", `{"mode":"disable","confirmation":"exit-london"}`, roCookie, roCSRF, ro.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("read-only expiry toggle status %d, want 403", w.Code)
+	}
+
+	rw := testApp(t, u.URL, true)
+	cookie, csrf := authorized(t, rw)
+	for _, tc := range []struct {
+		name   string
+		body   string
+		csrf   string
+		status int
+	}{
+		{"missing mode", `{"confirmation":"exit-london"}`, csrf, 400},
+		{"invalid mode", `{"mode":"extend","confirmation":"exit-london"}`, csrf, 400},
+		{"wrong confirmation", `{"mode":"disable","confirmation":"wrong-name"}`, csrf, 409},
+		{"wrong csrf", `{"mode":"disable","confirmation":"exit-london"}`, "bad-csrf", 403},
+	} {
+		w := call(rw, "POST", "/api/machines/1/expiry", tc.body, cookie, tc.csrf, rw.o.origin, "127.0.0.1:18100")
+		if w.Code != tc.status {
+			t.Fatalf("%s: status %d, want %d", tc.name, w.Code, tc.status)
+		}
+	}
+	if len(upstreamCalls) != 0 {
+		t.Fatalf("invalid requests reached upstream: %v", upstreamCalls)
+	}
+
+	if w := call(rw, "POST", "/api/machines/1/expiry", `{"mode":"disable","confirmation":"exit-london"}`, cookie, csrf, rw.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("disable expiry status %d: %s", w.Code, w.Body.String())
+	}
+	beforeEnable := time.Now().UTC()
+	if w := call(rw, "POST", "/api/machines/1/expiry", `{"mode":"enable","confirmation":"exit-london"}`, cookie, csrf, rw.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("enable expiry status %d: %s", w.Code, w.Body.String())
+	}
+	if len(upstreamCalls) != 2 {
+		t.Fatalf("expected 2 upstream expire calls, got %v", upstreamCalls)
+	}
+	if upstreamCalls[0] != "0001-01-01T00:00:00Z" {
+		t.Fatalf("disable expiry sent %q, want zero timestamp", upstreamCalls[0])
+	}
+	enabledAt, err := time.Parse(time.RFC3339, upstreamCalls[1])
+	if err != nil {
+		t.Fatalf("enable expiry sent non-RFC3339 timestamp %q: %v", upstreamCalls[1], err)
+	}
+	minExpected := beforeEnable.Add(humanReceiptTTL - time.Minute)
+	maxExpected := beforeEnable.Add(humanReceiptTTL + time.Minute)
+	if enabledAt.Before(minExpected) || enabledAt.After(maxExpected) {
+		t.Fatalf("enable expiry timestamp %v outside expected 90d window [%v, %v]", enabledAt, minExpected, maxExpected)
+	}
+}
+
+func TestDemoModeKeyExpiryToggle(t *testing.T) {
+	a, err := newApp(options{listen: "127.0.0.1:18100", origin: "http://127.0.0.1:18100", demo: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := call(a, "POST", "/api/machines/1/expiry", `{"mode":"disable","confirmation":"wrong"}`, "", "local-demo", a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("wrong demo confirmation status %d, want 409", w.Code)
+	}
+	if w := call(a, "POST", "/api/machines/1/expiry", `{"mode":"disable","confirmation":"alice-macbook"}`, "", "local-demo", a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("demo disable expiry status %d: %s", w.Code, w.Body.String())
+	}
+	getNode := func(id string) node {
+		snap := call(a, "GET", "/api/snapshot", "", "", "", "", "127.0.0.1:18100")
+		var parsed snapshot
+		if err := json.Unmarshal(snap.Body.Bytes(), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range parsed.Nodes {
+			if n.ID == id {
+				return n
+			}
+		}
+		t.Fatalf("node %s not found", id)
+		return node{}
+	}
+	if got := getNode("1").Expiry; got != "" {
+		t.Fatalf("expected demo node 1 expiry cleared, got %q", got)
+	}
+	if w := call(a, "POST", "/api/machines/1/expiry", `{"mode":"enable","confirmation":"alice-macbook"}`, "", "local-demo", a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("demo enable expiry status %d: %s", w.Code, w.Body.String())
+	}
+	got := getNode("1").Expiry
+	parsed, err := time.Parse(time.RFC3339, got)
+	if err != nil || time.Until(parsed) < 89*24*time.Hour {
+		t.Fatalf("expected demo node 1 expiry set ~90d out, got %q", got)
+	}
+}
+

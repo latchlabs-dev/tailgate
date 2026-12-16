@@ -3183,3 +3183,115 @@ test("device approval expiry requires confirmation and sends a bounded workflow 
     await action;
   }
 });
+
+test("Machines shows amber Expires in Xd badges and filters via Expiring soon dropdown and qualifiers", async () => {
+  const now = Date.now();
+  const isoInDays = (days) => new Date(now + days * 86400000).toISOString();
+  const snap = {
+    ...privateSnapshot,
+    nodes: [
+      { id: "1", givenName: "soon-laptop", name: "soon-laptop", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: isoInDays(14) },
+      { id: "2", givenName: "urgent-box", name: "urgent-box", ipAddresses: ["100.64.0.3"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: false, os: "Windows", expiry: isoInDays(5) },
+      { id: "3", givenName: "healthy-phone", name: "healthy-phone", ipAddresses: ["100.64.0.4"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "iOS", expiry: isoInDays(60) },
+      { id: "4", givenName: "no-expiry-srv", name: "no-expiry-srv", ipAddresses: ["100.64.0.5"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: "" },
+      { id: "5", givenName: "expired-host", name: "expired-host", ipAddresses: ["100.64.0.6"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: false, os: "Linux", expiry: isoInDays(-2) },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+  const rows = () => h.element("main").querySelectorAll("tbody tr");
+  const rowByName = (name) => rows().find((r) => r.textContent.includes(name));
+
+  assert.match(rowByName("soon-laptop").textContent, /Expires in 14d/);
+  assert.match(rowByName("urgent-box").textContent, /Expires in 5d/);
+  assert.doesNotMatch(rowByName("healthy-phone").textContent, /Expires in/);
+  assert.match(rowByName("no-expiry-srv").textContent, /No expiry/);
+  assert.doesNotMatch(rowByName("no-expiry-srv").textContent, /Expires in/);
+  assert.match(rowByName("expired-host").textContent, /Expired/);
+  assert.doesNotMatch(rowByName("expired-host").textContent, /Expires in/);
+
+  const statusSelect = h.element("main").querySelector("select");
+  assert.ok(statusSelect.querySelectorAll("option").some((o) => o.getAttribute("value") === "expiring-soon" && o.textContent === "Expiring soon"));
+  statusSelect.value = "expiring-soon";
+  await statusSelect.dispatch("change");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["soon-laptop", "urgent-box"]);
+
+  statusSelect.value = "all";
+  await statusSelect.dispatch("change");
+  const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
+  search.value = "status:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["soon-laptop", "urgent-box"]);
+
+  search.value = "property:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["soon-laptop", "urgent-box"]);
+});
+
+test("Machine key expiry toggle works from row menu and device drawer with confirmation and workflow notice", async () => {
+  const now = Date.now();
+  const soonIso = new Date(now + 14 * 86400000).toISOString();
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: workflowFixture,
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+      { id: "2", givenName: "build-01", name: "build-01", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: "" },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+
+  // Row menu shows Disable key expiry… for expiring node and Enable key expiry… for no-expiry node.
+  const menus = h.element("main").querySelectorAll(".menu");
+  assert.ok(menus[0].querySelectorAll("button").some((b) => b.textContent === "Disable key expiry…"));
+  assert.ok(menus[1].querySelectorAll("button").some((b) => b.textContent === "Enable key expiry…"));
+
+  // Open device drawer for alice-macbook and click Disable key expiry…
+  const openAlice = h.element("main").querySelectorAll(".device-link").find((b) => b.textContent === "alice-macbook");
+  await openAlice.dispatch("click");
+  assert.match(h.element("drawer").textContent, /Key expiry/);
+  assert.match(h.element("drawer").textContent, /\(in 14 days\)/);
+
+  const drawerDisableBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Disable key expiry…");
+  assert.ok(drawerDisableBtn);
+  await drawerDisableBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /Tailgate approval expiry and workload pin deadlines still remain enforced/);
+
+  const confirmInput = h.element("modal").querySelector("#device-change");
+  confirmInput.value = "alice-macbook";
+  const submitDisable = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Disable key expiry");
+  const reqPromise = submitDisable.dispatch("click");
+  const req = h.take("/api/machines/1/expiry");
+  assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
+  assert.deepEqual(JSON.parse(req.options.body), { mode: "disable", confirmation: "alice-macbook" });
+  req.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({
+    ...snap,
+    nodes: [
+      { ...snap.nodes[0], expiry: "" },
+      snap.nodes[1],
+    ],
+  });
+  await reqPromise;
+
+  // Re-open alice-macbook and verify Enable key expiry… is now offered.
+  const openAlice2 = h.element("main").querySelectorAll(".device-link").find((b) => b.textContent === "alice-macbook");
+  await openAlice2.dispatch("click");
+  const drawerEnableBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Enable key expiry…");
+  assert.ok(drawerEnableBtn);
+  await drawerEnableBtn.dispatch("click");
+  const confirmInput2 = h.element("modal").querySelector("#device-change");
+  confirmInput2.value = "alice-macbook";
+  const submitEnable = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Enable key expiry");
+  const reqPromise2 = submitEnable.dispatch("click");
+  const req2 = h.take("/api/machines/1/expiry");
+  assert.deepEqual(JSON.parse(req2.options.body), { mode: "enable", confirmation: "alice-macbook" });
+  req2.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply(snap);
+  await reqPromise2;
+});
+

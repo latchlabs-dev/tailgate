@@ -813,19 +813,24 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 		a.machineRoutes(w, r, s, id)
 		return
 	}
-	if action != "rename" && action != "expire" && action != "delete" {
+	if action != "rename" && action != "expire" && action != "expiry" && action != "delete" {
 		fail(w, 404, "Unknown action")
 		return
 	}
 	var in struct {
 		Name         string `json:"name"`
 		Confirmation string `json:"confirmation"`
+		Mode         string `json:"mode"`
 	}
 	if !body(w, r, &in) {
 		return
 	}
 	if action == "rename" && !namePattern.MatchString(in.Name) {
 		fail(w, 400, "Use a lowercase device name with letters, numbers and hyphens (up to 63 characters)")
+		return
+	}
+	if action == "expiry" && in.Mode != "disable" && in.Mode != "enable" {
+		fail(w, 400, "Use mode \"disable\" or \"enable\"")
 		return
 	}
 	var n node
@@ -860,6 +865,12 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 		case "expire":
 			a.demo.Nodes[index].Online = false
 			a.demo.Nodes[index].Expiry = time.Now().UTC().Format(time.RFC3339)
+		case "expiry":
+			if in.Mode == "disable" {
+				a.demo.Nodes[index].Expiry = ""
+			} else {
+				a.demo.Nodes[index].Expiry = time.Now().UTC().Add(humanReceiptTTL).Format(time.RFC3339)
+			}
 		case "delete":
 			a.demo.Nodes = append(a.demo.Nodes[:index], a.demo.Nodes[index+1:]...)
 		}
@@ -884,7 +895,7 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 		}
 		// Confirm the current device name before withdrawing access. Grants must
 		// be removed and read back before any managed expiry or deletion.
-		if a.workflow != nil && action != "rename" {
+		if a.workflow != nil && (action == "expire" || action == "delete") {
 			if !a.o.accessWrites {
 				fail(w, 403, "Access changes are disabled")
 				return
@@ -901,6 +912,12 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 			path += "/rename/" + url.PathEscape(in.Name)
 		case "expire":
 			path += "/expire"
+		case "expiry":
+			expiry := "0001-01-01T00:00:00Z"
+			if in.Mode == "enable" {
+				expiry = time.Now().UTC().Add(humanReceiptTTL).Format(time.RFC3339)
+			}
+			path += "/expire?expiry=" + url.QueryEscape(expiry)
 		case "delete":
 			method = "DELETE"
 		}
@@ -915,6 +932,13 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 		"expire": "device-expired",
 		"delete": "device-deleted",
 	}[action]
+	if action == "expiry" {
+		if in.Mode == "disable" {
+			auditAction = "device-expiry-disabled"
+		} else {
+			auditAction = "device-expiry-enabled"
+		}
+	}
 	entry := deviceAudit{
 		At:       time.Now().UTC().Format(time.RFC3339),
 		Actor:    actorLabel,
@@ -1330,7 +1354,14 @@ func demoData() snapshot {
 	for i := range nodes {
 		nodes[i].CreatedAt = alice.CreatedAt
 		if len(nodes[i].Tags) == 0 {
-			nodes[i].Expiry = now.Add(60 * 24 * time.Hour).Format(time.RFC3339)
+			switch nodes[i].ID {
+			case "1":
+				nodes[i].Expiry = now.Add(14 * 24 * time.Hour).Format(time.RFC3339)
+			case "3":
+				nodes[i].Expiry = now.Add(6 * 24 * time.Hour).Format(time.RFC3339)
+			default:
+				nodes[i].Expiry = now.Add(60 * 24 * time.Hour).Format(time.RFC3339)
+			}
 		}
 	}
 	return snapshot{Demo: true, Writes: true, ConfigAvailable: true, Nodes: nodes, Users: []user{alice, bob}, Policy: "{\n  \"grants\": []\n}\n", Settings: settings{ControlURL: "https://control.example.com", DeviceDomain: "mesh.example.com", MagicDNS: true, PolicyMode: "file", OwnRelaysOnly: true, Records: []record{{Name: "dashboard.apps.example.com", Type: "A", Value: "100.64.0.10"}}}}

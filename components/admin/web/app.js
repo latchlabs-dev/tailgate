@@ -183,6 +183,16 @@ const deviceName = (n) => n.givenName || n.name || "Unnamed device";
 const devicePlatform = (n) => [n.model, [n.os, n.osVersion].filter(Boolean).join(" ")].filter(Boolean).join(" · ") || "Device details not reported";
 const noExpiry = (n) => !n.expiry || n.expiry.startsWith("0001-");
 const expired = (n) => !noExpiry(n) && new Date(n.expiry) < new Date();
+const expiryDaysRemaining = (n) => {
+  if (noExpiry(n)) return null;
+  const ts = Date.parse(n.expiry);
+  if (!Number.isFinite(ts)) return null;
+  return Math.ceil((ts - Date.now()) / 86400000);
+};
+const expiringSoon = (n) => {
+  const days = expiryDaysRemaining(n);
+  return days !== null && days > 0 && days <= 30;
+};
 const isDefaultRoute = (r) => r === "0.0.0.0/0" || r === "::/0";
 const approvedRoutes = (n) => n.approvedRoutes || [];
 const availableRoutes = (n) => n.availableRoutes || [];
@@ -610,6 +620,12 @@ function matchesMachineQualifier(n, { key, value }, approval, isExpired = expire
       )
         return !n.online;
       if (value === "expired") return isExpired;
+      if (
+        value === "expiring-soon" ||
+        value === "expiringsoon" ||
+        value === "expiring"
+      )
+        return !isExpired && expiringSoon(n);
       return false;
     case "property": {
       const prop = value.replace(/\s+/g, "-");
@@ -629,6 +645,12 @@ function matchesMachineQualifier(n, { key, value }, approval, isExpired = expire
       )
         return noExpiry(n);
       if (prop === "expired") return isExpired;
+      if (
+        prop === "expiring-soon" ||
+        prop === "expiringsoon" ||
+        prop === "expiring"
+      )
+        return !isExpired && expiringSoon(n);
       if (prop === "tagged" || prop === "tag")
         return (n.tags || []).length > 0;
       return false;
@@ -775,7 +797,11 @@ function badges(n, approvalById, isExpired = expired(n)) {
       ),
     );
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
-  if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
+  else if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
+  else if (expiringSoon(n)) {
+    const days = expiryDaysRemaining(n);
+    values.push(el("span", { class: "badge amber" }, `Expires in ${days}d`));
+  }
   if (hasPendingRoutes(n))
     values.push(el("span", { class: "badge amber" }, "Pending routes"));
   return values.length ? el("div", { class: "badges" }, values) : null;
@@ -1103,8 +1129,13 @@ function actions(n) {
     );
   }
   if (data.writes) {
+    const expiryTitle = noExpiry(n)
+      ? "Enable key expiry…"
+      : "Disable key expiry…";
+    const expiryAction = noExpiry(n) ? "enable-expiry" : "disable-expiry";
     for (const [title, action] of [
       ["Rename…", "rename"],
+      [expiryTitle, expiryAction],
       ["Expire access…", "expire"],
       ["Remove…", "delete"],
     ])
@@ -1205,6 +1236,20 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
         ]
       : []),
   ];
+  const expiryDays = expiryDaysRemaining(n);
+  const keyExpiresValue = noExpiry(n)
+    ? "No expiry"
+    : !expired(n) && expiryDays !== null && expiryDays <= 30
+      ? [
+          humanDate(n.expiry),
+          " ",
+          el(
+            "span",
+            { class: "expiry-soon-text" },
+            `(in ${expiryDays} ${expiryDays === 1 ? "day" : "days"})`,
+          ),
+        ]
+      : humanDate(n.expiry);
   const detailRows = [
     ["Reported hostname", n.name || "Not reported"],
     ["Model", n.model || "Not reported"],
@@ -1214,7 +1259,7 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     ["Client version", n.version || "Not reported"],
     ["Created", humanDate(n.createdAt)],
     ["Last seen", n.online ? "Connected" : humanDate(n.lastSeen)],
-    ["Key expires", noExpiry(n) ? "No expiry" : humanDate(n.expiry)],
+    ["Key expires", keyExpiresValue],
   ];
   if (receipt?.approval_expiry) {
     detailRows.push(["Approval expires", receipt.expiry_disabled
@@ -1422,6 +1467,35 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     );
   }
 
+  const keyExpirySection = data.writes
+    ? el(
+        "section",
+        { class: "drawer-key-expiry-section" },
+        el("h3", {}, "Key expiry"),
+        el(
+          "div",
+          { class: "drawer-key-expiry-row" },
+          el(
+            "p",
+            { class: "drawer-key-expiry-desc" },
+            noExpiry(n)
+              ? "Key expiry is disabled. Re-enable 90-day key expiry to require periodic re-authentication."
+              : "Exempt servers, exit nodes, or routers from 90-day key expiry.",
+          ),
+          button(
+            noExpiry(n) ? "Enable key expiry…" : "Disable key expiry…",
+            "secondary",
+            (e) =>
+              changeDevice(
+                n,
+                noExpiry(n) ? "enable-expiry" : "disable-expiry",
+                e?.currentTarget || e?.target,
+              ),
+          ),
+        ),
+      )
+    : null;
+
   openDrawer(
     [
       closeButton("Close device details", () => closeDrawer()),
@@ -1441,6 +1515,7 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       primaryDl,
       routeSection,
       el("section", { class: "drawer-details-section" }, el("h3", {}, "Device details"), detailDl),
+      keyExpirySection,
       copyRow,
       workflow?.writes && receipt?.can_toggle_expiry
         ? button(receipt.expiry_disabled ? "Enable approval expiry…" : "Disable approval expiry…",
@@ -1472,36 +1547,56 @@ function changeDevice(n, action, returnFocusTarget) {
       value: action === "rename" ? name : "",
     }),
     error = el("div", { class: "login-error", role: "alert" }),
+    isExpiryToggle = action === "disable-expiry" || action === "enable-expiry",
     title = {
       rename: "Rename device",
       expire: "Expire device access",
+      "disable-expiry": "Disable key expiry",
+      "enable-expiry": "Enable key expiry",
       delete: "Remove device",
     }[action];
   const explanation = {
     rename:
       "Use a short, descriptive name. This also changes its private DNS name.",
     expire: "The device will need to authenticate again to regain access.",
+    "disable-expiry": data.workflow
+      ? "This device's Headscale node key will not expire automatically. Tailgate approval expiry and workload pin deadlines still remain enforced."
+      : "This device's Headscale node key will not expire automatically.",
+    "enable-expiry":
+      "This device's Headscale node key will expire in 90 days and require re-authentication.",
     delete:
       "Remove this device from the network. It must enroll again to reconnect.",
   }[action];
+  const saveLabel = {
+    rename: "Save name",
+    expire: "Expire access",
+    "disable-expiry": "Disable key expiry",
+    "enable-expiry": "Enable key expiry",
+    delete: "Remove device",
+  }[action];
+  const saveVariant =
+    action === "rename" || action === "enable-expiry" ? "primary" : "danger";
   const save = button(
-    action === "rename"
-      ? "Save name"
-      : action === "expire"
-        ? "Expire access"
-        : "Remove device",
-    action === "rename" ? "primary" : "danger",
+    saveLabel,
+    saveVariant,
     async () => {
       const epoch = authEpoch;
       save.disabled = true;
       error.textContent = "";
       try {
-        await request(
-          `/api/machines/${n.id}/${action}`,
+        const endpoint = isExpiryToggle
+          ? `/api/machines/${n.id}/expiry`
+          : `/api/machines/${n.id}/${action}`;
+        const payload =
           action === "rename"
             ? { name: input.value }
-            : { confirmation: input.value },
-        );
+            : isExpiryToggle
+              ? {
+                  mode: action === "disable-expiry" ? "disable" : "enable",
+                  confirmation: input.value,
+                }
+              : { confirmation: input.value };
+        await request(endpoint, payload);
         if (epoch !== authEpoch) return;
         closeOverlaysForRefresh();
         await refresh();
@@ -1718,6 +1813,7 @@ function machines() {
     ["all", "All statuses"],
     ["online", "Connected"],
     ["offline", "Not connected"],
+    ["expiring-soon", "Expiring soon"],
     ["expired", "Expired"],
     ["pending-routes", "Pending routes"],
   ])
@@ -1858,6 +1954,7 @@ function machines() {
   let connectedCount = 0;
   const items = data.nodes.map((n) => {
     const isExpired = expired(n);
+    const isExpiringSoon = !isExpired && expiringSoon(n);
     const isOnline = Boolean(n.online);
     const pendingRoutes = hasPendingRoutes(n);
     if (isOnline && !isExpired) connectedCount++;
@@ -1961,6 +2058,7 @@ function machines() {
       lastSeenKey: lastSeenSortKey(n, isExpired),
       online: isOnline,
       expired: isExpired,
+      expiringSoon: isExpiringSoon,
       pendingRoutes,
       approval,
       haystack,
@@ -2056,6 +2154,7 @@ function machines() {
         (filter === "all" ||
           (filter === "online" && item.online && !item.expired) ||
           (filter === "offline" && !item.online) ||
+          (filter === "expiring-soon" && item.expiringSoon) ||
           (filter === "expired" && item.expired) ||
           (filter === "pending-routes" && item.pendingRoutes))
       ) {
