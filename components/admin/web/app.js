@@ -41,6 +41,7 @@ let data = null,
   publicSiteURL = "",
   drawerReturnFocus = null,
   drawerRestoreFocus = true,
+  drawerFooterObserver = null,
   modalReturnFocus = null,
   modalRestoreFocus = true,
   pendingFocusRestore = null,
@@ -957,6 +958,41 @@ function closeOverlaysForRefresh() {
   closeModal({ restoreFocus: false });
   closeDrawer({ restoreFocus: false });
 }
+function clearDrawerFooterSync() {
+  if (drawerFooterObserver) {
+    drawerFooterObserver.disconnect();
+    drawerFooterObserver = null;
+  }
+  drawer.classList?.remove?.("has-footer");
+  drawer.style?.removeProperty?.("--drawer-footer-height");
+}
+function syncDrawerFooter() {
+  if (drawerFooterObserver) {
+    drawerFooterObserver.disconnect();
+    drawerFooterObserver = null;
+  }
+  const footer = drawer.querySelector(".drawer-footer");
+  if (!footer) {
+    drawer.classList?.remove?.("has-footer");
+    drawer.style?.removeProperty?.("--drawer-footer-height");
+    return;
+  }
+  drawer.classList?.add?.("has-footer");
+  const updateFooterHeight = () => {
+    const height = footer.getBoundingClientRect?.().height;
+    if (typeof height === "number" && height > 0) {
+      drawer.style?.setProperty?.(
+        "--drawer-footer-height",
+        `${Math.ceil(height)}px`,
+      );
+    }
+  };
+  updateFooterHeight();
+  if (typeof ResizeObserver === "function") {
+    drawerFooterObserver = new ResizeObserver(updateFooterHeight);
+    drawerFooterObserver.observe(footer);
+  }
+}
 function openDrawer(nodes, returnFocusTarget) {
   if (returnFocusTarget) drawerReturnFocus = captureFocusTarget(returnFocusTarget);
   else if (!drawer.open) drawerReturnFocus = captureFocusTarget();
@@ -965,6 +1001,7 @@ function openDrawer(nodes, returnFocusTarget) {
     ...nodes.filter((node) => node !== null && node !== undefined),
   );
   if (!drawer.open) drawer.showModal();
+  syncDrawerFooter();
   drawer.querySelector(".close")?.focus();
 }
 function closeDrawer({ restoreFocus = true } = {}) {
@@ -3749,6 +3786,7 @@ function trapTabInDialog(dialogEl) {
   });
 }
 drawer.addEventListener("close", () => {
+  clearDrawerFooterSync();
   const target = drawerRestoreFocus ? drawerReturnFocus : null;
   drawerReturnFocus = null;
   drawerRestoreFocus = true;
