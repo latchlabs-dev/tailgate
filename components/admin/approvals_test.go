@@ -794,8 +794,8 @@ func TestRouteApprovalWorkflowGateAndAudit(t *testing.T) {
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 || !strings.Contains(w.Body.String(), "Access changes are disabled") {
 		t.Fatalf("route approval without accessWrites: status %d body %s", w.Code, w.Body.String())
 	}
-	if len(f.mutations) != 0 || len(f.a.deviceAudit.entries()) != 0 {
-		t.Fatalf("blocked route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.deviceAudit.entries())
+	if len(f.mutations) != 0 || len(f.a.workflow.state.Audit) != 0 {
+		t.Fatalf("blocked route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.workflow.state.Audit)
 	}
 
 	// Enabling accessWrites still refuses unapproved devices, lockdown, and
@@ -817,50 +817,37 @@ func TestRouteApprovalWorkflowGateAndAudit(t *testing.T) {
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 || !strings.Contains(w.Body.String(), "pinned workload") {
 		t.Fatalf("exit route for unpinned device: status %d body %s", w.Code, w.Body.String())
 	}
-	if len(f.mutations) != 0 || len(f.a.deviceAudit.entries()) != 0 {
-		t.Fatalf("refused route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.deviceAudit.entries())
+	if len(f.mutations) != 0 || len(f.a.workflow.state.Audit) != 0 {
+		t.Fatalf("refused route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.workflow.state.Audit)
 	}
-	auditPath := privateFilename(t, "device-audit.json")
-	devAudit, err := loadDeviceAuditService(auditPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(devAudit.close)
-	f.a.deviceAudit = devAudit
-
 	f.a.workflow.mu.Lock()
 	f.a.workflow.workloads = map[string]workloadPin{"1": {ID: "1"}}
 	f.a.workflow.mu.Unlock()
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
 		t.Fatalf("route approval with accessWrites: status %d body %s", w.Code, w.Body.String())
 	}
-	entries := f.a.deviceAudit.entries()
-	if len(entries) != 1 {
-		t.Fatalf("expected 1 device audit entry, got %d", len(entries))
+	if len(f.a.workflow.state.Audit) != 1 {
+		t.Fatalf("expected 1 audit entry, got %d", len(f.a.workflow.state.Audit))
 	}
-	entry := entries[0]
-	if entry.Actor != "token-administrator" || entry.Action != "device-routes-updated" || entry.DeviceID != "1" || entry.Device != "device-1" || strings.Join(entry.AddedRoutes, ",") != "0.0.0.0/0,10.20.0.0/16,::/0" || len(entry.RemovedRoutes) != 0 {
-		t.Fatalf("unexpected device route audit entry: %+v", entry)
+	entry := f.a.workflow.state.Audit[0]
+	if entry.Actor != "private operator" || entry.Action != "updated routes for device 1: none -> 0.0.0.0/0,::/0,10.20.0.0/16" {
+		t.Fatalf("unexpected audit entry: %+v", entry)
 	}
-	if len(f.a.workflow.state.Audit) != 0 {
-		t.Fatalf("route approval should not write freeform entries to workflow audit: %+v", f.a.workflow.state.Audit)
-	}
-	var persisted deviceAuditState
-	raw, err := os.ReadFile(auditPath)
+	var persisted workflowState
+	raw, err := os.ReadFile(f.ledgerPath)
 	if err != nil || json.Unmarshal(raw, &persisted) != nil {
-		t.Fatalf("failed to read persisted device audit: %v", err)
+		t.Fatalf("failed to read persisted ledger: %v", err)
 	}
-	if len(persisted.Audit) != 1 || persisted.Audit[0].Action != "device-routes-updated" {
-		t.Fatalf("device route audit entry not persisted durably: %+v", persisted.Audit)
+	if len(persisted.Audit) != 1 || persisted.Audit[0].Action != entry.Action {
+		t.Fatalf("audit entry not persisted durably: %+v", persisted.Audit)
 	}
 
-	// Clearing routes records removed CIDRs in device audit.
+	// Clearing routes records a clear audit entry.
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":[]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
 		t.Fatalf("clear routes with accessWrites: status %d body %s", w.Code, w.Body.String())
 	}
-	entries = f.a.deviceAudit.entries()
-	if len(entries) != 2 || entries[1].Action != "device-routes-updated" || len(entries[1].AddedRoutes) != 0 || strings.Join(entries[1].RemovedRoutes, ",") != "0.0.0.0/0,10.20.0.0/16,::/0" {
-		t.Fatalf("unexpected clear routes device audit: %+v", entries)
+	if len(f.a.workflow.state.Audit) != 2 || f.a.workflow.state.Audit[1].Action != "cleared routes for device 1 (was 0.0.0.0/0,::/0,10.20.0.0/16)" {
+		t.Fatalf("unexpected clear routes audit: %+v", f.a.workflow.state.Audit)
 	}
 }
 
@@ -872,17 +859,9 @@ func TestRouteApprovalSucceedsWhenAuditWriteFails(t *testing.T) {
 	f.a.o.writes = true
 	f.a.o.accessWrites = true
 
-	auditPath := privateFilename(t, "device-audit.json")
-	devAudit, err := loadDeviceAuditService(auditPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(devAudit.close)
-	// Point the device audit store at a missing directory so the post-mutation audit write fails.
-	devAudit.store.path = filepath.Join(t.TempDir(), "missing", "device-audit.json")
-	f.a.deviceAudit = devAudit
-
 	f.a.workflow.state.Plan.Devices = []string{"1"}
+	// Point the workflow store at a missing directory so the post-mutation audit write fails.
+	f.a.workflow.store.path = filepath.Join(t.TempDir(), "missing", "ledger.json")
 
 	w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
 	if w.Code != 200 {
@@ -894,8 +873,8 @@ func TestRouteApprovalSucceedsWhenAuditWriteFails(t *testing.T) {
 	if len(mutations) != 1 || mutations[0] != "routes:1" {
 		t.Fatalf("expected upstream approve_routes mutation, got %v", mutations)
 	}
-	if len(f.a.deviceAudit.entries()) != 0 {
-		t.Fatalf("failed audit write should not leave unpersisted entry in memory: %+v", f.a.deviceAudit.entries())
+	if len(f.a.workflow.state.Audit) != 0 {
+		t.Fatalf("failed audit write should not leave unpersisted entry in memory: %+v", f.a.workflow.state.Audit)
 	}
 }
 
