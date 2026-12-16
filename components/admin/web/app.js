@@ -802,6 +802,81 @@ function badges(n, approvalById, isExpired = expired(n)) {
     values.push(el("span", { class: "badge amber" }, "Pending routes"));
   return values.length ? el("div", { class: "badges" }, values) : null;
 }
+function duplicateHostnamePill(wf) {
+  const ids = wf?.duplicate_hostname_ids;
+  if (!ids || !ids.length) return null;
+  const others = ids.map((id) => "#" + id).join(", ");
+  return el(
+    "span",
+    {
+      class: "pill amber diag-pill",
+      title: `Other devices share this hostname: ${others}`,
+    },
+    `Duplicate hostname (${others})`,
+  );
+}
+function staleDevicePill(wf) {
+  if (!wf?.stale) return null;
+  const days = wf.stale_days ? `${wf.stale_days}d` : ">30d";
+  return el(
+    "span",
+    {
+      class: "pill muted diag-pill",
+      title: "Offline for more than 30 days",
+    },
+    `Stale (${days} offline)`,
+  );
+}
+function diagnosticPillsRow(wf) {
+  const dup = duplicateHostnamePill(wf);
+  const stale = staleDevicePill(wf);
+  if (!dup && !stale) return null;
+  return el("div", { class: "diag-pills" }, dup, stale);
+}
+function readinessRow(wf, { compact = false } = {}) {
+  const r = wf?.readiness;
+  if (!r) return null;
+  const grants = Number(r.grant_count || 0);
+  const isReady = Boolean(r.enrolled && r.approved && r.active_tag && grants > 0);
+  const gates = [
+    { label: "Enrolled", ok: Boolean(r.enrolled) },
+    { label: "Approved", ok: Boolean(r.approved) },
+    { label: "Active tag", ok: Boolean(r.active_tag) },
+    { label: `${grants} ${grants === 1 ? "grant" : "grants"}`, ok: grants > 0 },
+  ];
+  const gateNodes = [];
+  gates.forEach((gate, i) => {
+    if (i > 0) {
+      gateNodes.push(
+        el("span", { class: "readiness-sep", "aria-hidden": "true" }, "→"),
+      );
+    }
+    gateNodes.push(
+      el(
+        "span",
+        { class: "readiness-gate " + (gate.ok ? "ok" : "missing") },
+        (gate.ok ? "✓ " : "○ ") + gate.label,
+      ),
+    );
+  });
+  return el(
+    "div",
+    {
+      class:
+        "readiness-block" +
+        (compact ? " compact" : "") +
+        (isReady ? " ready" : " not-ready"),
+    },
+    el("div", { class: "readiness-gates" }, gateNodes),
+    (!isReady || !compact) && r.summary
+      ? el(
+          "div",
+          { class: "readiness-summary" + (isReady ? " ready" : "") },
+          r.summary,
+        )
+      : null,
+  );
+}
 function status(n, isExpired = expired(n)) {
   const online = n.online && !isExpired;
   return el(
@@ -1085,6 +1160,49 @@ function changeApprovalExpiry(n, receipt, workflow) {
   );
 }
 
+function transferSharedLogin(device, workflow) {
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const confirm = button("Approve shared login", "primary", () =>
+    workflowAction("transfer-shared", {
+      transfer: { id: device.id, from: device.email, to: device.transfer_to },
+      revision: workflow.revision, inventory: workflow.inventory,
+    }, { errorEl: error, submitBtn: confirm }));
+  showDialog("Transfer shared login for " + device.name + " (#" + device.id + ")?",
+    el("p", {}, "Current owner: " + device.email),
+    el("p", {}, "New verified login: " + device.transfer_to),
+    el("p", {}, "The device will stay shared and inherit no personal permissions. " +
+      (device.approved ? "Existing device rules can resume after verification." :
+        "Access will remain off until an administrator approves device rules.")),
+    error, el("div", { class: "dialog-actions" },
+      button("Cancel", "secondary", () => modal.close()), confirm));
+}
+
+function changeDeviceClass(n, receipt, workflow) {
+  const nextShared = !receipt.exclude_user_grants;
+  const action = nextShared ? "Mark as shared device" : "Mark as personal device";
+  const label = n.name || deviceName(n);
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const confirm = button(action, nextShared ? "primary" : "secondary", () =>
+    workflowAction("device-class", {
+      id: n.id,
+      device_class: nextShared ? "shared" : "personal",
+      exclude_user_grants: nextShared,
+      revision: workflow.revision,
+      inventory: workflow.inventory,
+    }, { errorEl: error, submitBtn: confirm }),
+  );
+  showDialog(action + " for " + label + "?",
+    el("p", {}, nextShared
+      ? "Shared devices do not inherit user-wide service grants, identity-wide SSH pins, or group inventory rules. Only explicit per-device grants will apply."
+      : "Personal devices inherit the owner's user-wide service grants, identity-wide SSH pins, and group inventory rules."),
+    error,
+    el("div", { class: "dialog-actions" },
+      button("Cancel", "secondary", () => modal.close()), confirm),
+  );
+}
+
 function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
   const approval = deviceApproval(n);
   const workflow = data.workflow;
@@ -1123,6 +1241,10 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
   if (receipt?.approval_expiry) {
     detailRows.push(["Approval expires", receipt.expiry_disabled
       ? "Disabled" : humanDate(receipt.approval_expiry)]);
+  }
+  if (receipt?.device_class && receipt.device_class !== "workload") {
+    detailRows.push(["Device class", receipt.exclude_user_grants
+      ? "Shared (no user inheritance)" : "Personal"]);
   }
   const primaryDl = el("dl", { class: "definition drawer-summary-dl" });
   for (const [k, v] of primaryRows) primaryDl.append(el("dt", {}, k), el("dd", {}, v));
@@ -1329,6 +1451,15 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       el("h2", { id: "drawer-title" }, deviceName(n)),
       status(n),
       badges(n),
+      diagnosticPillsRow(receipt),
+      receipt?.readiness
+        ? el(
+            "section",
+            { class: "drawer-readiness-section" },
+            el("h3", {}, "Readiness"),
+            readinessRow(receipt, { compact: false }),
+          )
+        : null,
       primaryDl,
       routeSection,
       el("section", { class: "drawer-details-section" }, el("h3", {}, "Device details"), detailDl),
@@ -1336,6 +1467,13 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       workflow?.writes && receipt?.can_toggle_expiry
         ? button(receipt.expiry_disabled ? "Enable approval expiry…" : "Disable approval expiry…",
             "secondary", () => changeApprovalExpiry(n, receipt, workflow))
+        : null,
+      workflow?.writes && receipt?.transfer_to
+        ? button("Transfer shared login…", "secondary", () => transferSharedLogin(receipt, workflow))
+        : null,
+      workflow?.writes && receipt?.can_set_device_class
+        ? button(receipt.exclude_user_grants ? "Mark as personal device…" : "Mark as shared device…",
+            "secondary", () => changeDeviceClass(n, receipt, workflow))
         : null,
       lifecycleRow,
       routeFooter,
@@ -1746,6 +1884,7 @@ function machines() {
     const pendingRoutes = hasPendingRoutes(n);
     if (isOnline && !isExpired) connectedCount++;
     const approval = deviceApproval(n, approvalById);
+    const wfDevice = approvalById ? approvalById.get(n.id) : null;
     const haystack = machineHaystack(n, approval);
     let cb = null;
     let selectCell = null;
@@ -1788,6 +1927,8 @@ function machines() {
               devicePlatform(n),
             ),
             badges(n, approvalById, isExpired),
+            diagnosticPillsRow(wfDevice),
+            readinessRow(wfDevice, { compact: true }),
             ...(tags[n.id]?.length ? [el("div", {class: "secondary-text"}, tags[n.id].map(tag => labels[tag] || tag).join(" · "))] : []),
           ),
         ),
@@ -2359,6 +2500,25 @@ function sshAccessCard(title, rows, names) {
     el("span", {}, s.active ? "Active" : "Inactive: " + s.reason)));
   return card(title, el("p", {}, "Host-account SSH logins are pinned by administrators outside proposals. A pin activates whenever the plan grants tcp:22 from a team containing its source device to its destination."), ...(lines.length ? lines : [el("p", {}, "No SSH login pins configured.")]));
 }
+function edgeDiffCard(title, diff, names) {
+  const label = id => (names[id] || "device") + " (#" + id + ")";
+  const added = diff?.added_edges || [];
+  const removed = diff?.removed_edges || [];
+  const items = [];
+  for (const e of added) {
+    items.push(el("div", { class: "rule-line edge-diff-line edge-added" },
+      el("span", {}, "+ " + label(e.source_id) + " → " + label(e.destination_id)),
+      el("span", { class: "badge green" }, e.port)));
+  }
+  for (const e of removed) {
+    items.push(el("div", { class: "rule-line edge-diff-line edge-removed" },
+      el("span", {}, "− " + label(e.source_id) + " → " + label(e.destination_id)),
+      el("span", { class: "badge amber" }, e.port)));
+  }
+  return card(title,
+    el("p", { class: "secondary-text" }, `${added.length} added · ${removed.length} removed`),
+    ...(items.length ? items : [el("p", { class: "secondary-text" }, "No device-level connection changes.")]));
+}
 function approvals() {
   const w = data.workflow;
   const section = el("section", {}, heading("Access approvals", "Approve devices, select team members and grant exact services. Revision " + w.revision,
@@ -2550,6 +2710,14 @@ function approvals() {
       : null);
   section.append(card("Devices", deviceHeader, ...w.devices.map(n => el("div", {class: "rule-line" + (n.quarantined ? " device-quarantined" : "")},
     el("span", {}, n.name + " · " + (n.email || "No original owner") + " (#" + n.id + ")"),
+    duplicateHostnamePill(n),
+    staleDevicePill(n),
+    n.approved && n.device_class && n.device_class !== "workload"
+      ? el("span", {
+          class: n.exclude_user_grants ? "pill amber" : "pill",
+          title: n.exclude_user_grants ? "Shared device: excluded from user-wide grants, identity SSH pins, and group inventory rules" : "Personal device: inherits user-wide grants",
+        }, n.exclude_user_grants ? "Shared (no user inheritance)" : "Personal")
+      : null,
     n.quarantined
       ? el("span", {class: "quarantine-status"},
           el("span", {class: "pill amber", title: n.quarantine_reason || n.reason || "Device quarantined"}, "Quarantined"),
@@ -2557,6 +2725,12 @@ function approvals() {
             ? el("span", {class: "quarantine-reason"}, n.quarantine_reason || n.reason)
             : null)
       : el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
+    n.transfer_to && w.writes
+      ? button("Transfer shared login…", "secondary", () => transferSharedLogin(n, w))
+      : null,
+    n.can_set_device_class && w.writes
+      ? button(n.exclude_user_grants ? "Set personal" : "Set shared", "secondary", () => changeDeviceClass(n, n, w), { "data-focus-key": `approval-device-class:${n.id}` })
+      : null,
     n.approved && w.writes ? button("Revoke access", "secondary", () => {
       const error = el("div", {class: "modal-error", role: "alert"});
       error.hidden = true;
@@ -2566,10 +2740,12 @@ function approvals() {
         el("p", {}, "Remove this device from every source team and destination grant. Its protected tag and original identity receipt are retained. Delete and re-enroll to restore personal-device ownership."),
         error,
         el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), confirm));
-    }, { "data-focus-key": `approval-device-revoke:${n.id}` }) : null))));
+    }, { "data-focus-key": `approval-device-revoke:${n.id}` }) : null,
+    readinessRow(n, { compact: true })))));
   const deviceNames = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
   section.append(card("Pending proposals", ...(w.proposals || []).filter(p => p.status === "pending").map(p => el("div", {class:"card"},
     el("p", {}, p.comment || "Access change"), el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
+    edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
     el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
     sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
     w.writes && !w.blocked ? button("Review and approve", "primary", () => {
@@ -2579,6 +2755,7 @@ function approvals() {
         workflowAction("approve", {id: p.id}, {errorEl: error, submitBtn: approve}));
       showDialog("Approve complete access plan",
         el("p", {}, "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."),
+        edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
         el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
         sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
         error,
@@ -2619,6 +2796,8 @@ function editService(existing) {
   const destination = el("select", {}, ...w.devices.filter(n => n.approved && n.eligible).map(n => el("option", {value:n.id}, n.name)));
   const protocol = el("select", {}, el("option", {value:"tcp"}, "TCP"), el("option", {value:"udp"}, "UDP"));
   const port = el("input", {type:"number", min:1, max:65535, value:existing?.port.split(":")[1] || "443"});
+  const privileged = el("input", {type:"checkbox", id:"service-privileged"});
+  privileged.checked = !!existing?.privileged;
   if (existing) {destination.value=existing.destination_id; protocol.value=existing.port.split(":")[0]; destination.disabled=true; protocol.disabled=true; port.disabled=true;}
   const error = el("div", {class:"modal-error", role:"alert"});
   error.hidden = true;
@@ -2626,15 +2805,16 @@ function editService(existing) {
     const current = data.workflow || w;
     return workflowAction(
       "service-save",
-      {revision:current.revision, inventory:current.inventory, service:{name:name.value, destination_id:destination.value, port:protocol.value+":"+port.value}},
+      {revision:current.revision, inventory:current.inventory, service:{name:name.value, destination_id:destination.value, port:protocol.value+":"+port.value, privileged:privileged.checked}},
       {errorEl:error, submitBtn:save},
     );
   });
-  showDialog(existing ? "Name service" : "Add service", el("p", {}, "Choose an approved destination and one port. Saving a service does not grant access."),
+  showDialog(existing ? "Edit service" : "Add service", el("p", {}, "Choose an approved destination and one port. Saving a service does not grant access."),
     labeledField("service-name", "Name", name),
     labeledField("service-destination", "Destination", destination),
     labeledField("service-protocol", "Protocol", protocol),
     labeledField("service-port", "Port", port),
+    el("label", {class:"checkbox-field"}, privileged, el("span", {}, "Privileged (device-only) — require explicit per-device grants and disallow user-wide access")),
     error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), save));
 }
@@ -2674,10 +2854,12 @@ function manageService(service) {
       reviewError.hidden = true;
       const cancelProposal = button("Cancel proposal", "secondary", () => workflowAction("reject", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:cancelProposal}));
       const applyAccess = button("Apply access", "primary", () => workflowAction("approve", {id:result.proposal_id}, {errorEl:reviewError, submitBtn:applyAccess}));
+      const reviewNames = Object.fromEntries(((data.workflow || w).devices || []).map(n => [n.id, n.name]));
       showDialog("Review service access", el("h3", {}, service.name), el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
         el("h4", {}, "Grant access"), ...added.map(id => el("p", {}, label(id))), !added.length ? el("p", {}, "No additions") : null,
         el("h4", {}, "Remove direct access"), ...removed.map(id => el("p", {}, label(id))), !removed.length ? el("p", {}, "No removals") : null,
-        ...inheritanceDetails(service), el("p", {}, "Changes apply to these users’ approved devices after confirmation."),
+        edgeDiffCard("Exact device connection changes", { added_edges: result.added_edges || [], removed_edges: result.removed_edges || [] }, reviewNames),
+        ...inheritanceDetails(service), el("p", {}, "Changes apply to these users’ approved personal devices after confirmation."),
         reviewError,
         el("div", {class:"dialog-actions"}, cancelProposal, applyAccess));
     } catch(e) {if(epoch === authEpoch && !(e instanceof StaleRequest)) {error.textContent=e.message; review.disabled=false;}}
@@ -2700,11 +2882,19 @@ function services() {
   for (const service of catalog) {
     const recipients = [...new Set([...serviceRecipients(service), ...inheritedRules(service).flatMap(row => row.users)])], destination = w.devices.find(n => n.id === service.destination_id);
     const people = permissionUsers().filter(u => recipients.includes(u.id));
-    grid.append(card(service.name, el("p", {class:"service-endpoint"}, serviceDevice(service.destination_id)), el("span", {class:"badge blue"}, service.port.toUpperCase().replace(":", " ")),
-      el("h3", {}, w.inherited_unverified ? "Effective group access could not be verified" : `${recipients.length} ${recipients.length === 1 ? "person has" : "people have"} access`),
-      el("div", {class:"service-people"}, ...people.map(u => el("div", {class:"service-person"}, personButton(u, `service-person:${service.destination_id}:${service.port}:${u.id || u.email || personName(u)}`), el("small", {}, u.email)))),
-      ...inheritanceDetails(service), !recipients.length && !w.inherited_unverified ? el("p", {class:"secondary-text"}, "No user permissions assigned.") : null,
-      w.writes && !w.blocked && destination?.eligible && destination.approved ? el("div", {class:"dialog-actions"}, button("Rename", "secondary", () => editService(service), { "data-focus-key": `service-rename:${service.destination_id}:${service.port}` }), button("Manage access", "primary", () => manageService(service), { "data-focus-key": `service-manage:${service.destination_id}:${service.port}` })) : el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable.")));
+    grid.append(card(service.name, el("p", {class:"service-endpoint"}, serviceDevice(service.destination_id)),
+      el("div", {class:"badges"},
+        el("span", {class:"badge blue"}, service.port.toUpperCase().replace(":", " ")),
+        service.privileged ? el("span", {class:"badge amber"}, "Privileged (device-only)") : null),
+      el("h3", {}, service.privileged ? "Device-pinned access only" : (w.inherited_unverified ? "Effective group access could not be verified" : `${recipients.length} ${recipients.length === 1 ? "person has" : "people have"} access`)),
+      !service.privileged ? el("div", {class:"service-people"}, ...people.map(u => el("div", {class:"service-person"}, personButton(u, `service-person:${service.destination_id}:${service.port}:${u.id || u.email || personName(u)}`), el("small", {}, u.email)))) : null,
+      ...inheritanceDetails(service), !service.privileged && !recipients.length && !w.inherited_unverified ? el("p", {class:"secondary-text"}, "No user permissions assigned.") : null,
+      service.privileged ? el("p", {class:"secondary-text"}, "User-wide grants are disabled for privileged services. Assign explicit per-device grants in Access approvals.") : null,
+      w.writes && !w.blocked && destination?.eligible && destination.approved
+        ? el("div", {class:"dialog-actions"},
+            button("Edit", "secondary", () => editService(service), { "data-focus-key": `service-rename:${service.destination_id}:${service.port}` }),
+            !service.privileged ? button("Manage access", "primary", () => manageService(service), { "data-focus-key": `service-manage:${service.destination_id}:${service.port}` }) : null)
+        : el("p", {class:"secondary-text"}, !destination?.approved ? "Destination is not currently approved." : "Access changes are unavailable.")));
   }
   section.append(grid); return section;
 }

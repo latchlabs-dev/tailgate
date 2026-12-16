@@ -89,7 +89,7 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 			if request.Status == "revoked" {
 				entry.Users = slices.DeleteFunc(entry.Users, func(value string) bool { return value == uid })
 			}
-			if action == "company-approved" && request.AutoAccess != nil && entry.Destination == request.AutoAccess.DestinationID && entry.Port == request.AutoAccess.Port && !slices.Contains(entry.Users, uid) {
+			if action == "company-approved" && request.AutoAccess != nil && entry.Destination == request.AutoAccess.DestinationID && entry.Port == request.AutoAccess.Port && !isPrivilegedService(next.Services, entry.Destination, entry.Port) && !slices.Contains(entry.Users, uid) {
 				entry.Users = append(entry.Users, uid)
 			}
 		}
@@ -588,6 +588,11 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 		}) {
 			w.mu.Unlock()
 			fail(out, 409, "Select a service from the approved service catalog")
+			return
+		}
+		if in.AutoAccess != nil && isPrivilegedService(w.state.Services, in.AutoAccess.DestinationID, in.AutoAccess.Port) {
+			w.mu.Unlock()
+			fail(out, 409, "Privileged services require explicit per-device grants and cannot be assigned via company auto-access")
 			return
 		}
 		next[i].Status, next[i].Note = in.Decision, in.Note

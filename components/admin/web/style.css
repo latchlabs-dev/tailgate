@@ -710,6 +710,76 @@ tbody tr:hover {
   background: #fffbeb;
   border-color: #fde68a;
 }
+.diag-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+.diag-pill {
+  font-size: 10px;
+  padding: 2px 7px;
+}
+.readiness-block {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.readiness-gates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.readiness-gate {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 4px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+.readiness-gate.ok {
+  color: #265638;
+  background: #edf5ef;
+  border: 1px solid #cfe3d5;
+}
+.readiness-gate.missing {
+  color: #555c50;
+  background: #f3f4f2;
+  border: 1px solid #dfe2dc;
+}
+.readiness-sep {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.readiness-summary {
+  font-size: 11px;
+  color: #785216;
+  line-height: 1.4;
+}
+.readiness-summary.ready {
+  color: #265638;
+}
+.drawer-readiness-section {
+  margin: 14px 0;
+  padding: 10px 12px;
+  border-radius: 7px;
+  background: #f7f9f3;
+  border: 1px solid #e5eadd;
+}
+.drawer-readiness-section h3 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted-strong);
+}
+.rule-line .readiness-block {
+  flex: 1 0 100%;
+  margin-top: 4px;
+}
 .definition {
   display: grid;
   grid-template-columns: 150px 1fr;
@@ -1836,4 +1906,32 @@ td.select-col {
 }
 .drawer-footer .primary {
   margin-top: 0;
+}
+.checkbox-field {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+.checkbox-field input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+.edge-diff-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+.edge-added {
+  border-left: 3px solid var(--green, #16a34a);
+  padding-left: 8px;
+}
+.edge-removed {
+  border-left: 3px solid var(--amber, #d97706);
+  padding-left: 8px;
 }

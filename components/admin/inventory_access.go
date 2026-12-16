@@ -131,7 +131,7 @@ func (w *workflow) inventoryGrantsFor(plan accessPlan, data inventorySnapshot) (
 		var src, dst []string
 		for _, id := range plan.Devices {
 			r := w.state.Receipts[id]
-			if !r.Workload && r.Original.Provider == "oidc" && !expiredAt(r.effectiveExpiry()) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(c.Groups[rule.Group], googleSubject(r.ProviderID)) {
+			if !r.excludesUserGrants() && r.Original.Provider == "oidc" && !expiredAt(r.effectiveExpiry()) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(c.Groups[rule.Group], googleSubject(r.ProviderID)) {
 				src = append(src, r.Tag)
 			}
 		}
@@ -165,7 +165,7 @@ func (w *workflow) activeInventoryGrantsFor(plan accessPlan, grants []compiledGr
 	for _, id := range plan.Devices {
 		r := w.state.Receipts[id]
 		active[r.Tag] = !expiredAt(r.effectiveExpiry())
-		sources[r.Tag] = active[r.Tag] && !r.Workload && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil
+		sources[r.Tag] = active[r.Tag] && !r.excludesUserGrants() && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil
 	}
 	filter := func(tags []string, allowed map[string]bool) []string {
 		var out []string
@@ -293,14 +293,28 @@ type inventoryAudience struct {
 
 func (a *app) inventoryAudience(ctx context.Context) ([]inventoryAudience, bool) {
 	w := a.workflow
+	w.mu.RLock()
+	hasGrants := len(w.state.InventoryGrants) > 0
+	pending := w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
+	w.mu.RUnlock()
+	if !hasGrants {
+		return nil, pending
+	}
+	raw, err := a.currentPolicy(ctx)
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.inventoryAudienceFromPolicy(raw, err)
+}
+
+// Caller must hold w.mu (RLock or Lock); performs no network or disk I/O.
+func (w *workflow) inventoryAudienceFromPolicy(raw string, err error) ([]inventoryAudience, bool) {
 	if len(w.state.InventoryGrants) == 0 {
 		return nil, w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
 	}
-	raw, err := a.currentPolicy(ctx)
 	hash, hashErr := canonicalPolicy(raw)
 	var live compiledPolicy
 	effective := w.effectiveBaselinePlan()
-	base := len(effective.Grants) + len(effective.Transport)
+	base := len(effective.Grants) + len(effective.DeviceGrants) + len(effective.Transport)
 	if err != nil || hashErr != nil || hash != w.state.PolicyHash || json.Unmarshal([]byte(raw), &live) != nil || base > len(live.Grants) {
 		return nil, true
 	}
