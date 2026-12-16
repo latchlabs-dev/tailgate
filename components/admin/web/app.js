@@ -1092,6 +1092,9 @@ function closeActions(details) {
 function canEditRoutes() {
   return Boolean(data?.writes && (!data.workflow || data.workflow.writes));
 }
+function canEditKeyExpiry() {
+  return Boolean(data?.writes && (!data.workflow || data.workflow.writes));
+}
 function actions(n) {
   const summary = el(
     "summary",
@@ -1129,16 +1132,16 @@ function actions(n) {
     );
   }
   if (data.writes) {
-    const expiryTitle = noExpiry(n)
-      ? "Enable key expiry…"
-      : "Disable key expiry…";
-    const expiryAction = noExpiry(n) ? "enable-expiry" : "disable-expiry";
-    for (const [title, action] of [
-      ["Rename…", "rename"],
-      [expiryTitle, expiryAction],
-      ["Expire access…", "expire"],
-      ["Remove…", "delete"],
-    ])
+    const items = [["Rename…", "rename"]];
+    if (canEditKeyExpiry() && !expired(n)) {
+      items.push(
+        noExpiry(n)
+          ? ["Enable key expiry…", "enable-expiry"]
+          : ["Disable key expiry…", "disable-expiry"],
+      );
+    }
+    items.push(["Expire access…", "expire"], ["Remove…", "delete"]);
+    for (const [title, action] of items)
       menu.append(
         button(title, action === "delete" ? "remove" : "", () => {
           details.open = false;
@@ -1467,8 +1470,9 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     );
   }
 
-  const keyExpirySection = data.writes
-    ? el(
+  const keyExpirySection =
+    canEditKeyExpiry() && !expired(n)
+      ? el(
         "section",
         { class: "drawer-key-expiry-section" },
         el("h3", {}, "Key expiry"),

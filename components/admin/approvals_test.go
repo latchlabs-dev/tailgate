@@ -170,6 +170,25 @@ func (f *approvalFixture) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(404)
+	case strings.HasSuffix(r.URL.Path, "/expire") && r.Method == "POST":
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node/"), "/expire")
+		for i, n := range f.nodes {
+			if n.ID == id {
+				q := r.URL.Query()
+				switch {
+				case q.Get("disableExpiry") == "true":
+					f.nodes[i].Expiry = ""
+				case q.Get("expiry") != "":
+					f.nodes[i].Expiry = q.Get("expiry")
+				default:
+					f.nodes[i].Expiry = time.Now().UTC().Add(-time.Second).Format(time.RFC3339)
+				}
+				f.mutations = append(f.mutations, "expire:"+id)
+				respond(w, 200, map[string]any{"node": f.nodes[i]})
+				return
+			}
+		}
+		w.WriteHeader(404)
 	case strings.HasPrefix(r.URL.Path, "/api/v1/node/") && r.Method == "GET":
 		id := strings.TrimPrefix(r.URL.Path, "/api/v1/node/")
 		for _, n := range f.nodes {

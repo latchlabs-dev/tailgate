@@ -798,6 +798,16 @@ var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 var publicSiteDomain = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 var namePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
+func validateKeyExpiryChange(currentExpiry, mode string) string {
+	if expiredAt(currentExpiry) {
+		return "Cannot change key expiry for an expired device; re-authenticate or re-enroll the device instead"
+	}
+	if mode == "enable" && currentExpiry != "" && !strings.HasPrefix(currentExpiry, "0001-") {
+		return "Key expiry is already enabled; re-authenticate the device instead of extending its expiry"
+	}
+	return ""
+}
+
 func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	if !a.o.demo && !a.o.writes {
 		fail(w, 403, "Device changes are disabled")
@@ -815,6 +825,10 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	}
 	if action != "rename" && action != "expire" && action != "expiry" && action != "delete" {
 		fail(w, 404, "Unknown action")
+		return
+	}
+	if !a.o.demo && a.workflow != nil && action == "expiry" && !a.o.accessWrites {
+		fail(w, 403, "Access changes are disabled")
 		return
 	}
 	var in struct {
@@ -866,6 +880,11 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 			a.demo.Nodes[index].Online = false
 			a.demo.Nodes[index].Expiry = time.Now().UTC().Format(time.RFC3339)
 		case "expiry":
+			if msg := validateKeyExpiryChange(n.Expiry, in.Mode); msg != "" {
+				a.mu.Unlock()
+				fail(w, 409, msg)
+				return
+			}
 			if in.Mode == "disable" {
 				a.demo.Nodes[index].Expiry = ""
 			} else {
@@ -893,6 +912,12 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 			fail(w, 409, "Device name confirmation does not match")
 			return
 		}
+		if action == "expiry" {
+			if msg := validateKeyExpiryChange(n.Expiry, in.Mode); msg != "" {
+				fail(w, 409, msg)
+				return
+			}
+		}
 		// Confirm the current device name before withdrawing access. Grants must
 		// be removed and read back before any managed expiry or deletion.
 		if a.workflow != nil && (action == "expire" || action == "delete") {
@@ -913,11 +938,12 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 		case "expire":
 			path += "/expire"
 		case "expiry":
-			expiry := "0001-01-01T00:00:00Z"
-			if in.Mode == "enable" {
-				expiry = time.Now().UTC().Add(humanReceiptTTL).Format(time.RFC3339)
+			if in.Mode == "disable" {
+				path += "/expire?disableExpiry=true"
+			} else {
+				expiry := time.Now().UTC().Add(humanReceiptTTL).Format(time.RFC3339)
+				path += "/expire?expiry=" + url.QueryEscape(expiry)
 			}
-			path += "/expire?expiry=" + url.QueryEscape(expiry)
 		case "delete":
 			method = "DELETE"
 		}

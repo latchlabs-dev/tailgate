@@ -3295,3 +3295,41 @@ test("Machine key expiry toggle works from row menu and device drawer with confi
   await reqPromise2;
 });
 
+test("Machine key expiry toggle is hidden when workflow.writes is false or node is already expired", async () => {
+  const now = Date.now();
+  const soonIso = new Date(now + 14 * 86400000).toISOString();
+  const expiredIso = new Date(now - 2 * 86400000).toISOString();
+
+  // Workflow mode with access writes disabled hides key expiry controls even when device writes=true.
+  const noAccessWritesSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: { ...workflowFixture, writes: false },
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(noAccessWritesSnap)}; location.hash = '#machines'; render();`);
+  const menuButtons = h.element("main").querySelector(".menu").querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(!menuButtons.some((t) => /key expiry/i.test(t)), "row menu hides key expiry when workflow.writes is false");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section when workflow.writes is false");
+  h.element("drawer").close();
+
+  // Expired node hides key expiry controls even when workflow.writes=true.
+  const expiredNodeSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: workflowFixture,
+    nodes: [
+      { id: "1", givenName: "expired-host", name: "expired-host", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: false, os: "Linux", expiry: expiredIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(expiredNodeSnap)}; location.hash = '#machines'; render();`);
+  const expiredMenuButtons = h.element("main").querySelector(".menu").querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(!expiredMenuButtons.some((t) => /key expiry/i.test(t)), "row menu hides key expiry for expired device");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section for expired device");
+});
+
