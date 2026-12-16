@@ -26,6 +26,8 @@ let data = null,
   auditLimit = 25,
   auditResult = null,
   auditReqSeq = 0,
+  preAuthKeysState = { keys: [], loading: false, error: "", loaded: false },
+  preAuthKeysReqSeq = 0,
   lastAppliedHash = "",
   timer,
   pollTimer,
@@ -398,6 +400,8 @@ function clearProtectedState() {
   auditOffset = 0;
   auditResult = null;
   auditReqSeq++;
+  preAuthKeysState = { keys: [], loading: false, error: "", loaded: false };
+  preAuthKeysReqSeq++;
   lastAppliedHash = "";
   pendingFocusRestore = null;
   closeDrawer({ restoreFocus: false });
@@ -1645,6 +1649,13 @@ function addDevice() {
   const platformStatus = liveStatus({ srOnly: true });
   const onboarding = TailgateOnboarding.renderOnboardingPanel({
     controlURL: data.settings.controlURL,
+    includeLinuxServer: true,
+    workflowActive: Boolean(data.workflow),
+    onNavigateSettings: () => {
+      modal.close();
+      location.hash = "#settings";
+      render();
+    },
     onStatus: toast,
     onPlatformChange: (platform, spec) => {
       platformStatus.announce(`${platform} selected. ${spec.guidance}`);
@@ -3039,8 +3050,389 @@ function dns() {
     ),
   );
 }
+function isPreAuthKeyExpired(k) {
+  if (!k?.expiration || k.expiration.startsWith("0001-")) return false;
+  const d = new Date(k.expiration);
+  return !Number.isNaN(d.valueOf()) && d <= new Date();
+}
+function isPreAuthKeyActive(k) {
+  if (isPreAuthKeyExpired(k)) return false;
+  if (!k?.reusable && k?.used) return false;
+  return true;
+}
+function formatKeyExpiry(value) {
+  if (!value || value.startsWith("0001-")) return "Not reported";
+  const d = new Date(value);
+  if (Number.isNaN(d.valueOf())) return "Not reported";
+  const diffMs = d.valueOf() - Date.now();
+  if (diffMs <= 0) {
+    const agoMins = Math.floor(-diffMs / 60000);
+    if (agoMins < 60) return "Expired";
+    if (agoMins < 1440) return `Expired ${Math.floor(agoMins / 60)}h ago`;
+    return `Expired ${Math.floor(agoMins / 1440)}d ago`;
+  }
+  const mins = Math.max(1, Math.round(diffMs / 60000));
+  if (mins < 60) return `In ${mins} min`;
+  const hours = Math.round(mins / 60);
+  if (hours === 1) return "In 1 hour";
+  if (hours < 48) return `In ${hours} hours`;
+  const days = Math.round(hours / 24);
+  return days === 1 ? "In 1 day" : `In ${days} days`;
+}
+function preAuthKeyType(k) {
+  const base = k?.reusable ? "Reusable" : "One-time";
+  return k?.ephemeral ? `${base} · Ephemeral` : base;
+}
+function updatePreAuthKeysMount() {
+  const mount = document.querySelector("#pre-auth-keys-body");
+  if (!mount) return;
+  mount.replaceChildren(renderPreAuthKeysBody());
+}
+async function loadPreAuthKeys({ force = false } = {}) {
+  if (!data) return;
+  if (!force && preAuthKeysState.loading) return;
+  const epoch = authEpoch;
+  const seq = ++preAuthKeysReqSeq;
+  preAuthKeysState = { ...preAuthKeysState, loading: true, error: "" };
+  updatePreAuthKeysMount();
+  try {
+    const result = await request("/api/preauth-keys");
+    if (epoch !== authEpoch || seq !== preAuthKeysReqSeq) return;
+    preAuthKeysState = {
+      keys: Array.isArray(result?.preAuthKeys) ? result.preAuthKeys : [],
+      loading: false,
+      error: "",
+      loaded: true,
+    };
+    updatePreAuthKeysMount();
+  } catch (e) {
+    if (epoch !== authEpoch || seq !== preAuthKeysReqSeq || e instanceof StaleRequest || e?.name === "AbortError") {
+      return;
+    }
+    preAuthKeysState = {
+      ...preAuthKeysState,
+      loading: false,
+      error: e?.message || "Pre-auth keys are unavailable",
+      loaded: false,
+    };
+    updatePreAuthKeysMount();
+  }
+}
+function showGeneratedKeySecret(rawKey, keyMeta) {
+  let secretKey = String(rawKey || "");
+  const controlURL = data?.settings?.controlURL || "https://control.example.com";
+  const commandText = `sudo tailscale up --login-server=${controlURL} --auth-key=${secretKey}`;
+  const commandCode = el("code", { class: "preauth-secret-code" }, commandText);
+  const copyCommandBtn = button("Copy command", "primary", () => {
+    if (!secretKey) return;
+    void TailgateOnboarding.copyText(commandCode.textContent, {
+      targetElement: commandCode,
+      onStatus: toast,
+      label: "Command",
+    });
+  });
+  const copyKeyBtn = button("Copy key", "secondary", () => {
+    if (!secretKey) return;
+    void TailgateOnboarding.copyText(secretKey, {
+      onStatus: toast,
+      label: "Pre-auth key",
+    });
+  });
+  const doneBtn = button("Done", "secondary", () => modal.close());
+  let secretCleared = false;
+  const clearSecret = () => {
+    if (secretCleared) return;
+    secretCleared = true;
+    secretKey = "";
+    commandCode.textContent = "";
+    if (typeof modal.removeEventListener === "function") {
+      modal.removeEventListener("close", clearSecret);
+    }
+    modal.replaceChildren();
+  };
+  showDialog(
+    "Pre-auth key generated",
+    el(
+      "p",
+      { class: "preauth-secret-warning" },
+      "Copy this key now. Raw secrets are shown only once and cannot be retrieved after you close this dialog.",
+    ),
+    keyMeta?.aclTags?.length
+      ? el(
+          "p",
+          { class: "secondary-text" },
+          `Scope: ${keyMeta.aclTags.join(", ")} · ${preAuthKeyType(keyMeta)} · ${formatKeyExpiry(keyMeta.expiration)}`,
+        )
+      : null,
+    el(
+      "div",
+      { class: "preauth-secret-box" },
+      commandCode,
+      el("div", { class: "preauth-secret-actions" }, copyKeyBtn, copyCommandBtn),
+    ),
+    data?.workflow
+      ? el(
+          "p",
+          { class: "preauth-footer-note workflow-active" },
+          "Approval workflow is active: pre-tagged servers also require a workload pin before they can be reviewed and granted access.",
+        )
+      : null,
+    el("div", { class: "dialog-actions" }, doneBtn),
+  );
+  modal.addEventListener("close", clearSecret);
+}
+function openGenerateKeyDialog(returnFocusTarget) {
+  const tagInput = el("input", {
+    type: "text",
+    placeholder: "tag:build",
+    autocomplete: "off",
+    spellcheck: "false",
+    autocapitalize: "none",
+  });
+  const expirySelect = el(
+    "select",
+    {},
+    el("option", { value: "1" }, "1 hour"),
+    el("option", { value: "12" }, "12 hours"),
+    el("option", { value: "24" }, "24 hours"),
+    el("option", { value: "168" }, "7 days"),
+    el("option", { value: "720", selected: "" }, "30 days"),
+    el("option", { value: "2160" }, "90 days"),
+  );
+  expirySelect.value = "720";
+  const reusableInput = el("input", { type: "checkbox", id: "preauth-reusable" });
+  const ephemeralInput = el("input", { type: "checkbox", id: "preauth-ephemeral" });
+  const error = el("p", { class: "error", role: "alert", hidden: "" });
+  const cancel = button("Cancel", "secondary", () => modal.close());
+  const submit = button("Generate key", "primary", async () => {
+    const tag = tagInput.value.trim();
+    if (!tag) {
+      error.textContent = "Enter a tag (for example, tag:build)";
+      error.hidden = false;
+      tagInput.focus();
+      return;
+    }
+    const hours = Number(expirySelect.value || "720");
+    if (!Number.isFinite(hours) || hours < 1 || hours > 2160) {
+      error.textContent = "Choose an expiration between 1 hour and 90 days";
+      error.hidden = false;
+      return;
+    }
+    const epoch = authEpoch;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const expiration = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+      const result = await request("/api/preauth-keys", {
+        aclTags: [tag],
+        reusable: Boolean(reusableInput.checked),
+        ephemeral: Boolean(ephemeralInput.checked),
+        expiration,
+      });
+      if (epoch !== authEpoch) return;
+      showGeneratedKeySecret(result.key, result.preAuthKey);
+      void loadPreAuthKeys({ force: true });
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  showDialog(
+    "Generate pre-auth key",
+    el(
+      "p",
+      {},
+      "Create a scoped enrollment key for unattended Linux servers. The raw secret is shown only once.",
+    ),
+    labeledField(
+      "preauth-tag",
+      "Tag",
+      tagInput,
+      "Lowercase tag:name format (for example, tag:build). Reserved tag:tailgate-* tags are not allowed.",
+    ),
+    labeledField(
+      "preauth-expiry",
+      "Expiration",
+      expirySelect,
+      "Finite lifetime between 1 hour and 90 days.",
+    ),
+    el(
+      "label",
+      { class: "checkbox-field", for: "preauth-reusable" },
+      reusableInput,
+      el("span", {}, "Reusable — allow multiple servers to enroll before this key expires"),
+    ),
+    el(
+      "label",
+      { class: "checkbox-field", for: "preauth-ephemeral" },
+      ephemeralInput,
+      el("span", {}, "Ephemeral — automatically remove servers when they go offline"),
+    ),
+    error,
+    el("div", { class: "dialog-actions" }, cancel, submit),
+    { returnFocusTarget },
+  );
+  tagInput.focus();
+}
+function openRevokeKeyDialog(keyMeta, returnFocusTarget) {
+  const error = el("p", { class: "error", role: "alert", hidden: "" });
+  const cancel = button("Cancel", "secondary", () => modal.close());
+  const confirm = button("Revoke key", "danger", async () => {
+    const epoch = authEpoch;
+    confirm.disabled = true;
+    error.hidden = true;
+    try {
+      await request(`/api/preauth-keys/${encodeURIComponent(keyMeta.id)}/expire`, {
+        confirm: true,
+      });
+      if (epoch !== authEpoch) return;
+      modal.close();
+      await loadPreAuthKeys({ force: true });
+      if (epoch !== authEpoch) return;
+      toast("Pre-auth key revoked");
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    } finally {
+      confirm.disabled = false;
+    }
+  });
+  showDialog(
+    "Revoke pre-auth key",
+    el(
+      "p",
+      {},
+      `Revoke ${keyMeta.prefix}? Servers that have not enrolled yet will no longer be able to use this key. Already-enrolled servers remain connected.`,
+    ),
+    error,
+    el("div", { class: "dialog-actions" }, cancel, confirm),
+    { returnFocusTarget },
+  );
+  cancel.focus();
+}
+function renderPreAuthKeysBody() {
+  if (preAuthKeysState.loading && !preAuthKeysState.loaded) {
+    return el("p", { class: "preauth-empty" }, "Loading pre-auth keys…");
+  }
+  if (preAuthKeysState.error) {
+    return el(
+      "div",
+      {},
+      el("p", { class: "error", role: "alert" }, preAuthKeysState.error),
+      button("Try again", "secondary", () => void loadPreAuthKeys({ force: true })),
+    );
+  }
+  const keys = preAuthKeysState.keys || [];
+  if (!keys.length) {
+    return el("p", { class: "preauth-empty" }, "No pre-auth keys have been created yet.");
+  }
+  const rows = keys.map((k) => {
+    const active = isPreAuthKeyActive(k);
+    const expiredKey = isPreAuthKeyExpired(k);
+    const statusLabel = expiredKey ? "Expired" : !k.reusable && k.used ? "Used" : "Active";
+    const statusPill = el("span", { class: active ? "pill" : "pill muted" }, statusLabel);
+    const tags = (k.aclTags || []).length
+      ? el(
+          "div",
+          { class: "preauth-tags" },
+          ...(k.aclTags || []).map((t) => el("span", { class: "badge mono" }, t)),
+        )
+      : el("span", { class: "preauth-revoked-label" }, "Untagged");
+    let actionCell;
+    if (active && data.keyWrites) {
+      const revokeBtn = button(
+        "Revoke",
+        "secondary preauth-revoke-btn",
+        () => openRevokeKeyDialog(k, revokeBtn),
+        { "data-key-id": k.id },
+      );
+      actionCell = revokeBtn;
+    } else if (!active) {
+      actionCell = el("span", { class: "preauth-revoked-label" }, expiredKey ? "Revoked" : "Used");
+    } else {
+      actionCell = el("span", { class: "preauth-revoked-label" }, "Read-only");
+    }
+    return el(
+      "tr",
+      { "data-key-id": k.id },
+      el("td", { class: "mono" }, k.prefix || "key…"),
+      el("td", {}, tags),
+      el("td", {}, preAuthKeyType(k)),
+      el("td", {}, formatKeyExpiry(k.expiration)),
+      el("td", {}, statusPill),
+      el("td", { class: "preauth-actions-col" }, actionCell),
+    );
+  });
+  return el(
+    "div",
+    { class: "preauth-table-scroll" },
+    dataTable(
+      [
+        "Key prefix",
+        "Tags",
+        "Type",
+        "Expires",
+        "Status",
+        { label: "Actions", class: "preauth-actions-col" },
+      ],
+      rows,
+      { id: "pre-auth-keys-table", class: "preauth-table" },
+    ),
+  );
+}
+function preAuthKeysCard() {
+  const generateBtn = data.keyWrites
+    ? button(
+        "Generate key",
+        "primary",
+        () => openGenerateKeyDialog(generateBtn),
+        { "data-focus-key": "preauth-generate-key" },
+      )
+    : el("span", { class: "pill muted" }, "Read-only");
+  const workflowNote = data.workflow
+    ? el(
+        "p",
+        { class: "preauth-footer-note workflow-active" },
+        "Approval workflow is active: pre-tagged servers also require a workload pin before they can be reviewed and granted access.",
+      )
+    : el(
+        "p",
+        { class: "preauth-footer-note" },
+        "Pre-tagged servers also require a workload pin when the approval workflow is enabled.",
+      );
+  return el(
+    "article",
+    { class: "card full", id: "pre-auth-keys-card" },
+    el(
+      "div",
+      { class: "preauth-card-header" },
+      el(
+        "div",
+        {},
+        el("h2", {}, "Pre-auth keys"),
+        el(
+          "p",
+          { class: "preauth-subtitle" },
+          "Issue scoped enrollment keys for unattended Linux servers. Raw secrets are shown only once at creation.",
+        ),
+      ),
+      generateBtn,
+    ),
+    el("div", { id: "pre-auth-keys-body" }, renderPreAuthKeysBody()),
+    workflowNote,
+  );
+}
 function settings() {
   const s = data.settings;
+  if (!preAuthKeysState.loaded && !preAuthKeysState.loading && !preAuthKeysState.error) {
+    void loadPreAuthKeys();
+  }
   return el(
     "section",
     {},
@@ -3082,6 +3474,8 @@ function settings() {
           ),
           el("dt", {}, "Device changes"),
           el("dd", {}, data.writes ? "Enabled" : "Read-only"),
+          el("dt", {}, "Pre-auth keys"),
+          el("dd", {}, data.keyWrites ? "Enabled" : "Read-only"),
           el("dt", {}, "Access controls"),
           el("dd", {}, data.workflow ? "Reviewed approvals" : "Read-only policy"),
           el("dt", {}, "DNS settings"),
@@ -3095,6 +3489,7 @@ function settings() {
             : "Only authorized administrators should use this console.",
         ),
       ),
+      preAuthKeysCard(),
       systemHealth(),
     ),
   );
