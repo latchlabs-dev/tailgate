@@ -9,7 +9,7 @@ import (
 	"maps"
 	"os"
 	"regexp"
-	"slices"
+
 	"time"
 )
 
@@ -122,7 +122,7 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 			return nil, errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 		}
 		r, ok := w.state.Receipts[request.DeviceClass.ID]
-		if !ok || r.Workload || !slices.Contains(w.effectiveBaselinePlan().Devices, request.DeviceClass.ID) || shared == r.excludesUserGrants() {
+		if !ok || r.Workload || !w.classChangeCandidate(request.DeviceClass.ID, shared, nodes) || shared == r.excludesUserGrants() {
 			w.mu.RUnlock()
 			return nil, errors.New("requires an active human device and a changed device class")
 		}

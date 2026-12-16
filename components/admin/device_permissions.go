@@ -248,7 +248,7 @@ func (a *app) setDeviceClass(ctx context.Context, id string, shared bool, revisi
 		return err
 	}
 	r, ok := w.state.Receipts[id]
-	if !ok || r.Workload || !slices.Contains(w.effectiveBaselinePlan().Devices, id) || shared == r.excludesUserGrants() {
+	if !ok || r.Workload || !w.classChangeCandidate(id, shared, nodes) || shared == r.excludesUserGrants() {
 		w.mu.Unlock()
 		return errors.New("requires an active human device and a changed device class")
 	}
@@ -257,7 +257,11 @@ func (a *app) setDeviceClass(ctx context.Context, id string, shared bool, revisi
 		if n.ID != id {
 			continue
 		}
-		eligible, _ = w.eligible(n)
+		if slices.Contains(w.effectiveBaselinePlan().Devices, id) {
+			eligible, _ = w.eligible(n)
+		} else {
+			eligible = shared && len(n.Tags) == 0
+		}
 		break
 	}
 	if !eligible {
@@ -295,4 +299,31 @@ func (a *app) setDeviceClass(ctx context.Context, id string, shared bool, revisi
 	}
 	w.mu.Unlock()
 	return a.reconcileWorkflow(ctx, false, who)
+}
+
+// A parked human receipt may only be restricted, never promoted. Verify
+// the original login and machine without restoring its tag or admitting it.
+// Call with the workflow lock held, both at preview and at commit.
+func (w *workflow) classChangeCandidate(id string, shared bool, nodes []approvalNode) bool {
+	if slices.Contains(w.effectiveBaselinePlan().Devices, id) {
+		return true
+	}
+	if !shared || slices.Contains(w.state.Plan.Devices, id) {
+		return false
+	}
+	if _, held := w.state.Quarantined[id]; held {
+		return false
+	}
+	r, ok := w.state.Receipts[id]
+	if !ok || r.Workload || r.PendingRenewal != "" {
+		return false
+	}
+	for _, n := range nodes {
+		if n.ID == id && len(n.Tags) == 0 {
+			_, safe := w.reauthProjection(accessPlan{Devices: []string{id}}, []approvalNode{n})
+			_, verified := safe[id]
+			return verified
+		}
+	}
+	return false
 }
