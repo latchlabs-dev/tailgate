@@ -725,7 +725,6 @@ func etagMatches(values []string, etag string) bool {
 
 func respondSnapshot(w http.ResponseWriter, r *http.Request, data snapshot) {
 	etag := snapshotETag(data)
-	w.Header().Set("Cache-Control", "no-cache")
 	if etag != "" {
 		w.Header().Set("ETag", etag)
 		if etagMatches(r.Header.Values("If-None-Match"), etag) {

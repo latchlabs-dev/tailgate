@@ -249,8 +249,9 @@ function clearRefreshBanner() {
 }
 function showRefreshBanner(message) {
   clearRefreshBanner();
-  const updatedTime = data?.updatedAt
-    ? new Date(data.updatedAt).toLocaleTimeString(undefined, {
+  const updatedSource = lastUpdatedAt || data?.updatedAt;
+  const updatedTime = updatedSource
+    ? new Date(updatedSource).toLocaleTimeString(undefined, {
         hour: "2-digit",
         minute: "2-digit",
       })
@@ -3515,8 +3516,10 @@ async function refresh({ background = false } = {}) {
     if (result.notModified) {
       if (result.etag) snapshotETag = result.etag;
       lastUpdatedAt = Date.now();
+      if (data) data.updatedAt = new Date(lastUpdatedAt).toISOString();
       lastRefreshFailed = false;
       pollDeferred = false;
+      clearRefreshBanner();
       updateUpdatedTimestamp(lastUpdatedAt);
       updateFreshnessLabel();
       if (!document.hidden) {

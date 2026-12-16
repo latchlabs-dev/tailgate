@@ -3246,6 +3246,38 @@ test("304 background polls preserve #main node identity, skip /api/audit, recove
   assert.equal(h.element("freshness-label").className, "freshness");
   assert.equal(h.requests.filter((r) => r.path.startsWith("/api/audit")).length, 0);
 
+  // Foreground refresh failure after a 304 poll shows #refresh-banner with the 304-updated timestamp
+  // (agreeing with #updated, not the stale 200 payload updatedAt), and a subsequent 304 clears #refresh-banner.
+  await h.advanceTimers(120000);
+  const tsPoll = h.take("/api/snapshot");
+  assert.equal(tsPoll.options.headers["If-None-Match"], '"snap-v2"');
+  tsPoll.reply(null, 304, { ETag: '"snap-v2"' });
+  await settle();
+  const updatedAfter304 = h.element("updated").textContent.replace(/^Updated\s+/, "");
+  const stalePayloadTime = new Date(privateSnapshot.updatedAt).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  assert.notEqual(updatedAfter304, stalePayloadTime, "test setup expects 304 timestamp to differ from initial 200 payload");
+
+  const failedForeground = h.run("refresh()");
+  h.take("/api/snapshot").reply({ error: "Coordinator unreachable" }, 502);
+  await failedForeground;
+  const staleBanner = h.document.querySelector("#refresh-banner");
+  assert.ok(staleBanner, "foreground refresh failure shows #refresh-banner");
+  assert.ok(
+    staleBanner.textContent.includes(updatedAfter304),
+    `expected #refresh-banner (${staleBanner.textContent}) to include 304-updated time ${updatedAfter304}`,
+  );
+
+  const recoverBannerPoll = h.run("refresh({ background: true })");
+  const recoverBannerReq = h.take("/api/snapshot");
+  assert.equal(recoverBannerReq.options.headers["If-None-Match"], '"snap-v2"');
+  recoverBannerReq.reply(null, 304, { ETag: '"snap-v2"' });
+  await recoverBannerPoll;
+  assert.equal(h.document.querySelector("#refresh-banner"), null, "304 background recovery clears #refresh-banner");
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+
   // In-flight 304 arriving while user is busy defers poll instead of updating freshness immediately.
   await h.advanceTimers(30000);
   const busyPoll = h.take("/api/snapshot");

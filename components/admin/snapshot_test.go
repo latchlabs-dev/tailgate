@@ -565,7 +565,7 @@ func TestSnapshotConditionalETag(t *testing.T) {
 		}
 		cookie, _ := authorized(t, a)
 
-		// 1. Initial GET returns 200 OK with ETag and Cache-Control: no-cache.
+		// 1. Initial GET returns 200 OK with ETag and preserves Cache-Control: no-store.
 		w1 := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
 		if w1.Code != 200 {
 			t.Fatalf("expected 200, got %d: %s", w1.Code, w1.Body.String())
@@ -574,8 +574,8 @@ func TestSnapshotConditionalETag(t *testing.T) {
 		if etag1 == "" {
 			t.Fatal("expected non-empty ETag header on 200 response")
 		}
-		if cc := w1.Header().Get("Cache-Control"); cc != "no-cache" {
-			t.Fatalf("expected Cache-Control: no-cache, got %q", cc)
+		if cc := w1.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("expected Cache-Control: no-store, got %q", cc)
 		}
 
 		// 2. Second GET without If-None-Match emits identical ETag despite UpdatedAt volatility.
@@ -600,6 +600,9 @@ func TestSnapshotConditionalETag(t *testing.T) {
 			}
 			if w304.Header().Get("ETag") != etag1 {
 				t.Fatalf("If-None-Match=%s: expected ETag %s on 304, got %q", inm, etag1, w304.Header().Get("ETag"))
+			}
+			if cc := w304.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("If-None-Match=%s: expected Cache-Control: no-store on 304, got %q", inm, cc)
 			}
 			if w304.Body.Len() != 0 {
 				t.Fatalf("If-None-Match=%s: expected empty body on 304, got %d bytes", inm, w304.Body.Len())
@@ -644,15 +647,15 @@ func TestSnapshotConditionalETag(t *testing.T) {
 			t.Fatalf("demo snapshot status %d: %s", w1.Code, w1.Body.String())
 		}
 		etag1 := w1.Header().Get("ETag")
-		if etag1 == "" || w1.Header().Get("Cache-Control") != "no-cache" {
-			t.Fatalf("expected ETag and Cache-Control: no-cache in demo mode, got etag=%q cc=%q", etag1, w1.Header().Get("Cache-Control"))
+		if etag1 == "" || w1.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected ETag and Cache-Control: no-store in demo mode, got etag=%q cc=%q", etag1, w1.Header().Get("Cache-Control"))
 		}
 
 		w304 := callWithHeaders(a, "GET", "/api/snapshot", "", "", "", a.o.origin, "127.0.0.1:18100", map[string]string{
 			"If-None-Match": etag1,
 		})
-		if w304.Code != http.StatusNotModified || w304.Body.Len() != 0 || w304.Header().Get("ETag") != etag1 {
-			t.Fatalf("expected 304 with ETag and empty body in demo mode, got code=%d len=%d etag=%q", w304.Code, w304.Body.Len(), w304.Header().Get("ETag"))
+		if w304.Code != http.StatusNotModified || w304.Body.Len() != 0 || w304.Header().Get("ETag") != etag1 || w304.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected 304 with ETag, Cache-Control: no-store, and empty body in demo mode, got code=%d len=%d etag=%q cc=%q", w304.Code, w304.Body.Len(), w304.Header().Get("ETag"), w304.Header().Get("Cache-Control"))
 		}
 
 		// Mutate a demo device and verify ETag rotates.
