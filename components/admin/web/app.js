@@ -15,7 +15,10 @@ let data = null,
   sortDir = "asc",
   inventoryTag = "",
   userQuery = "",
+  userRole = "all",
   userStatus = "all",
+  userSortBy = "name",
+  userSortDir = "asc",
   requestQuery = "",
   showAllRequests = false,
   auditQuery = "",
@@ -388,7 +391,10 @@ function clearProtectedState() {
   sortDir = "asc";
   inventoryTag = "";
   userQuery = "";
+  userRole = "all";
   userStatus = "all";
+  userSortBy = "name";
+  userSortDir = "asc";
   requestQuery = "";
   showAllRequests = false;
   auditQuery = "";
@@ -2167,17 +2173,32 @@ function personButton(u, focusKey = `user-open:${u.id || u.email || personName(u
     { "data-focus-key": focusKey },
   );
 }
+function userRoleValue(u) {
+  return u.role === "admin" ? "admin" : "member";
+}
+function userRoleBadge(role) {
+  return el("span", { class: "pill muted" }, role === "admin" ? "Admin" : "Member");
+}
 function userAdmissionStatus(u) {
-  if (u.status === "approved" || u.status === "revoked" || u.status === "legacy") return u.status;
+  if (u.status === "approved" || u.status === "invited" || u.status === "revoked" || u.status === "legacy") return u.status;
+  if (u.invite_id) return "invited";
   return u.request_id ? "approved" : "legacy";
 }
 function userStatusBadge(st) {
-  const label = { approved: "Approved", revoked: "Revoked", legacy: "Legacy" }[st] || "Legacy";
-  return el("span", { class: "pill" + (st === "approved" ? "" : " muted") }, label);
+  const label = { approved: "Approved", invited: "Invited", revoked: "Revoked", legacy: "Legacy" }[st] || "Legacy";
+  const cls = st === "approved" ? "pill" : st === "invited" ? "pill blue" : "pill muted";
+  return el("span", { class: cls }, label);
 }
 function userReviewMeta(u) {
   const st = userAdmissionStatus(u);
   if (st === "legacy") return "Device or legacy access (no company request)";
+  if (st === "invited") {
+    const parts = ["Invited"];
+    if (u.invited_at) parts.push(humanDate(u.invited_at));
+    if (u.invited_by) parts.push("by " + u.invited_by);
+    if (u.expires_at) parts.push("· expires " + humanDate(u.expires_at));
+    return parts.join(" ");
+  }
   const parts = [st === "approved" ? "Approved" : "Revoked"];
   if (u.reviewed_at) parts.push(humanDate(u.reviewed_at));
   if (u.reviewer) parts.push("by " + u.reviewer);
@@ -2186,18 +2207,31 @@ function userReviewMeta(u) {
 function canRevokeUser(u) {
   return !!(data.workflow?.writes && userAdmissionStatus(u) === "approved" && u.request_id);
 }
+function canReapproveUser(u) {
+  return !!(data.workflow?.writes && userAdmissionStatus(u) === "revoked" && u.request_id);
+}
+function canCancelInvite(u) {
+  return !!(data.workflow?.writes && userAdmissionStatus(u) === "invited" && u.invite_id);
+}
+function inviteStartURL(explicitURL) {
+  if (explicitURL) return explicitURL;
+  const origin = typeof location !== "undefined" && location.origin && location.origin !== "null" ? location.origin : "";
+  return origin ? origin.replace(/\/+$/, "") + "/start" : "/start";
+}
 function reviewCompanyRequest(entry, decision) {
   const w = data.workflow;
   const note = el("textarea", {rows:"3", maxlength:"1000", placeholder:"Optional note for the requester"});
   // Automatic access is limited to the saved service catalog; the server enforces the same rule.
   const approvedDevices = new Map((w.devices || []).filter(n => n.approved).map(n => [String(n.id), n]));
-  const catalog = (w.services || []).filter(s => approvedDevices.has(String(s.destination_id)));
+  const catalog = (w.services || []).filter(s => !s.privileged && approvedDevices.has(String(s.destination_id)));
   const destination = el("select", {}, el("option", {value:""}, "No service grant"), ...catalog.map((s, i) => el("option", {value:String(i)}, s.name + " · " + approvedDevices.get(String(s.destination_id)).name + " (#" + s.destination_id + ") " + s.port)));
+  destination.value = "";
   const error = el("p", {class:"error", role:"alert"});
   error.hidden = true;
   const submit = button(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline request", decision === "approved" ? "primary" : "danger", async () => {
     const epoch = authEpoch;
     submit.disabled = true;
+    error.hidden = true;
     try {
       const chosen = decision === "approved" && destination.value ? catalog[Number(destination.value)] : undefined;
       const auto_access = chosen ? {service:chosen.name.slice(0, 64), destination_id:chosen.destination_id, port:chosen.port} : undefined;
@@ -2220,34 +2254,301 @@ function revokeUser(u) {
   const entry = (data.workflow?.requests || []).find(r => r.id === u.request_id) || { id: u.request_id, email: u.email || personName(u), reason: "" };
   reviewCompanyRequest(entry, "revoked");
 }
+function reapproveUser(u) {
+  const entry = (data.workflow?.requests || []).find(r => r.id === u.request_id) || { id: u.request_id, email: u.email || personName(u), reason: "" };
+  reviewCompanyRequest(entry, "approved");
+}
+function cancelUserInvite(u) {
+  const error = el("p", { class: "error", role: "alert" });
+  error.hidden = true;
+  const submit = button("Cancel invite", "danger", async () => {
+    const epoch = authEpoch;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      await request("/api/requests/invite/cancel", { id: u.invite_id });
+      if (epoch !== authEpoch) return;
+      closeOverlaysForRefresh();
+      await refresh();
+      if (epoch === authEpoch) toast("Invitation cancelled");
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.hidden = false;
+        error.textContent = e.message;
+        submit.disabled = false;
+      }
+    }
+  });
+  showDialog(
+    "Cancel invitation",
+    el("p", {}, u.email || personName(u)),
+    el("p", {}, "This removes the pending invitation so the link will no longer activate automatic company access."),
+    error,
+    el("div", { class: "dialog-actions" }, button("Keep invite", "secondary", () => modal.close()), submit),
+  );
+}
+function inviteUserDialog(returnFocusTarget) {
+  const w = data.workflow;
+  if (!w) return;
+  const emailInput = el("input", {
+    type: "email",
+    placeholder: "name@example.com",
+    maxlength: "254",
+    autocomplete: "off",
+  });
+  const approvedDevices = new Map((w.devices || []).filter(n => n.approved).map(n => [String(n.id), n]));
+  const catalog = (w.services || []).filter(s => !s.privileged && approvedDevices.has(String(s.destination_id)));
+  const destination = el(
+    "select",
+    {},
+    el("option", { value: "" }, "No service grant"),
+    ...catalog.map((s, i) =>
+      el(
+        "option",
+        { value: String(i) },
+        s.name + " · " + approvedDevices.get(String(s.destination_id)).name + " (#" + s.destination_id + ") " + s.port,
+      ),
+    ),
+  );
+  destination.value = "";
+  const note = el("textarea", {
+    rows: "3",
+    maxlength: "1000",
+    placeholder: "Optional onboarding note",
+  });
+  const error = el("p", { class: "error", role: "alert" });
+  error.hidden = true;
+  const submit = button("Invite user", "primary", async () => {
+    const email = emailInput.value.trim();
+    if (!email) {
+      error.hidden = false;
+      error.textContent = "Enter a company email address";
+      emailInput.focus();
+      return;
+    }
+    const epoch = authEpoch;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const chosen = destination.value ? catalog[Number(destination.value)] : undefined;
+      const auto_access = chosen
+        ? { service: chosen.name.slice(0, 64), destination_id: chosen.destination_id, port: chosen.port }
+        : undefined;
+      const res = await request("/api/requests/invite", { email, note: note.value, auto_access });
+      if (epoch !== authEpoch) return;
+      const startURL = inviteStartURL(res.start_url);
+      await refresh();
+      if (epoch !== authEpoch) return;
+      showDialog(
+        "Invitation created",
+        el("p", {}, `Share this sign-in link with ${res.email || email}. Company access activates once they sign in with Google at /start.`),
+        el(
+          "div",
+          { class: "invite-link-box" },
+          el("code", { class: "mono invite-link-url" }, startURL),
+          button("Copy link", "secondary", () => copy(startURL)),
+        ),
+        el("p", { class: "secondary-text" }, res.expires_at ? `Expires ${humanDate(res.expires_at)}.` : "Expires in 7 days."),
+        el("div", { class: "dialog-actions" }, button("Done", "primary", () => modal.close())),
+        { returnFocusTarget },
+      );
+      toast("Invitation created");
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.hidden = false;
+        error.textContent = e.message;
+        submit.disabled = false;
+      }
+    }
+  });
+  showDialog(
+    "Invite user",
+    el("p", {}, "Pre-approve a company team member before they enroll a device. Access binds to their verified Google account when they sign in at /start."),
+    labeledField("invite-user-email", "Company email", emailInput),
+    labeledField("invite-user-service", "Service (optional)", destination),
+    labeledField("invite-user-note", "Note (optional)", note),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+    { returnFocusTarget },
+  );
+  emailInput.focus();
+}
+function openUserMachines(u) {
+  const token = String(u.email || personName(u) || "").trim();
+  const formatted = /\s/.test(token) ? `"${token.replace(/"/g, "")}"` : token;
+  query = formatted ? `owner:${formatted}` : "";
+  filter = "all";
+  owner = "all";
+  osFilter = "all";
+  approvalFilter = "all";
+  inventoryTag = "";
+  closeDrawer({ restoreFocus: false });
+  if (location.hash !== "#machines") {
+    location.hash = "#machines";
+  }
+  render();
+}
 function showUser(u, returnFocusTarget) {
   const permissions = u.services || [];
   const devices = (u.device_ids || []).map(id => data.nodes.find(n => String(n.id) === String(id))).filter(Boolean);
   const st = data.workflow ? userAdmissionStatus(u) : null;
+  const role = userRoleValue(u);
+  const startURL = inviteStartURL();
   openDrawer([closeButton("Close user details", () => closeDrawer()),
     el("h2", {id:"drawer-title"}, personName(u)), el("p", {class:"secondary-text"}, u.email || "Email not reported"),
-    st ? el("div", {class:"drawer-status"}, userStatusBadge(st), el("span", {class:"secondary-text"}, userReviewMeta(u))) : null,
+    el("div", {class:"drawer-status"},
+      userRoleBadge(role),
+      st ? userStatusBadge(st) : null,
+      st ? el("span", {class:"secondary-text"}, userReviewMeta(u)) : null),
+    st === "invited" ? el("div", {class:"invite-link-box"},
+      el("div", {class:"secondary-text"}, "Share this sign-in link to activate access:"),
+      el("code", {class:"mono invite-link-url"}, startURL),
+      button("Copy link", "secondary", () => copy(startURL))) : null,
     el("h3", {}, "Service permissions"),
-    el("p", {class:"secondary-text"}, "Assigned access through this person’s approved devices."),
+    el("p", {class:"secondary-text"}, st === "invited" ? "Pre-assigned service grant activated after sign-in." : "Assigned access through this person’s approved devices."),
     ...permissions.map(service => el("div", {class:"permission-item"}, el("strong", {}, service.name),
       el("p", {}, serviceDevice(service.destination_id)), el("span", {class:"badge blue"}, service.port.toUpperCase().replace(":", " ")))),
     !permissions.length ? el("p", {class:"permission-empty"}, data.workflow ? "No service permissions assigned." : "Service permissions are managed by your network policy.") : null,
     data.workflow ? el("a", {href:"#services", onclick:() => closeDrawer({ restoreFocus: false })}, "Manage permissions in Services") : null,
-    el("h3", {}, "Devices"), ...devices.map(n => el("p", {}, deviceName(n))),
+    el("div", {class:"drawer-section-head"},
+      el("h3", {}, "Devices"),
+      el("a", {
+        href: "#machines",
+        class: "drawer-machines-link",
+        onclick: (e) => {
+          e.preventDefault();
+          openUserMachines(u);
+        },
+      }, "View in Machines")),
+    ...devices.map(n => {
+      const online = Boolean(n.online) && !expired(n);
+      const primaryIP = (n.ipAddresses || [])[0] || "";
+      return el("div", {class:"drawer-device-card"},
+        el("div", {class:"drawer-device-top"},
+          button(
+            deviceName(n),
+            "device-link",
+            (e) => showDevice(n, e?.currentTarget || e?.target),
+            { "data-focus-key": `user-device-open:${n.id}` },
+          ),
+          el("span", {class:"pill" + (online ? "" : " muted")}, online ? "Online" : "Offline")),
+        primaryIP
+          ? button(
+              [
+                el("span", { class: "mono" }, primaryIP),
+                el("span", { class: "copy-mark", "aria-hidden": "true" }, "⧉"),
+              ],
+              "copy-ip",
+              () => copy(primaryIP),
+              { "aria-label": `Copy IP address ${primaryIP}` },
+            )
+          : el("div", {class:"secondary-text"}, "No IP reported"));
+    }),
     !devices.length ? el("p", {class:"secondary-text"}, "No enrolled devices.") : null,
     canRevokeUser(u) ? el("div", {class:"drawer-offboard"},
       el("p", {class:"secondary-text"}, "Stops future automatic device admission and withdraws all approved devices and service grants."),
-      button("Revoke company access", "danger", () => revokeUser(u))) : null], returnFocusTarget);
+      button("Revoke company access", "danger", () => revokeUser(u))) : null,
+    canReapproveUser(u) ? el("div", {class:"drawer-offboard"},
+      button("Re-approve company access", "primary", () => reapproveUser(u)),
+      el("p", {class:"secondary-text"}, "Restores automatic device admission and allows assigning service grants.")) : null,
+    canCancelInvite(u) ? el("div", {class:"drawer-offboard"},
+      button("Cancel invite", "danger", () => cancelUserInvite(u)),
+      el("p", {class:"secondary-text"}, "Cancels this pending invitation before the user signs in.")) : null], returnFocusTarget);
+}
+function sortUserItems(items) {
+  const dir = userSortDir === "asc" ? 1 : -1;
+  const statusRank = { approved: 0, invited: 1, revoked: 2, legacy: 3 };
+  return [...items].sort((a, b) => {
+    let cmp = 0;
+    if (userSortBy === "name") {
+      cmp = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    } else if (userSortBy === "role") {
+      cmp = (a.role === "admin" ? 0 : 1) - (b.role === "admin" ? 0 : 1);
+    } else if (userSortBy === "status") {
+      cmp = (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9);
+    } else if (userSortBy === "devices") {
+      cmp = a.deviceCount - b.deviceCount;
+    } else if (userSortBy === "services") {
+      cmp = a.serviceCount - b.serviceCount;
+    }
+    if (cmp !== 0) return cmp * dir;
+    return (
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
+      a.email.localeCompare(b.email, undefined, { sensitivity: "base" })
+    );
+  });
 }
 function users() {
   const workflow = !!data.workflow;
   const people = workflow ? permissionUsers() : (data.users || []);
-  const section = el("section", {}, preview(), heading("Users", workflow ? "See each person’s devices, admission status, and assigned service permissions." : "See each person’s devices and assigned service permissions."));
+  const inviteAction = workflow && data.workflow.writes
+    ? button("Invite user", "primary", (e) => inviteUserDialog(e?.currentTarget || e?.target), {
+        "data-focus-key": "users-invite",
+      })
+    : null;
+  const section = el(
+    "section",
+    {},
+    preview(),
+    heading(
+      "Users",
+      workflow
+        ? "See each person’s devices, admission status, and assigned service permissions."
+        : "See each person’s devices and assigned service permissions.",
+      inviteAction,
+    ),
+  );
   if (!people.length) {
-    section.append(el("div", {class:"empty"}, el("h2", {}, "No users yet"), el("p", {}, "Approved members appear here.")));
+    section.append(
+      el(
+        "div",
+        { class: "empty" },
+        el("h2", {}, "No users yet"),
+        el("p", {}, workflow && data.workflow.writes ? "Approved or invited members appear here." : "Approved members appear here."),
+      ),
+    );
     return section;
   }
-  const normalized = people.map(original => workflow ? original : {...original, device_ids:data.nodes.filter(n => n.user?.id === original.id).map(n => n.id)});
+  const normalized = people.map(original => {
+    const u = workflow ? original : { ...original, device_ids: data.nodes.filter(n => n.user?.id === original.id).map(n => n.id) };
+    const st = workflow ? userAdmissionStatus(u) : null;
+    const role = userRoleValue(u);
+    const svcCount = (u.services || []).length;
+    const devCount = (u.device_ids || []).length;
+    const row = el(
+      "tr",
+      {},
+      el("td", {}, personButton(u), el("div", { class: "secondary-text" }, u.email || "Email not reported")),
+      el("td", {}, userRoleBadge(role)),
+      workflow ? el("td", {}, userStatusBadge(st)) : null,
+      el("td", {}, String(devCount)),
+      el("td", {}, workflow ? `${svcCount} ${svcCount === 1 ? "service" : "services"}` : "Policy managed separately"),
+      workflow
+        ? el(
+            "td",
+            { class: "actions-col" },
+            canRevokeUser(u)
+              ? button("Revoke", "secondary", () => revokeUser(u), { "data-focus-key": `user-revoke:${u.id || u.request_id}` })
+              : canReapproveUser(u)
+                ? button("Re-approve", "secondary", () => reapproveUser(u), { "data-focus-key": `user-reapprove:${u.id || u.request_id}` })
+                : canCancelInvite(u)
+                  ? button("Cancel invite", "secondary", () => cancelUserInvite(u), { "data-focus-key": `user-cancel-invite:${u.invite_id}` })
+                  : el("span", { class: "secondary-text" }, "—"),
+          )
+        : null,
+    );
+    return {
+      user: u,
+      name: personName(u),
+      email: u.email || "",
+      role,
+      status: st,
+      deviceCount: devCount,
+      serviceCount: svcCount,
+      haystack: [personName(u), u.email, ...(u.services || []).map(s => s.name)].join(" ").toLowerCase(),
+      row,
+    };
+  });
   const search = el("input", {
     type: "search",
     placeholder: workflow ? "Search by name, email, or service…" : "Search by name or email…",
@@ -2255,60 +2556,154 @@ function users() {
     maxlength: 200,
     value: userQuery,
   });
+  const roleSelect = el("select", { "aria-label": "Filter by role" });
+  for (const [v, t] of [["all", "All roles"], ["admin", "Admin"], ["member", "Member"]])
+    roleSelect.append(el("option", { value: v }, t));
+  roleSelect.value = userRole;
   let statusSelect = null;
   if (workflow) {
     statusSelect = el("select", { "aria-label": "Filter by status" });
-    for (const [v, t] of [["all", "All statuses"], ["approved", "Approved"], ["revoked", "Revoked"], ["legacy", "Legacy"]])
+    for (const [v, t] of [["all", "All statuses"], ["approved", "Approved"], ["invited", "Invited"], ["revoked", "Revoked"], ["legacy", "Legacy"]])
       statusSelect.append(el("option", { value: v }, t));
     statusSelect.value = userStatus;
   }
+  const hasActiveFilters = () =>
+    Boolean(userQuery.trim() || userRole !== "all" || (workflow && userStatus !== "all"));
+  const resetFilters = () => {
+    userQuery = "";
+    userRole = "all";
+    userStatus = "all";
+    search.value = "";
+    roleSelect.value = "all";
+    if (statusSelect) statusSelect.value = "all";
+    fill({ announce: true, debounce: false });
+    search.focus();
+  };
+  const clearBtn = button("Clear filters", "secondary clear-filters", resetFilters);
   const counts = liveStatus({ className: "counts" }),
     list = el("div", { class: "table-scroll" });
-  const fill = ({ announce = false, debounce = false } = {}) => {
+  const columns = workflow
+    ? [
+        { key: "name", label: "User" },
+        { key: "role", label: "Role" },
+        { key: "status", label: "Status" },
+        { key: "devices", label: "Devices" },
+        { key: "services", label: "Service permissions" },
+      ]
+    : [
+        { key: "name", label: "User" },
+        { key: "role", label: "Role" },
+        { key: "devices", label: "Devices" },
+        { key: "services", label: "Service permissions" },
+      ];
+  if (!columns.some(c => c.key === userSortBy)) {
+    userSortBy = "name";
+    userSortDir = "asc";
+  }
+  const headerControls = new Map();
+  const table = dataTable([
+    ...columns.map((col) => {
+      const indicator = el("span", {
+        class: "sort-indicator",
+        "aria-hidden": "true",
+      });
+      const sortBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "sort-btn",
+          "data-sort": col.key,
+          onclick: () => {
+            if (userSortBy === col.key) userSortDir = userSortDir === "asc" ? "desc" : "asc";
+            else {
+              userSortBy = col.key;
+              userSortDir = "asc";
+            }
+            fill({ focusSortKey: col.key });
+          },
+        },
+        col.label,
+        indicator,
+      );
+      headerControls.set(col.key, { sortBtn, indicator });
+      return { label: sortBtn };
+    }),
+    ...(workflow ? [{ label: "Actions", class: "actions-col" }] : []),
+  ]);
+  const headerThs = table.querySelectorAll("thead th");
+  columns.forEach((col, index) => {
+    headerControls.get(col.key).th = headerThs[index];
+  });
+  const updateSortHeaders = () => {
+    for (const [key, ctrl] of headerControls) {
+      const active = userSortBy === key;
+      ctrl.th.setAttribute(
+        "aria-sort",
+        active ? (userSortDir === "asc" ? "ascending" : "descending") : "none",
+      );
+      ctrl.sortBtn.className = "sort-btn" + (active ? " active" : "");
+      ctrl.indicator.textContent = active
+        ? userSortDir === "asc"
+          ? "↑"
+          : "↓"
+        : "⇅";
+    }
+  };
+  const body = table.querySelector("tbody");
+  const emptyTitle = el("h2", {}, "No matching users");
+  const emptyText = el("p", {}, "Try another search or clear the filters.");
+  const emptyResetBtn = button("Clear filters", "secondary empty-reset", resetFilters);
+  const emptyState = el("div", { class: "empty" }, emptyTitle, emptyText);
+  let showingTable = false;
+  const fill = ({ announce = false, debounce = false, focusSortKey = null } = {}) => {
     const q = userQuery.trim().toLowerCase();
-    const matching = normalized.filter(u => {
-      const hay = [personName(u), u.email, ...(u.services || []).map(s => s.name)].join(" ").toLowerCase();
-      if (q && !hay.includes(q)) return false;
-      if (workflow && userStatus !== "all" && userAdmissionStatus(u) !== userStatus) return false;
+    const matching = normalized.filter(item => {
+      if (q && !item.haystack.includes(q)) return false;
+      if (userRole !== "all" && item.role !== userRole) return false;
+      if (workflow && userStatus !== "all" && item.status !== userStatus) return false;
       return true;
     });
+    const activeFilters = hasActiveFilters();
+    clearBtn.hidden = !activeFilters;
     const parts = [`${matching.length} ${matching.length === 1 ? "user" : "users"}`];
     if (workflow) {
-      const approved = matching.filter(u => userAdmissionStatus(u) === "approved").length;
-      const revoked = matching.filter(u => userAdmissionStatus(u) === "revoked").length;
-      const legacy = matching.filter(u => userAdmissionStatus(u) === "legacy").length;
+      const approved = matching.filter(item => item.status === "approved").length;
+      const invited = matching.filter(item => item.status === "invited").length;
+      const revoked = matching.filter(item => item.status === "revoked").length;
+      const legacy = matching.filter(item => item.status === "legacy").length;
       if (approved) parts.push(`${approved} approved`);
+      if (invited) parts.push(`${invited} invited`);
       if (revoked) parts.push(`${revoked} revoked`);
       if (legacy) parts.push(`${legacy} legacy`);
     }
     const summary = parts.join(" · ");
     counts.update([summary], summary, { announce, debounce });
-    list.replaceChildren();
     if (!matching.length) {
-      list.append(el("div", { class: "empty" }, el("h2", {}, "No matching users"), el("p", {}, "Try another search or clear the filters.")));
+      emptyState.replaceChildren(
+        emptyTitle,
+        emptyText,
+        ...(activeFilters ? [emptyResetBtn] : []),
+      );
+      list.replaceChildren(emptyState);
+      showingTable = false;
       return;
     }
-    const columns = workflow
-      ? ["User", "Status", "Devices", "Service permissions", { label: "Actions", class: "actions-col" }]
-      : ["User", "Devices", "Service permissions"];
-    const table = dataTable(
-      columns,
-      matching.map(u => {
-        const st = workflow ? userAdmissionStatus(u) : null;
-        const svcCount = (u.services || []).length;
-        return el("tr", {},
-          el("td", {}, personButton(u), el("div", {class:"secondary-text"}, u.email || "Email not reported")),
-          workflow ? el("td", {}, userStatusBadge(st)) : null,
-          el("td", {}, String((u.device_ids || []).length)),
-          el("td", {}, workflow ? `${svcCount} ${svcCount === 1 ? "service" : "services"}` : "Policy managed separately"),
-          workflow ? el("td", { class: "actions-col" }, canRevokeUser(u) ? button("Revoke", "secondary", () => revokeUser(u), { "data-focus-key": `user-revoke:${u.id || u.request_id}` }) : el("span", { class: "secondary-text" }, "—")) : null);
-      }),
-    );
-    list.append(table);
+    updateSortHeaders();
+    const sortedRows = sortUserItems(matching).map(item => item.row);
+    body.replaceChildren(...sortedRows);
+    if (!showingTable) {
+      list.replaceChildren(table);
+      showingTable = true;
+    }
+    if (focusSortKey) headerControls.get(focusSortKey)?.sortBtn.focus();
   };
   search.addEventListener("input", () => {
     userQuery = search.value;
     fill({ announce: true, debounce: true });
+  });
+  roleSelect.addEventListener("change", () => {
+    userRole = roleSelect.value;
+    fill({ announce: true, debounce: false });
   });
   if (statusSelect) {
     statusSelect.addEventListener("change", () => {
@@ -2320,7 +2715,9 @@ function users() {
   section.append(
     el("div", { class: "toolbar" },
       el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), search),
-      statusSelect),
+      statusSelect,
+      roleSelect,
+      clearBtn),
     counts.element,
     list);
   return section;
@@ -2798,7 +3195,7 @@ function editService(existing) {
 }
 function manageService(service) {
   const w = data.workflow, before = serviceRecipients(service), selected = new Set(before);
-  const candidates = permissionUsers().filter(u => u.status !== "revoked" || before.includes(u.id));
+  const candidates = permissionUsers().filter(u => (u.status !== "revoked" && u.status !== "invited") || before.includes(u.id));
   const list = el("div", {class:"approval-picker service-picker"});
   const count = el("p", {class:"selection-count", role:"status"});
   const error = el("p", {class:"login-error", role:"alert"});

@@ -126,16 +126,37 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 			continue
 		}
 		if receipt, prior := w.state.Receipts[node.ID]; prior {
-			if slices.Contains(plan.Devices, node.ID) && !receipt.excludesUserGrants() {
-				if request := w.approvedRequestForIdentity(receipt.Original.Email, receipt.ProviderID); request != nil {
-					if request.AutoAccess == nil || !isPrivilegedService(w.state.Services, request.AutoAccess.DestinationID, request.AutoAccess.Port) {
-						if err := addCompanyService(&plan, *request, node.ID); err != nil {
-							w.mu.RUnlock()
-							return err
+			if slices.Contains(plan.Devices, node.ID) {
+				if !receipt.excludesUserGrants() {
+					if request := w.approvedRequestForIdentity(receipt.Original.Email, receipt.ProviderID); request != nil {
+						if request.AutoAccess == nil || !isPrivilegedService(w.state.Services, request.AutoAccess.DestinationID, request.AutoAccess.Port) {
+							if err := addCompanyService(&plan, *request, node.ID); err != nil {
+								w.mu.RUnlock()
+								return err
+							}
 						}
 					}
 				}
+				continue
 			}
+			if newDevices == 16 || receipt.Workload || receipt.Fingerprint != nodeFingerprint(node) {
+				continue
+			}
+			if fingerprint, excluded := w.state.AutoExcluded[node.ID]; excluded && fingerprint == nodeFingerprint(node) {
+				continue
+			}
+			request := w.approvedRequestForIdentity(receipt.Original.Email, receipt.ProviderID)
+			if request == nil {
+				continue
+			}
+			plan.Devices = append(plan.Devices, node.ID)
+			if !receipt.excludesUserGrants() && (request.AutoAccess == nil || !isPrivilegedService(w.state.Services, request.AutoAccess.DestinationID, request.AutoAccess.Port)) {
+				if err := addCompanyService(&plan, *request, node.ID); err != nil {
+					w.mu.RUnlock()
+					return err
+				}
+			}
+			newDevices++
 			continue
 		}
 		if newDevices == 16 || slices.Contains(plan.Devices, node.ID) {

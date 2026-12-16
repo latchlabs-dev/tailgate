@@ -118,6 +118,7 @@ type workflowState struct {
 	Degraded            string                       `json:"degraded,omitempty"`
 	WritesPaused        bool                         `json:"writes_paused,omitempty"`
 	Requests            []companyRequest             `json:"requests,omitempty"`
+	Invites             []companyInvite              `json:"invites,omitempty"`
 	AutoExcluded        map[string]string            `json:"auto_excluded,omitempty"`
 }
 type workflow struct {
@@ -184,6 +185,7 @@ type workflowView struct {
 	Audit                []workflowAudit              `json:"audit"`
 	Owners               map[string]user              `json:"original_owners"`
 	Requests             []companyRequest             `json:"requests"`
+	Invites              []companyInvite              `json:"invites,omitempty"`
 	// SSH logins the applied plan activates, and those each pending proposal
 	// would activate, so reviewers see host-account access before approving.
 	SSHAccess     []sshAccessStatus            `json:"ssh_access"`
@@ -292,7 +294,7 @@ func loadWorkflow(path string) (*workflow, error) {
 			return nil, err
 		}
 	}
-	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.AutoExcluded) > 512 {
+	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.Invites) > 512 || len(w.state.AutoExcluded) > 512 {
 		w.store.close()
 		return nil, errors.New("invalid approval ledger")
 	}
@@ -305,6 +307,10 @@ func loadWorkflow(path string) (*workflow, error) {
 		return nil, err
 	}
 	if err := validateCompanyRequests(w.state.Requests); err != nil {
+		w.store.close()
+		return nil, err
+	}
+	if err := validateCompanyInvites(w.state.Invites); err != nil {
 		w.store.close()
 		return nil, err
 	}
@@ -834,7 +840,10 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...), Invites: activeCompanyInvites(w.state.Invites, now)}
+	for i := range v.Users {
+		v.Users[i].Role = a.userRole(v.Users[i].Email)
+	}
 	if !policyAttempted && len(w.state.InventoryGrants) > 0 {
 		v.InheritedUnverified = true
 	} else {

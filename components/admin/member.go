@@ -36,6 +36,63 @@ type companyAccess struct {
 	Port          string `json:"port,omitempty"`
 }
 
+const inviteTTL = 7 * 24 * time.Hour
+
+// Invitations are pre-approvals restricted to configured company domains.
+// They never grant device admission until redeemed by a verified Google sign-in
+// at /start, which binds the resulting companyRequest to the verified Google subject.
+type companyInvite struct {
+	ID         string         `json:"id"`
+	Email      string         `json:"email"`
+	Note       string         `json:"note,omitempty"`
+	AutoAccess *companyAccess `json:"auto_access,omitempty"`
+	InvitedBy  string         `json:"invited_by"`
+	CreatedAt  string         `json:"created_at"`
+	ExpiresAt  string         `json:"expires_at"`
+}
+
+func nowUTC() time.Time {
+	return time.Now().UTC()
+}
+
+func normalizeInviteEmail(raw string) (string, string, bool) {
+	email := strings.ToLower(strings.TrimSpace(raw))
+	if email == "" || len(email) > 254 || strings.ContainsAny(email, " \t\r\n") {
+		return "", "", false
+	}
+	parts := strings.Split(email, "@")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || !strings.Contains(parts[1], ".") {
+		return "", "", false
+	}
+	return email, parts[1], true
+}
+
+func validateCompanyInvites(invites []companyInvite) error {
+	seen := map[string]bool{}
+	for _, inv := range invites {
+		created, errC := time.Parse(time.RFC3339, inv.CreatedAt)
+		expires, errE := time.Parse(time.RFC3339, inv.ExpiresAt)
+		email, _, ok := normalizeInviteEmail(inv.Email)
+		if len(inv.ID) != 43 || seen[inv.ID] || !ok || email != inv.Email || strings.TrimSpace(inv.InvitedBy) == "" || !requestText(inv.InvitedBy, 256) || !requestText(inv.Note, 1000) || !validCompanyAccess(inv.AutoAccess) || errC != nil || errE != nil || !expires.After(created) {
+			return errors.New("invalid company invite ledger")
+		}
+		seen[inv.ID] = true
+	}
+	return nil
+}
+
+func activeCompanyInvites(invites []companyInvite, now time.Time) []companyInvite {
+	active := []companyInvite{}
+	for _, inv := range invites {
+		expires, err := time.Parse(time.RFC3339, inv.ExpiresAt)
+		if err != nil || !expires.After(now) {
+			continue
+		}
+		active = append(active, inv)
+	}
+	return active
+}
+
 func validCompanyAccess(access *companyAccess) bool {
 	if access == nil {
 		return true
@@ -84,6 +141,16 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 			continue
 		}
 		uid := permissionIdentity("accounts.google.com/" + request.Subject)
+		if action == "company-approved" && len(next.AutoExcluded) > 0 {
+			for devID, receipt := range next.Receipts {
+				if !receipt.Workload && receipt.Original.Email == request.Email && googleSubject(receipt.ProviderID) == request.Subject {
+					delete(next.AutoExcluded, devID)
+				}
+			}
+			if len(next.AutoExcluded) == 0 {
+				next.AutoExcluded = nil
+			}
+		}
 		for i := range next.UserAccess {
 			entry := &next.UserAccess[i]
 			if request.Status == "revoked" {
@@ -167,6 +234,12 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 		mine, approved := memberRequestsView(w.state.Requests, s.subject)
 		blocked := w.state.Blocked != ""
 		w.mu.RUnlock()
+		if !approved && s.subject != "" && a.redeemCompanyInvite(s.email, s.subject) {
+			w.mu.RLock()
+			mine, approved = memberRequestsView(w.state.Requests, s.subject)
+			blocked = w.state.Blocked != ""
+			w.mu.RUnlock()
+		}
 		if !approved {
 			respond(out, 200, map[string]any{
 				"email":        s.email,
@@ -573,7 +646,9 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 		if candidate.ID != in.ID {
 			continue
 		}
-		if (in.Decision == "revoked" && candidate.Status != "approved") || (in.Decision != "revoked" && candidate.Status != "pending") {
+		if (in.Decision == "revoked" && candidate.Status != "approved") ||
+			(in.Decision == "rejected" && candidate.Status != "pending") ||
+			(in.Decision == "approved" && candidate.Status != "pending" && candidate.Status != "revoked") {
 			w.mu.Unlock()
 			fail(out, 409, "This request has already been reviewed")
 			return
@@ -635,4 +710,275 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 		}
 	}
 	respond(out, 200, map[string]bool{"ok": true})
+}
+
+func (w *workflow) saveCompanyInvites(invites []companyInvite, who, action, id, detail string) error {
+	b, err := json.Marshal(w.state)
+	var next workflowState
+	if err != nil || json.Unmarshal(b, &next) != nil {
+		return errors.New("invite update unavailable")
+	}
+	next.Invites = invites
+	auditEntry := workflowAudit{At: nowUTC().Format(time.RFC3339), Actor: who, Action: action, Proposal: id, Revision: next.Revision, Detail: detail}
+	next.Audit = append(next.Audit, auditEntry)
+	if len(next.Audit) > 512 {
+		next.Audit = next.Audit[len(next.Audit)-512:]
+	}
+	if err := w.store.write(next); err != nil {
+		return err
+	}
+	w.state = next
+	return nil
+}
+
+func (a *app) inviteUser(out http.ResponseWriter, r *http.Request, s session) {
+	if r.Method != "POST" || a.workflow == nil || !a.o.accessWrites || s.member {
+		fail(out, 403, "Administrator review required")
+		return
+	}
+	var in struct {
+		Email      string         `json:"email"`
+		Note       string         `json:"note"`
+		AutoAccess *companyAccess `json:"auto_access"`
+	}
+	if !body(out, r, &in) {
+		return
+	}
+	email, domain, ok := normalizeInviteEmail(in.Email)
+	in.Note = strings.TrimSpace(in.Note)
+	if !ok || !requestText(in.Note, 1000) || !validCompanyAccess(in.AutoAccess) {
+		fail(out, 400, "Enter a valid company email address and an optional note of up to 1,000 characters")
+		return
+	}
+	w := a.workflow
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state.Blocked != "" || w.state.WritesPaused {
+		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
+		return
+	}
+	if !w.domains[domain] {
+		fail(out, 400, "Invitations are restricted to configured company domains")
+		return
+	}
+	if in.AutoAccess != nil {
+		if !slices.Contains(w.state.Plan.Devices, in.AutoAccess.DestinationID) || w.state.Receipts[in.AutoAccess.DestinationID].ID != in.AutoAccess.DestinationID {
+			fail(out, 409, "Select a currently approved service device")
+			return
+		}
+		if !slices.ContainsFunc(serviceInventory(w.state), func(svc serviceDefinition) bool {
+			return svc.Destination == in.AutoAccess.DestinationID && svc.Port == in.AutoAccess.Port
+		}) {
+			fail(out, 409, "Select a service from the approved service catalog")
+			return
+		}
+		if isPrivilegedService(w.state.Services, in.AutoAccess.DestinationID, in.AutoAccess.Port) {
+			fail(out, 409, "Privileged services require explicit per-device grants and cannot be assigned via company auto-access")
+			return
+		}
+	}
+	now := nowUTC()
+	active := activeCompanyInvites(w.state.Invites, now)
+	for _, inv := range active {
+		if inv.Email == email {
+			fail(out, 409, "An active invitation already exists for this email address")
+			return
+		}
+	}
+	for _, req := range w.state.Requests {
+		if strings.EqualFold(req.Email, email) && req.Status == "approved" {
+			fail(out, 409, "This email address already has approved company access")
+			return
+		}
+	}
+	if len(active) >= 512 {
+		fail(out, 429, "Invitation limit reached")
+		return
+	}
+	inv := companyInvite{
+		ID:         randomToken(),
+		Email:      email,
+		Note:       in.Note,
+		AutoAccess: in.AutoAccess,
+		InvitedBy:  actor(s),
+		CreatedAt:  now.Format(time.RFC3339),
+		ExpiresAt:  now.Add(inviteTTL).Format(time.RFC3339),
+	}
+	detail := "invited " + email
+	if inv.AutoAccess != nil {
+		detail += fmt.Sprintf(" with automatic access %s on %s %s", inv.AutoAccess.Service, inv.AutoAccess.DestinationID, inv.AutoAccess.Port)
+	}
+	next := append(active, inv)
+	if err := w.saveCompanyInvites(next, actor(s), "company-invited", inv.ID, detail); err != nil {
+		fail(out, 503, "The invitation could not be saved; try again")
+		return
+	}
+	startURL := "/start"
+	if a.o.origin != "" {
+		startURL = strings.TrimRight(a.o.origin, "/") + "/start"
+	}
+	respond(out, 201, map[string]string{
+		"id":         inv.ID,
+		"email":      inv.Email,
+		"expires_at": inv.ExpiresAt,
+		"start_url":  startURL,
+	})
+}
+
+func (a *app) cancelInvite(out http.ResponseWriter, r *http.Request, s session) {
+	if r.Method != "POST" || a.workflow == nil || !a.o.accessWrites || s.member {
+		fail(out, 403, "Administrator review required")
+		return
+	}
+	var in struct {
+		ID string `json:"id"`
+	}
+	if !body(out, r, &in) {
+		return
+	}
+	w := a.workflow
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state.Blocked != "" || w.state.WritesPaused {
+		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
+		return
+	}
+	now := nowUTC()
+	next := make([]companyInvite, 0, len(w.state.Invites))
+	var cancelled *companyInvite
+	for _, inv := range w.state.Invites {
+		if inv.ID == in.ID {
+			copyInv := inv
+			cancelled = &copyInv
+			continue
+		}
+		if exp, err := time.Parse(time.RFC3339, inv.ExpiresAt); err == nil && exp.After(now) {
+			next = append(next, inv)
+		}
+	}
+	if cancelled == nil {
+		fail(out, 404, "Invitation not found")
+		return
+	}
+	if err := w.saveCompanyInvites(next, actor(s), "company-invite-cancelled", cancelled.ID, "cancelled invite for "+cancelled.Email); err != nil {
+		fail(out, 503, "The invitation could not be cancelled; try again")
+		return
+	}
+	respond(out, 200, map[string]bool{"ok": true})
+}
+
+// redeemCompanyInvite binds an active email invitation to the verified Google
+// subject upon sign-in at /start, converting it into an approved companyRequest.
+func (a *app) redeemCompanyInvite(email, subject string) bool {
+	if a == nil || a.workflow == nil || !googleMemberSubject.MatchString(subject) {
+		return false
+	}
+	normalized, domain, ok := normalizeInviteEmail(email)
+	if !ok {
+		return false
+	}
+	w := a.workflow
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state.Blocked != "" || w.state.WritesPaused || !w.domains[domain] || len(w.state.Invites) == 0 {
+		return false
+	}
+	now := nowUTC()
+	var matched *companyInvite
+	remaining := make([]companyInvite, 0, len(w.state.Invites))
+	for _, inv := range w.state.Invites {
+		exp, err := time.Parse(time.RFC3339, inv.ExpiresAt)
+		if err != nil || !exp.After(now) {
+			continue
+		}
+		if matched == nil && strings.EqualFold(inv.Email, normalized) {
+			copyInv := inv
+			matched = &copyInv
+			continue
+		}
+		remaining = append(remaining, inv)
+	}
+	if matched == nil {
+		return false
+	}
+	var autoAccess *companyAccess
+	if matched.AutoAccess != nil &&
+		slices.Contains(w.state.Plan.Devices, matched.AutoAccess.DestinationID) &&
+		w.state.Receipts[matched.AutoAccess.DestinationID].ID == matched.AutoAccess.DestinationID &&
+		slices.ContainsFunc(serviceInventory(w.state), func(svc serviceDefinition) bool {
+			return svc.Destination == matched.AutoAccess.DestinationID && svc.Port == matched.AutoAccess.Port
+		}) &&
+		!isPrivilegedService(w.state.Services, matched.AutoAccess.DestinationID, matched.AutoAccess.Port) {
+		copyAccess := *matched.AutoAccess
+		autoAccess = &copyAccess
+	}
+	if len(w.state.Requests) >= 512 {
+		return false
+	}
+	reason := "Invited by " + matched.InvitedBy
+	if len(reason) > 1000 {
+		reason = reason[:1000]
+	}
+	b, err := json.Marshal(w.state)
+	var next workflowState
+	if err != nil || json.Unmarshal(b, &next) != nil {
+		return false
+	}
+	reqID := randomToken()
+	req := companyRequest{
+		ID:         reqID,
+		Subject:    subject,
+		Email:      normalized,
+		Reason:     reason,
+		Status:     "approved",
+		CreatedAt:  matched.CreatedAt,
+		ReviewedAt: now.Format(time.RFC3339),
+		Reviewer:   matched.InvitedBy,
+		Note:       matched.Note,
+		AutoAccess: autoAccess,
+	}
+	next.Invites = remaining
+	next.Requests = append(next.Requests, req)
+	uid := permissionIdentity("accounts.google.com/" + subject)
+	if autoAccess != nil && uid != "" {
+		for i := range next.UserAccess {
+			entry := &next.UserAccess[i]
+			if entry.Destination == autoAccess.DestinationID && entry.Port == autoAccess.Port && !isPrivilegedService(next.Services, entry.Destination, entry.Port) && !slices.Contains(entry.Users, uid) {
+				entry.Users = append(entry.Users, uid)
+			}
+		}
+	}
+	if len(next.AutoExcluded) > 0 {
+		for devID, receipt := range next.Receipts {
+			if !receipt.Workload && receipt.Original.Email == normalized && googleSubject(receipt.ProviderID) == subject {
+				delete(next.AutoExcluded, devID)
+			}
+		}
+		if len(next.AutoExcluded) == 0 {
+			next.AutoExcluded = nil
+		}
+	}
+	if digest(next.UserAccess) != digest(w.state.UserAccess) {
+		next.Revision++
+	}
+	detail := "redeemed invite " + matched.ID + " for " + normalized
+	if autoAccess != nil {
+		detail += fmt.Sprintf(" with automatic access %s on %s %s", autoAccess.Service, autoAccess.DestinationID, autoAccess.Port)
+	}
+	next.Audit = append(next.Audit, workflowAudit{
+		At:       now.Format(time.RFC3339),
+		Actor:    normalized + " [" + subject + "]",
+		Action:   "company-invite-redeemed",
+		Proposal: reqID,
+		Revision: next.Revision,
+		Detail:   detail,
+	})
+	if len(next.Audit) > 512 {
+		next.Audit = next.Audit[len(next.Audit)-512:]
+	}
+	if err := w.store.write(next); err != nil {
+		return false
+	}
+	w.state = next
+	return true
 }

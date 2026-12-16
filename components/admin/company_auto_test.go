@@ -156,3 +156,49 @@ func TestCompanyAutoAccessRequiresCatalogService(t *testing.T) {
 		t.Fatalf("audit lacks automatic access target: %+v", audit)
 	}
 }
+
+func TestRevokedCompanyUserCanBeReapprovedAndDevicesReadmitted(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.workflow.state.Services = []serviceDefinition{{Name: "Satellite", Destination: "2", Port: "tcp:8443"}}
+	f.a.workflow.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", &companyAccess{Service: "Satellite", DestinationID: "2", Port: "tcp:8443"})}
+	f.nodes = append(f.nodes, enrolledCompanyNode("3", "alice@example.com", "subject-1"))
+	runAutomaticAdmission(t, f)
+	id := f.a.workflow.state.Requests[0].ID
+
+	// Revoke company access: withdraws devices "1" and "3" and records AutoExcluded.
+	r := call(f.a, "POST", "/api/requests/review", `{"id":"`+id+`","decision":"revoked"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if r.Code != 200 {
+		t.Fatalf("revoke: %d %s", r.Code, r.Body.String())
+	}
+	if f.a.workflow.state.Requests[0].Status != "revoked" || slices.Contains(f.a.workflow.state.Plan.Devices, "3") {
+		t.Fatalf("expected revoked status and withdrawn device 3: %+v", f.a.workflow.state.Plan.Devices)
+	}
+	if _, excluded := f.a.workflow.state.AutoExcluded["3"]; !excluded {
+		t.Fatalf("expected AutoExcluded entry for withdrawn device 3: %+v", f.a.workflow.state.AutoExcluded)
+	}
+
+	// Re-approve the revoked request with a catalog service grant.
+	body := `{"id":"` + id + `","decision":"approved","note":"Returning contractor","auto_access":{"service":"Satellite","destination_id":"2","port":"tcp:8443"}}`
+	r = call(f.a, "POST", "/api/requests/review", body, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if r.Code != 200 {
+		t.Fatalf("re-approve: %d %s", r.Code, r.Body.String())
+	}
+	if f.a.workflow.state.Requests[0].Status != "approved" {
+		t.Fatalf("expected approved status after re-approval, got %q", f.a.workflow.state.Requests[0].Status)
+	}
+	if _, excluded := f.a.workflow.state.AutoExcluded["3"]; excluded {
+		t.Fatalf("stale AutoExcluded entry was not cleared on re-approval: %+v", f.a.workflow.state.AutoExcluded)
+	}
+	audit := f.a.workflow.state.Audit[len(f.a.workflow.state.Audit)-1]
+	if audit.Action != "company-approved" || audit.Proposal != id {
+		t.Fatalf("unexpected re-approval audit entry: %+v", audit)
+	}
+
+	// Automatic admission now re-admits alice's eligible device "3" and restores service grant.
+	runAutomaticAdmission(t, f)
+	if !slices.Contains(f.a.workflow.state.Plan.Devices, "3") {
+		t.Fatalf("eligible device 3 was not re-admitted after re-approval: %+v", f.a.workflow.state.Plan.Devices)
+	}
+}
+
