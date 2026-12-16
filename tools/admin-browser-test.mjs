@@ -3183,3 +3183,132 @@ test("device approval expiry requires confirmation and sends a bounded workflow 
     await action;
   }
 });
+
+test("SSH logins card shows origin badges, hides Edit/Revoke for config-pinned rules, and creates/reviews proposals", async () => {
+  const h = await signedIn();
+  const sshWorkflow = structuredClone(workflowFixture);
+  sshWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: ["1"], status: "approved" },
+  ];
+  sshWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  sshWorkflow.plan = {
+    device_ids: ["1", "2"],
+    teams: [{ name: "ops", device_ids: ["1"] }],
+    grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:22"] }],
+  };
+  sshWorkflow.ssh_rules = [
+    {
+      type: "identity",
+      origin: "ledger",
+      source_user_id: "a".repeat(64),
+      source_email: "alice@example.com",
+      destination_id: "2",
+      user: "deploy",
+      action: "check",
+      check_period: "12h",
+      active: true,
+    },
+    {
+      type: "device",
+      origin: "config",
+      source_id: "1",
+      destination_id: "2",
+      user: "reviewer",
+      action: "accept",
+      active: true,
+    },
+  ];
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+
+  const rows = h.element("main").querySelectorAll(".ssh-rule-row");
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].textContent, /alice@example\.com -> prod-bastion \(#2\) as deploy · check every 12h/);
+  assert.ok(rows[0].querySelectorAll("button").some(b => b.textContent === "Edit"));
+  assert.ok(rows[0].querySelectorAll("button").some(b => b.textContent === "Revoke"));
+  assert.match(rows[1].textContent, /dev-laptop \(#1\) -> prod-bastion \(#2\) as reviewer · accept/);
+  assert.match(rows[1].textContent, /Config-pinned/);
+  assert.equal(rows[1].querySelectorAll("button").length, 0);
+
+  // Open Add SSH rule modal and verify segmented toggle + live preview + proposal submit.
+  const addBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule");
+  assert.ok(addBtn);
+  await addBtn.dispatch("click");
+  const modal = h.element("modal");
+  assert.match(modal.textContent, /Add SSH rule/);
+  assert.match(modal.textContent, /Verified user \(identity\)/);
+  assert.match(modal.textContent, /Approved device/);
+
+  const hostInput = modal.querySelector("#ssh-host-account");
+  hostInput.value = "opsuser";
+  await hostInput.dispatch("input");
+  assert.match(modal.querySelector(".ssh-preview-line").textContent, /alice@example\.com -> prod-bastion \(#2\) as opsuser · check every 12h · Active \(tcp:22 granted\)/);
+
+  const createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+  const proposeAction = createBtn.dispatch("click");
+  const req = h.take("/api/workflow/ssh-propose");
+  assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
+  const body = JSON.parse(req.options.body);
+  assert.equal(body.ssh_operation, "add");
+  assert.equal(body.ssh_rule.type, "identity");
+  assert.equal(body.ssh_rule.source_user_id, "a".repeat(64));
+  assert.equal(body.ssh_rule.destination_id, "2");
+  assert.equal(body.ssh_rule.user, "opsuser");
+  assert.equal(body.ssh_rule.action, "check");
+  assert.equal(body.ssh_rule.check_period, "12h");
+  req.reply({
+    ok: true,
+    proposal_id: "prop-ssh-1",
+    projected_ssh: [{ source_id: "1", destination_id: "2", user: "opsuser", action: "check", check_period: "12h", active: true }],
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: sshWorkflow });
+  await proposeAction;
+  assert.match(h.element("modal").textContent, /Review SSH rule proposal/);
+  assert.ok(h.element("modal").querySelectorAll("button").some(b => b.textContent === "Approve and apply"));
+});
+
+test("Revoke SSH rule opens removal confirmation dialog and sends revoke operation", async () => {
+  const h = await signedIn();
+  const sshWorkflow = structuredClone(workflowFixture);
+  sshWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: ["1"], status: "approved" },
+  ];
+  sshWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  sshWorkflow.ssh_rules = [
+    {
+      type: "identity",
+      origin: "ledger",
+      source_user_id: "a".repeat(64),
+      source_email: "alice@example.com",
+      destination_id: "2",
+      user: "deploy",
+      action: "check",
+      check_period: "12h",
+      active: true,
+    },
+  ];
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+  const revokeBtn = h.element("main").querySelectorAll(".ssh-revoke-btn")[0];
+  await revokeBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /Revoke SSH rule/);
+  assert.match(h.element("modal").querySelector(".ssh-diff-removed").textContent, /alice@example\.com -> prod-bastion \(#2\) as deploy/);
+
+  const confirmBtn = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Create revoke proposal");
+  const revokeAction = confirmBtn.dispatch("click");
+  const req = h.take("/api/workflow/ssh-propose");
+  const body = JSON.parse(req.options.body);
+  assert.equal(body.ssh_operation, "revoke");
+  assert.equal(body.ssh_rule.user, "deploy");
+  req.reply({ ok: true, proposal_id: "prop-ssh-2", projected_ssh: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: sshWorkflow });
+  await revokeAction;
+  assert.match(h.element("modal").textContent, /Review SSH rule revocation/);
+});
+

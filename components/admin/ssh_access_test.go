@@ -143,3 +143,353 @@ func TestSSHConfigDriftIsAppliedByReconciler(t *testing.T) {
 		t.Fatalf("removed SSH pin still enforced: %s", f.policy)
 	}
 }
+
+func TestSSHIdentityActionAndCheckPeriodValidation(t *testing.T) {
+	w := &workflow{domains: map[string]bool{"example.com": true}}
+	base := sshIdentityAccess{
+		Subject:                "subject-1",
+		Email:                  "alice@example.com",
+		Destination:            "2",
+		DestinationFingerprint: strings.Repeat("b", 64),
+		User:                   "deploy",
+	}
+	for _, c := range []struct {
+		name, action, period, user string
+		ok                         bool
+	}{
+		{"default accept", "", "", "deploy", true},
+		{"explicit accept", "accept", "", "deploy", true},
+		{"check default period", "check", "", "deploy", true},
+		{"check 1m", "check", "1m", "deploy", true},
+		{"check 12h", "check", "12h", "deploy", true},
+		{"check 168h", "check", "168h", "deploy", true},
+		{"accept with period", "accept", "12h", "deploy", false},
+		{"check below min", "check", "30s", "deploy", false},
+		{"check above max", "check", "169h", "deploy", false},
+		{"check invalid duration", "check", "soon", "deploy", false},
+		{"invalid action", "deny", "", "deploy", false},
+		{"root forbidden", "accept", "", "root", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := base
+			r.Action = c.action
+			r.CheckPeriod = c.period
+			r.User = c.user
+			if (w.validateSSHIdentityAccess([]sshIdentityAccess{r}) == nil) != c.ok {
+				t.Fatalf("case %s: want ok=%v, got err=%v", c.name, c.ok, w.validateSSHIdentityAccess([]sshIdentityAccess{r}))
+			}
+		})
+	}
+	if err := w.validateSSHIdentityAccess([]sshIdentityAccess{base, base}); err == nil {
+		t.Fatal("accepted duplicate identity rule")
+	}
+}
+
+func TestLedgerSSHProposalAddEditRevokeIdentityAndDevice(t *testing.T) {
+	f := newApprovalFixture(t)
+	plan := fixturePlan()
+	plan.Grants[0].Ports = []string{"tcp:22"}
+	id := f.propose(t, plan)
+	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
+		t.Fatalf("approve base plan failed: %d %s", r.Code, r.Body.String())
+	}
+
+	// Keep a startup config-pinned rule to verify merging and read-only enforcement.
+	w := f.a.workflow
+	configPin := sshAccessPin{
+		Source:                 "1",
+		Destination:            "2",
+		SourceFingerprint:      w.state.Receipts["1"].Fingerprint,
+		DestinationFingerprint: w.state.Receipts["2"].Fingerprint,
+		User:                   "configuser",
+		Action:                 "accept",
+	}
+	w.sshAccess = []sshAccessPin{configPin}
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("reconcile startup config pin: %v", err)
+	}
+
+	aliceID := permissionIdentity("accounts.google.com/subject-1")
+	snap := func() *workflowView {
+		v, err := f.a.workflowSnapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	// 1. Add identity-based SSH rule with check mode and 12h period (no hashes supplied).
+	v := snap()
+	r := f.request("ssh-propose", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule": map[string]any{
+			"type":           "identity",
+			"source_user_id": aliceID,
+			"destination_id": "2",
+			"user":           "deploy",
+			"action":         "check",
+			"check_period":   "12h",
+		},
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"comment":   "Grant deploy SSH to Alice",
+	})
+	if r.Code != 200 {
+		t.Fatalf("ssh-propose add identity failed: %d %s", r.Code, r.Body.String())
+	}
+	var propResp struct {
+		ProposalID   string            `json:"proposal_id"`
+		ProjectedSSH []sshAccessStatus `json:"projected_ssh"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &propResp); err != nil || propResp.ProposalID == "" {
+		t.Fatalf("bad ssh-propose response: %s", r.Body.String())
+	}
+	// Verify pending proposal shows projected SSH login before approval.
+	v = snap()
+	projected := v.ProposalSSH[propResp.ProposalID]
+	if len(projected) != 2 {
+		t.Fatalf("expected 2 projected SSH logins (config + proposed identity), got %+v", projected)
+	}
+	if projected[1].User != "deploy" || projected[1].Action != "check" || projected[1].CheckPeriod != "12h" || !projected[1].Active {
+		t.Fatalf("unexpected projected identity SSH status: %+v", projected[1])
+	}
+	// Approve and verify Headscale policy + ledger persistence.
+	if r := f.request("approve", map[string]string{"id": propResp.ProposalID}); r.Code != 200 {
+		t.Fatalf("approve identity SSH failed: %d %s", r.Code, r.Body.String())
+	}
+	var pol compiledPolicy
+	if err := json.Unmarshal([]byte(f.policy), &pol); err != nil || len(pol.SSH) != 2 {
+		t.Fatalf("expected 2 compiled SSH rules in Headscale policy, got %s", f.policy)
+	}
+	if pol.SSH[1].Action != "check" || pol.SSH[1].CheckPeriod != "12h" || pol.SSH[1].Users[0] != "deploy" {
+		t.Fatalf("unexpected compiled identity SSH rule: %+v", pol.SSH[1])
+	}
+	// Verify session remains valid and workflowView labels origins properly.
+	v = snap()
+	if len(v.SSHRules) != 2 || v.SSHRules[0].Origin != "ledger" || v.SSHRules[1].Origin != "config" {
+		t.Fatalf("unexpected ssh_rules origins: %+v", v.SSHRules)
+	}
+
+	// 2. Edit the ledger identity rule (update check_period to 24h and user to ops).
+	r = f.request("ssh-propose", map[string]any{
+		"ssh_operation": "edit",
+		"ssh_target": map[string]any{
+			"type":           "identity",
+			"source_user_id": aliceID,
+			"destination_id": "2",
+			"user":           "deploy",
+		},
+		"ssh_rule": map[string]any{
+			"type":           "identity",
+			"source_user_id": aliceID,
+			"destination_id": "2",
+			"user":           "ops",
+			"action":         "check",
+			"check_period":   "24h",
+		},
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+	})
+	if r.Code != 200 {
+		t.Fatalf("ssh-propose edit failed: %d %s", r.Code, r.Body.String())
+	}
+	json.Unmarshal(r.Body.Bytes(), &propResp)
+	if r := f.request("approve", map[string]string{"id": propResp.ProposalID}); r.Code != 200 {
+		t.Fatalf("approve edit failed: %d %s", r.Code, r.Body.String())
+	}
+	pol = compiledPolicy{}
+	if err := json.Unmarshal([]byte(f.policy), &pol); err != nil || len(pol.SSH) != 2 || pol.SSH[1].Users[0] != "ops" || pol.SSH[1].CheckPeriod != "24h" {
+		t.Fatalf("edited SSH rule not applied: %s", f.policy)
+	}
+
+	// 3. Add a device-pinned SSH rule.
+	v = snap()
+	r = f.request("ssh-propose", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule": map[string]any{
+			"type":           "device",
+			"source_id":      "1",
+			"destination_id": "2",
+			"user":           "maintainer",
+			"action":         "accept",
+		},
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+	})
+	if r.Code != 200 {
+		t.Fatalf("ssh-propose add device failed: %d %s", r.Code, r.Body.String())
+	}
+	json.Unmarshal(r.Body.Bytes(), &propResp)
+	if r := f.request("approve", map[string]string{"id": propResp.ProposalID}); r.Code != 200 {
+		t.Fatalf("approve device SSH failed: %d %s", r.Code, r.Body.String())
+	}
+	var saved workflowState
+	if ok, err := w.store.read(&saved); err != nil || !ok || len(saved.SSHAccess) != 1 || len(saved.SSHIdentityAccess) != 1 {
+		t.Fatalf("ledger did not persist SSH rules: ok=%v err=%v dev=%d id=%d", ok, err, len(saved.SSHAccess), len(saved.SSHIdentityAccess))
+	}
+
+	// 4. Revoke both ledger rules and verify empty slices persist cleanly.
+	v = snap()
+	r = f.request("ssh-propose", map[string]any{
+		"ssh_operation": "revoke",
+		"ssh_rule": map[string]any{
+			"type":           "identity",
+			"source_user_id": aliceID,
+			"destination_id": "2",
+			"user":           "ops",
+		},
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+	})
+	if r.Code != 200 {
+		t.Fatalf("ssh-propose revoke identity failed: %d %s", r.Code, r.Body.String())
+	}
+	json.Unmarshal(r.Body.Bytes(), &propResp)
+	if r := f.request("approve", map[string]string{"id": propResp.ProposalID}); r.Code != 200 {
+		t.Fatalf("approve revoke identity failed: %d %s", r.Code, r.Body.String())
+	}
+	v = snap()
+	r = f.request("ssh-propose", map[string]any{
+		"ssh_operation": "revoke",
+		"ssh_rule": map[string]any{
+			"type":           "device",
+			"source_id":      "1",
+			"destination_id": "2",
+			"user":           "maintainer",
+		},
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+	})
+	if r.Code != 200 {
+		t.Fatalf("ssh-propose revoke device failed: %d %s", r.Code, r.Body.String())
+	}
+	json.Unmarshal(r.Body.Bytes(), &propResp)
+	if r := f.request("approve", map[string]string{"id": propResp.ProposalID}); r.Code != 200 {
+		t.Fatalf("approve revoke device failed: %d %s", r.Code, r.Body.String())
+	}
+	saved = workflowState{}
+	if ok, err := w.store.read(&saved); err != nil || !ok || len(saved.SSHAccess) != 0 || len(saved.SSHIdentityAccess) != 0 {
+		t.Fatalf("revoked SSH rules still in ledger: dev=%d id=%d", len(saved.SSHAccess), len(saved.SSHIdentityAccess))
+	}
+	// Startup config-pinned rule remains active in Headscale policy.
+	pol = compiledPolicy{}
+	if err := json.Unmarshal([]byte(f.policy), &pol); err != nil || len(pol.SSH) != 1 || pol.SSH[0].Users[0] != "configuser" {
+		t.Fatalf("startup config pin did not survive ledger revocations: %s", f.policy)
+	}
+}
+
+func TestLedgerSSHProposalValidationAndGuardrails(t *testing.T) {
+	f := newApprovalFixture(t)
+	// Approve base plan WITHOUT tcp:22 to verify SSH rules never create tcp:22 grants.
+	f.approve(t)
+	w := f.a.workflow
+	w.sshAccess = []sshAccessPin{{
+		Source:                 "1",
+		Destination:            "2",
+		SourceFingerprint:      w.state.Receipts["1"].Fingerprint,
+		DestinationFingerprint: w.state.Receipts["2"].Fingerprint,
+		User:                   "configuser",
+		Action:                 "accept",
+	}}
+	aliceID := permissionIdentity("accounts.google.com/subject-1")
+	v, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertRejected := func(name string, payload map[string]any, wantSubstr string) {
+		t.Helper()
+		r := f.request("ssh-propose", payload)
+		if r.Code != 409 {
+			t.Fatalf("%s: expected 409, got %d: %s", name, r.Code, r.Body.String())
+		}
+		if wantSubstr != "" && !strings.Contains(strings.ToLower(r.Body.String()), strings.ToLower(wantSubstr)) {
+			t.Fatalf("%s: expected error containing %q, got %s", name, wantSubstr, r.Body.String())
+		}
+	}
+
+	// Stale revision
+	assertRejected("stale revision", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "accept"},
+		"revision":      v.Revision + 1,
+		"inventory":     v.Inventory,
+	}, "revision")
+
+	// Changed inventory digest
+	assertRejected("changed inventory", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "accept"},
+		"revision":      v.Revision,
+		"inventory":     strings.Repeat("0", 64),
+	}, "inventory")
+
+	// Root account
+	assertRejected("root account", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "root", "action": "accept"},
+		"revision":      v.Revision,
+		"inventory":     v.Inventory,
+	}, "root")
+
+	// Invalid check period
+	assertRejected("invalid check period", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "check", "check_period": "200h"},
+		"revision":      v.Revision,
+		"inventory":     v.Inventory,
+	}, "1m and 168h")
+
+	// Unapproved destination
+	assertRejected("unapproved destination", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "99", "user": "deploy", "action": "accept"},
+		"revision":      v.Revision,
+		"inventory":     v.Inventory,
+	}, "approved")
+
+	// Duplicate of startup workflow.json rule
+	assertRejected("duplicate of config pin", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule":      map[string]any{"type": "device", "source_id": "1", "destination_id": "2", "user": "configuser", "action": "accept"},
+		"revision":      v.Revision,
+		"inventory":     v.Inventory,
+	}, "workflow.json")
+
+	// Revoking startup workflow.json rule is forbidden
+	assertRejected("revoke config pin", map[string]any{
+		"ssh_operation": "revoke",
+		"ssh_rule":      map[string]any{"type": "device", "source_id": "1", "destination_id": "2", "user": "configuser"},
+		"revision":      v.Revision,
+		"inventory":     v.Inventory,
+	}, "read-only")
+
+	// Adding SSH rule without tcp:22 grant succeeds as inactive and never creates a tcp:22 grant.
+	r := f.request("ssh-propose", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule":      map[string]any{"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "check", "check_period": "12h"},
+		"revision":      v.Revision,
+		"inventory":     v.Inventory,
+	})
+	if r.Code != 200 {
+		t.Fatalf("add inactive SSH rule failed: %d %s", r.Code, r.Body.String())
+	}
+	var resp struct {
+		ProposalID string `json:"proposal_id"`
+	}
+	json.Unmarshal(r.Body.Bytes(), &resp)
+	if r := f.request("approve", map[string]string{"id": resp.ProposalID}); r.Code != 200 {
+		t.Fatalf("approve inactive SSH rule failed: %d %s", r.Code, r.Body.String())
+	}
+	var pol compiledPolicy
+	if err := json.Unmarshal([]byte(f.policy), &pol); err != nil || len(pol.SSH) != 0 {
+		t.Fatalf("SSH rule activated without tcp:22 grant: %s", f.policy)
+	}
+	for _, g := range pol.Grants {
+		for _, port := range g.IP {
+			if port == "tcp:22" {
+				t.Fatalf("SSH rule unexpectedly created tcp:22 grant: %s", f.policy)
+			}
+		}
+	}
+}

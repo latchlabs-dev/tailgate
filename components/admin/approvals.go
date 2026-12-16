@@ -74,15 +74,17 @@ type workloadPin struct {
 	Expiry      string `json:"expiry"`
 }
 type accessProposal struct {
-	UserAccess []userServiceAccess `json:"user_access,omitempty"`
-	ID         string              `json:"id"`
-	Revision   uint64              `json:"revision"`
-	Inventory  string              `json:"inventory"`
-	Plan       accessPlan          `json:"plan"`
-	Comment    string              `json:"comment"`
-	Status     string              `json:"status"`
-	CreatedAt  string              `json:"created_at"`
-	Actor      string              `json:"actor"`
+	UserAccess        []userServiceAccess  `json:"user_access,omitempty"`
+	SSHAccess         *[]sshAccessPin      `json:"ssh_access,omitempty"`
+	SSHIdentityAccess *[]sshIdentityAccess `json:"ssh_identity_access,omitempty"`
+	ID                string               `json:"id"`
+	Revision          uint64               `json:"revision"`
+	Inventory         string               `json:"inventory"`
+	Plan              accessPlan           `json:"plan"`
+	Comment           string               `json:"comment"`
+	Status            string               `json:"status"`
+	CreatedAt         string               `json:"created_at"`
+	Actor             string               `json:"actor"`
 }
 type workflowAudit struct {
 	At       string `json:"at"`
@@ -100,6 +102,8 @@ type workflowState struct {
 	InventoryGrants     []compiledGrant              `json:"inventory_grants,omitempty"`
 	UserAccess          []userServiceAccess          `json:"user_access,omitempty"`
 	Services            []serviceDefinition          `json:"services,omitempty"`
+	SSHAccess           []sshAccessPin               `json:"ssh_access,omitempty"`
+	SSHIdentityAccess   []sshIdentityAccess          `json:"ssh_identity_access,omitempty"`
 	Version             int                          `json:"version"`
 	Revision            uint64                       `json:"revision"`
 	Plan                accessPlan                   `json:"plan"`
@@ -187,6 +191,7 @@ type workflowView struct {
 	// SSH logins the applied plan activates, and those each pending proposal
 	// would activate, so reviewers see host-account access before approving.
 	SSHAccess     []sshAccessStatus            `json:"ssh_access"`
+	SSHRules      []sshRuleView                `json:"ssh_rules,omitempty"`
 	ProposalSSH   map[string][]sshAccessStatus `json:"proposal_ssh_access"`
 	ProposalEdges map[string]planEdgeDiff      `json:"proposal_edges,omitempty"`
 }
@@ -301,6 +306,14 @@ func loadWorkflow(path string) (*workflow, error) {
 		return nil, err
 	}
 	if err := validateUserAccessAgainstServices(w.state.UserAccess, w.state.Services); err != nil {
+		w.store.close()
+		return nil, err
+	}
+	if err := validateSSHAccess(w.state.SSHAccess); err != nil {
+		w.store.close()
+		return nil, err
+	}
+	if err := w.validateSSHIdentityAccess(w.state.SSHIdentityAccess); err != nil {
 		w.store.close()
 		return nil, err
 	}
@@ -879,6 +892,7 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 	}
 	effectivePlan := w.effectiveBaselinePlan()
 	v.SSHAccess = w.sshAccessUnder(effectivePlan)
+	v.SSHRules = w.sshRuleViews(effectivePlan, w.state.Receipts)
 	activeInvGrants := w.activeInventoryGrantsFor(effectivePlan, w.state.InventoryGrants, w.state.InventoryExpires, guardOK, now)
 	grantCounts := activeGrantCounts(effectivePlan, activeInvGrants, v.SSHAccess, w.state.Receipts)
 	dupHostnames := duplicateHostnamesByNode(nodes)
@@ -930,7 +944,7 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 	v.ProposalEdges = map[string]planEdgeDiff{}
 	for _, p := range w.state.Proposals {
 		if p.Status == "pending" {
-			v.ProposalSSH[p.ID] = w.sshAccessProjected(p.Plan, nodes)
+			v.ProposalSSH[p.ID] = w.sshAccessProjectedFor(p.Plan, nodes, p.SSHAccess, p.SSHIdentityAccess)
 			added, removed := diffPlanEdges(w.state.Plan, p.Plan)
 			v.ProposalEdges[p.ID] = planEdgeDiff{Added: added, Removed: removed}
 		}
@@ -1092,6 +1106,16 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	w.mu.RUnlock()
 	if err := validateUserAccessAgainstServices(p.UserAccess, services); err != nil {
 		return err
+	}
+	if p.SSHAccess != nil {
+		if err := validateSSHAccess(*p.SSHAccess); err != nil {
+			return err
+		}
+	}
+	if p.SSHIdentityAccess != nil {
+		if err := w.validateSSHIdentityAccess(*p.SSHIdentityAccess); err != nil {
+			return err
+		}
 	}
 	if p.Revision != revision {
 		return errors.New("proposal revision is stale")
@@ -1278,7 +1302,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			err = validatePlan(&effectivePlan, nodes, w)
 		}
 		if err == nil {
-			final, err = w.compileAccess(effectivePlan)
+			final, err = w.compileAccessWithSSH(effectivePlan, w.allSSHAccess(p.SSHAccess), w.allSSHIdentityAccess(p.SSHIdentityAccess))
 		}
 		w.mu.RUnlock()
 	}
@@ -1318,6 +1342,12 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	w.state.BlockedDetail = ""
 	if p.UserAccess != nil {
 		w.state.UserAccess = p.UserAccess
+	}
+	if p.SSHAccess != nil {
+		w.state.SSHAccess = slices.Clone(*p.SSHAccess)
+	}
+	if p.SSHIdentityAccess != nil {
+		w.state.SSHIdentityAccess = slices.Clone(*p.SSHIdentityAccess)
 	}
 	w.state.PolicyHash, _ = canonicalPolicy(final)
 	w.state.Pending = ""
@@ -1359,6 +1389,9 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		Port              string            `json:"port"`
 		UserIDs           []string          `json:"user_ids"`
 		Service           serviceDefinition `json:"service"`
+		SSHOperation      string            `json:"ssh_operation"`
+		SSHRule           *sshRuleRequest   `json:"ssh_rule"`
+		SSHTarget         *sshRuleRequest   `json:"ssh_target"`
 		Revision          uint64            `json:"revision"`
 		Inventory         string            `json:"inventory"`
 		Plan              accessPlan        `json:"plan"`
@@ -1399,7 +1432,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		}
 	case "/api/workflow/service-save":
 		err = a.saveService(ctx, in.Service, in.Revision, in.Inventory, actor(s))
-	case "/api/workflow/propose", "/api/workflow/service-propose":
+	case "/api/workflow/propose", "/api/workflow/service-propose", "/api/workflow/ssh-propose":
 		w.mu.RLock()
 		blocked := w.state.Blocked != ""
 		paused := w.state.WritesPaused
@@ -1433,9 +1466,20 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			w.mu.Unlock()
 			break
 		}
-		var userAccess []userServiceAccess
+		var (
+			userAccess        []userServiceAccess
+			sshAccess         *[]sshAccessPin
+			sshIdentityAccess *[]sshIdentityAccess
+		)
 		if r.URL.Path == "/api/workflow/service-propose" {
 			in.Plan, userAccess, err = a.servicePermissionPlan(nodes, in.Destination, in.Port, in.UserIDs)
+			if err != nil {
+				w.mu.Unlock()
+				break
+			}
+		} else if r.URL.Path == "/api/workflow/ssh-propose" {
+			in.Plan = copyPlan(w.state.Plan)
+			sshAccess, sshIdentityAccess, err = w.proposeSSHRule(nodes, in.SSHOperation, in.SSHRule, in.SSHTarget)
 			if err != nil {
 				w.mu.Unlock()
 				break
@@ -1449,7 +1493,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		if userAccess == nil && len(w.state.UserAccess) > 0 {
 			in.Plan = compileUserServices(in.Plan, w.state.UserAccess, nodes, w)
 		}
-		if r.URL.Path == "/api/workflow/service-propose" && len(w.state.Quarantined) > 0 {
+		if (r.URL.Path == "/api/workflow/service-propose" || r.URL.Path == "/api/workflow/ssh-propose") && len(w.state.Quarantined) > 0 {
 			if err = canonicalizePlan(&in.Plan); err != nil {
 				w.mu.Unlock()
 				break
@@ -1482,13 +1526,15 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		}
 		id := randomToken()
 		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, in.Plan)
-		w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
+		projectedSSH := w.sshAccessProjectedFor(in.Plan, nodes, sshAccess, sshIdentityAccess)
+		w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, SSHAccess: sshAccess, SSHIdentityAccess: sshIdentityAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
 		w.record(actor(s), "proposed", id)
 		err = w.store.write(w.state)
 		w.mu.Unlock()
 		response["proposal_id"] = id
 		response["added_edges"] = addedEdges
 		response["removed_edges"] = removedEdges
+		response["projected_ssh"] = projectedSSH
 	case "/api/workflow/approve":
 		err = a.applyProposal(ctx, in.ID, actor(s))
 	case "/api/workflow/reject":

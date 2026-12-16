@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 )
 
 // An identity rule selects receipts for an exact Google account. The saved
@@ -15,22 +16,74 @@ type sshIdentityAccess struct {
 	Destination            string `json:"destination_id"`
 	DestinationFingerprint string `json:"destination_fingerprint"`
 	User                   string `json:"user"`
+	Action                 string `json:"action,omitempty"`
+	CheckPeriod            string `json:"check_period,omitempty"`
+}
+
+type sshIdentityRuleKey struct {
+	Subject                string
+	Email                  string
+	Destination            string
+	DestinationFingerprint string
+	User                   string
+}
+
+func (rule sshIdentityAccess) key() sshIdentityRuleKey {
+	return sshIdentityRuleKey{
+		Subject:                rule.Subject,
+		Email:                  rule.Email,
+		Destination:            rule.Destination,
+		DestinationFingerprint: rule.DestinationFingerprint,
+		User:                   rule.User,
+	}
+}
+
+func (rule sshIdentityAccess) action() (string, string) {
+	if rule.Action != "check" {
+		return "accept", ""
+	}
+	if rule.CheckPeriod == "" {
+		return "check", defaultCheckPeriod
+	}
+	return "check", rule.CheckPeriod
 }
 
 func (w *workflow) validateSSHIdentityAccess(rules []sshIdentityAccess) error {
 	if len(rules) > 128 {
 		return errors.New("too many SSH identity rules")
 	}
-	seen := map[sshIdentityAccess]bool{}
+	seen := map[sshIdentityRuleKey]bool{}
 	for _, rule := range rules {
 		local, domain, ok := strings.Cut(rule.Email, "@")
+		if rule.User == "root" {
+			return errors.New("root host account is forbidden")
+		}
 		if !ok || local == "" || !w.domains[domain] || strings.ToLower(rule.Email) != rule.Email ||
 			strings.ContainsAny(rule.Email, " \t\r\n") || !googleMemberSubject.MatchString(rule.Subject) ||
 			!idPattern.MatchString(rule.Destination) || !sha256Hex.MatchString(rule.DestinationFingerprint) ||
-			!sshAccount.MatchString(rule.User) || rule.User == "root" || seen[rule] {
+			!sshAccount.MatchString(rule.User) {
 			return errors.New("invalid SSH identity rule")
 		}
-		seen[rule] = true
+		switch rule.Action {
+		case "", "accept":
+			if rule.CheckPeriod != "" {
+				return errors.New("SSH check_period requires action check")
+			}
+		case "check":
+			if rule.CheckPeriod != "" {
+				d, err := time.ParseDuration(rule.CheckPeriod)
+				if err != nil || d < time.Minute || d > 168*time.Hour {
+					return errors.New("SSH check_period must be between 1m and 168h")
+				}
+			}
+		default:
+			return errors.New("SSH action must be accept or check")
+		}
+		k := rule.key()
+		if seen[k] {
+			return errors.New("duplicate SSH identity rule")
+		}
+		seen[k] = true
 	}
 	return nil
 }
@@ -43,11 +96,75 @@ func (rule sshIdentityAccess) matchesDestination(receipt deviceReceipt) bool {
 	return receipt.Fingerprint == rule.DestinationFingerprint && !expiredAt(receipt.effectiveExpiry())
 }
 
-func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) []sshAccessPin {
-	if len(w.sshIdentityAccess) == 0 {
+func (w *workflow) allSSHAccess(override *[]sshAccessPin) []sshAccessPin {
+	ledger := w.state.SSHAccess
+	if override != nil {
+		ledger = *override
+	}
+	if len(ledger) == 0 {
 		return w.sshAccess
 	}
-	pins := slices.Clone(w.sshAccess)
+	if len(w.sshAccess) == 0 {
+		return ledger
+	}
+	merged := make([]sshAccessPin, 0, len(w.sshAccess)+len(ledger))
+	seen := make(map[sshAccessPinKey]bool, len(w.sshAccess)+len(ledger))
+	for _, pin := range w.sshAccess {
+		k := pin.key()
+		if !seen[k] {
+			seen[k] = true
+			merged = append(merged, pin)
+		}
+	}
+	for _, pin := range ledger {
+		k := pin.key()
+		if !seen[k] {
+			seen[k] = true
+			merged = append(merged, pin)
+		}
+	}
+	return merged
+}
+
+func (w *workflow) allSSHIdentityAccess(override *[]sshIdentityAccess) []sshIdentityAccess {
+	ledger := w.state.SSHIdentityAccess
+	if override != nil {
+		ledger = *override
+	}
+	if len(ledger) == 0 {
+		return w.sshIdentityAccess
+	}
+	if len(w.sshIdentityAccess) == 0 {
+		return ledger
+	}
+	merged := make([]sshIdentityAccess, 0, len(w.sshIdentityAccess)+len(ledger))
+	seen := make(map[sshIdentityRuleKey]bool, len(w.sshIdentityAccess)+len(ledger))
+	for _, rule := range w.sshIdentityAccess {
+		k := rule.key()
+		if !seen[k] {
+			seen[k] = true
+			merged = append(merged, rule)
+		}
+	}
+	for _, rule := range ledger {
+		k := rule.key()
+		if !seen[k] {
+			seen[k] = true
+			merged = append(merged, rule)
+		}
+	}
+	return merged
+}
+
+func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) []sshAccessPin {
+	return w.sshPinsFor(plan, receipts, w.allSSHAccess(nil), w.allSSHIdentityAccess(nil))
+}
+
+func (w *workflow) sshPinsFor(plan accessPlan, receipts map[string]deviceReceipt, devicePins []sshAccessPin, identityRules []sshIdentityAccess) []sshAccessPin {
+	if len(identityRules) == 0 {
+		return devicePins
+	}
+	pins := slices.Clone(devicePins)
 	seen := make(map[sshAccessPin]bool, len(pins))
 	for _, pin := range pins {
 		seen[pin] = true
@@ -56,8 +173,8 @@ func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) [
 		email   string
 		subject string
 	}
-	rulesByIdentity := make(map[sshIdentityKey][]sshIdentityAccess, len(w.sshIdentityAccess))
-	for _, rule := range w.sshIdentityAccess {
+	rulesByIdentity := make(map[sshIdentityKey][]sshIdentityAccess, len(identityRules))
+	for _, rule := range identityRules {
 		key := sshIdentityKey{email: rule.Email, subject: rule.Subject}
 		rulesByIdentity[key] = append(rulesByIdentity[key], rule)
 	}
@@ -72,10 +189,11 @@ func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) [
 			if source == rule.Destination || !rule.matchesDestination(receipts[rule.Destination]) || isPrivilegedService(w.state.Services, rule.Destination, "tcp:22") {
 				continue
 			}
+			action, period := rule.action()
 			pin := sshAccessPin{
 				Source: source, SourceFingerprint: receipt.Fingerprint,
 				Destination: rule.Destination, DestinationFingerprint: rule.DestinationFingerprint,
-				User: rule.User, Action: "accept",
+				User: rule.User, Action: action, CheckPeriod: period,
 			}
 			if !seen[pin] {
 				seen[pin] = true
@@ -90,7 +208,7 @@ func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) [
 // when it already has a saved TCP 22 grant to the pinned, approved destination.
 // The caller enforces normal node eligibility and automatic admission exclusions.
 func (w *workflow) canAdmitSSHIdentity(n approvalNode) bool {
-	for _, rule := range w.sshIdentityAccess {
+	for _, rule := range w.allSSHIdentityAccess(nil) {
 		if !rule.matches(n.UserIdentity.user, n.UserIdentity.ProviderID) ||
 			!slices.Contains(w.state.Plan.Devices, rule.Destination) ||
 			!rule.matchesDestination(w.state.Receipts[rule.Destination]) ||

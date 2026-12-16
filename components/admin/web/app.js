@@ -2471,12 +2471,288 @@ function planEditor() {
     error,
     el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), submit));
 }
-function sshAccessCard(title, rows, names) {
+function formatSSHRuleSummary(rule, names) {
+  const devLabel = id => (names[id] || "device") + " (#" + id + ")";
+  const src = rule.type === "identity" ? (rule.source_email || "user") : devLabel(rule.source_id);
+  const dst = devLabel(rule.destination_id);
+  const act = (rule.action || "accept") + (rule.check_period ? " every " + rule.check_period : "");
+  return `${src} -> ${dst} as ${rule.user} · ${act}`;
+}
+function planGrantsTCP22(plan, sourceDeviceIDs, dstID) {
+  if (!plan || !dstID || !sourceDeviceIDs.length) return false;
+  const approved = new Set(plan.device_ids || []);
+  if (!approved.has(dstID)) return false;
+  const validSources = sourceDeviceIDs.filter(id => id !== dstID && approved.has(id));
+  if (!validSources.length) return false;
+  const teamDevices = new Map();
+  for (const t of plan.teams || []) teamDevices.set(t.name, new Set(t.device_ids || []));
+  for (const g of plan.grants || []) {
+    if (!(g.ports || []).includes("tcp:22") || !(g.destination_ids || []).includes(dstID)) continue;
+    const members = teamDevices.get(g.team);
+    if (members && validSources.some(id => members.has(id))) return true;
+  }
+  for (const dg of plan.device_grants || []) {
+    if (dg.port === "tcp:22" && dg.destination_id === dstID && validSources.some(id => (dg.device_ids || []).includes(id))) return true;
+  }
+  return false;
+}
+function openSSHProposalReview(title, summaryText, proposalID, projectedSSH, names) {
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const cancelProposal = button("Cancel proposal", "secondary", () =>
+    workflowAction("reject", { id: proposalID }, { errorEl: error, submitBtn: cancelProposal }));
+  const applyProposal = button("Approve and apply", "primary", () =>
+    workflowAction("approve", { id: proposalID }, { errorEl: error, submitBtn: applyProposal }));
+  showDialog(title,
+    el("p", {}, summaryText),
+    sshAccessCard("SSH logins after approval", projectedSSH, names),
+    el("p", { class: "secondary-text" }, "Headscale policy is verified by readback before updating the ledger. Active admin sessions remain valid."),
+    error,
+    el("div", { class: "dialog-actions" }, cancelProposal, applyProposal));
+}
+function openSSHRuleDialog(existing) {
+  const w = data.workflow;
+  const names = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
+  const approvedDevices = (w.devices || []).filter(n => n.approved);
+  const users = (w.users || []).filter(u => u.status !== "revoked");
+  let ruleType = existing ? existing.type : (users.length ? "identity" : "device");
+
+  const tabIdentity = el("button", { type: "button", role: "tab", "aria-selected": ruleType === "identity" ? "true" : "false" }, "Verified user (identity)");
+  const tabDevice = el("button", { type: "button", role: "tab", "aria-selected": ruleType === "device" ? "true" : "false" }, "Approved device");
+  const tablist = el("div", { class: "ssh-segmented", role: "tablist", "aria-label": "Source type" }, tabIdentity, tabDevice);
+
+  const sourceUserSelect = el("select", {}, ...users.map(u => {
+    const count = (u.device_ids || []).length;
+    return el("option", { value: u.id }, `${u.email} (${count} approved ${count === 1 ? "device" : "devices"})`);
+  }));
+  if (existing?.source_user_id) sourceUserSelect.value = existing.source_user_id;
+  else if (users.length) sourceUserSelect.value = users[0].id;
+  const sourceUserField = labeledField("ssh-source-user", "Source user", sourceUserSelect);
+
+  const sourceDeviceSelect = el("select", {}, ...approvedDevices.map(d => el("option", { value: d.id }, `${d.name} (#${d.id})`)));
+  if (existing?.source_id) sourceDeviceSelect.value = existing.source_id;
+  else if (approvedDevices.length) sourceDeviceSelect.value = approvedDevices[0].id;
+  const sourceDeviceField = labeledField("ssh-source-device", "Source device", sourceDeviceSelect);
+
+  const destSelect = el("select", {}, ...approvedDevices.map(d => el("option", { value: d.id }, `${d.name} (#${d.id})`)));
+  if (existing?.destination_id) destSelect.value = existing.destination_id;
+  else if (approvedDevices.length > 1) destSelect.value = approvedDevices[1].id;
+  else if (approvedDevices.length) destSelect.value = approvedDevices[0].id;
+
+  const hostAccount = el("input", { type: "text", maxlength: 32, value: existing?.user || "", placeholder: "deploy" });
+
+  const actionSelect = el("select", {});
+  const optCheck = el("option", { value: "check" }, "check — require Google re-auth");
+  const optAccept = el("option", { value: "accept" }, "accept — allow without re-auth");
+  actionSelect.append(optCheck, optAccept);
+  actionSelect.value = existing ? (existing.action || "accept") : (ruleType === "identity" ? "check" : "accept");
+
+  const checkPeriod = el("input", { type: "text", maxlength: 16, value: existing?.check_period || "12h", placeholder: "12h" });
+  const actionRow = el("div", { class: "ssh-grid-2" },
+    labeledField("ssh-action", "Action", actionSelect),
+    labeledField("ssh-check-period", "Check period", checkPeriod));
+
+  const previewLine = el("div", { class: "ssh-preview-line" });
+  const previewBox = el("div", { class: "ssh-preview-box" },
+    el("div", { class: "ssh-preview-label" }, "Projected SSH login"),
+    previewLine);
+
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+
+  const syncMode = () => {
+    tabIdentity.setAttribute("aria-selected", ruleType === "identity" ? "true" : "false");
+    tabDevice.setAttribute("aria-selected", ruleType === "device" ? "true" : "false");
+    sourceUserField.hidden = ruleType !== "identity";
+    sourceDeviceField.hidden = ruleType !== "device";
+    if (ruleType === "device") {
+      optCheck.disabled = true;
+      actionSelect.value = "accept";
+    } else {
+      optCheck.disabled = false;
+    }
+    const isCheck = ruleType === "identity" && actionSelect.value === "check";
+    checkPeriod.disabled = !isCheck;
+    updatePreview();
+  };
+
+  const updatePreview = () => {
+    const dstID = destSelect.value;
+    const dstText = dstID ? `${names[dstID] || "device"} (#${dstID})` : "destination";
+    const acct = hostAccount.value.trim() || "account";
+    const act = ruleType === "device" ? "accept" : actionSelect.value;
+    const period = act === "check" ? (checkPeriod.value.trim() || "12h") : "";
+    let srcText = "";
+    let srcDevices = [];
+    if (ruleType === "identity") {
+      const u = users.find(x => x.id === sourceUserSelect.value);
+      srcText = u ? u.email : "user";
+      srcDevices = u ? (u.device_ids || []) : [];
+    } else {
+      const sid = sourceDeviceSelect.value;
+      srcText = sid ? `${names[sid] || "device"} (#${sid})` : "device";
+      srcDevices = sid ? [sid] : [];
+    }
+    const granted = planGrantsTCP22(w.plan, srcDevices, dstID);
+    const statusText = granted ? "Active (tcp:22 granted)" : "Inactive (no tcp:22 grant in current plan)";
+    previewLine.textContent = `${srcText} -> ${dstText} as ${acct} · ${act}${period ? " every " + period : ""} · ${statusText}`;
+  };
+
+  tabIdentity.addEventListener("click", () => { ruleType = "identity"; syncMode(); });
+  tabDevice.addEventListener("click", () => { ruleType = "device"; syncMode(); });
+  sourceUserSelect.addEventListener("change", updatePreview);
+  sourceDeviceSelect.addEventListener("change", updatePreview);
+  destSelect.addEventListener("change", updatePreview);
+  hostAccount.addEventListener("input", updatePreview);
+  actionSelect.addEventListener("change", syncMode);
+  checkPeriod.addEventListener("input", updatePreview);
+
+  const submit = button("Create proposal", "primary", async () => {
+    const epoch = authEpoch;
+    const acct = hostAccount.value.trim();
+    if (!acct) { error.textContent = "Enter a non-root host account name."; error.hidden = false; return; }
+    const act = ruleType === "device" ? "accept" : actionSelect.value;
+    const rule = {
+      type: ruleType,
+      source_id: ruleType === "device" ? sourceDeviceSelect.value : undefined,
+      source_user_id: ruleType === "identity" ? sourceUserSelect.value : undefined,
+      destination_id: destSelect.value,
+      user: acct,
+      action: act,
+      check_period: act === "check" ? checkPeriod.value.trim() : "",
+    };
+    const payload = {
+      ssh_operation: existing ? "edit" : "add",
+      ssh_rule: rule,
+      revision: (data.workflow || w).revision,
+      inventory: (data.workflow || w).inventory,
+      comment: `${existing ? "Update" : "Add"} SSH rule: ${previewLine.textContent}`,
+    };
+    if (existing) {
+      payload.ssh_target = {
+        type: existing.type,
+        source_id: existing.source_id,
+        source_user_id: existing.source_user_id,
+        destination_id: existing.destination_id,
+        user: existing.user,
+      };
+    }
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const result = await request("/api/workflow/ssh-propose", payload);
+      if (epoch !== authEpoch) return;
+      await refresh();
+      if (epoch !== authEpoch || !data) return;
+      const reviewNames = Object.fromEntries(((data.workflow || w).devices || []).map(n => [n.id, n.name]));
+      openSSHProposalReview(
+        existing ? "Review SSH rule update" : "Review SSH rule proposal",
+        `Review the projected SSH logins below before applying this ${existing ? "update" : "new rule"}.`,
+        result.proposal_id,
+        result.projected_ssh || ((data.workflow?.proposal_ssh_access || {})[result.proposal_id]),
+        reviewNames,
+      );
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.textContent = e.message;
+        error.hidden = false;
+        submit.disabled = false;
+      }
+    }
+  });
+
+  syncMode();
+  showDialog(existing ? "Edit SSH rule" : "Add SSH rule",
+    el("p", {}, `Create a reviewed proposal to ${existing ? "update" : "add"} an SSH login rule. Device fingerprints and Google subjects are resolved automatically.`),
+    tablist,
+    sourceUserField,
+    sourceDeviceField,
+    labeledField("ssh-destination-device", "Destination device", destSelect),
+    labeledField("ssh-host-account", "Host account", hostAccount, "Non-root Linux account name."),
+    actionRow,
+    previewBox,
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit));
+}
+function revokeSSHRuleDialog(rule, names) {
+  const w = data.workflow;
+  const summary = formatSSHRuleSummary(rule, names);
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const submit = button("Create revoke proposal", "danger", async () => {
+    const epoch = authEpoch;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const current = data.workflow || w;
+      const result = await request("/api/workflow/ssh-propose", {
+        ssh_operation: "revoke",
+        ssh_rule: {
+          type: rule.type,
+          source_id: rule.source_id,
+          source_user_id: rule.source_user_id,
+          destination_id: rule.destination_id,
+          user: rule.user,
+        },
+        revision: current.revision,
+        inventory: current.inventory,
+        comment: `Revoke SSH rule: ${summary}`,
+      });
+      if (epoch !== authEpoch) return;
+      await refresh();
+      if (epoch !== authEpoch || !data) return;
+      const reviewNames = Object.fromEntries(((data.workflow || w).devices || []).map(n => [n.id, n.name]));
+      openSSHProposalReview(
+        "Review SSH rule revocation",
+        `Confirm removal of ${summary}. Unrelated network grants and active admin sessions remain intact.`,
+        result.proposal_id,
+        result.projected_ssh || ((data.workflow?.proposal_ssh_access || {})[result.proposal_id]),
+        reviewNames,
+      );
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.textContent = e.message;
+        error.hidden = false;
+        submit.disabled = false;
+      }
+    }
+  });
+  showDialog("Revoke SSH rule",
+    el("p", {}, "Create a reviewed proposal to remove this SSH login rule without disrupting unrelated network grants or active admin sessions."),
+    el("div", { class: "ssh-diff-removed" }, "− " + summary),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit));
+}
+function sshAccessCard(title, rows, names, options = {}) {
+  const { rules, canManage } = options;
   const label = id => (names[id] || "device") + " (#" + id + ")";
+  if (rules !== undefined) {
+    const head = el("div", { class: "ssh-card-head" },
+      el("div", {},
+        el("h2", {}, title),
+        el("p", {}, "Active SSH login rules enforced across approved devices.")),
+      canManage ? button("Add SSH rule", "primary", () => openSSHRuleDialog(null), { "data-focus-key": "ssh-rule-add" }) : null);
+    const items = (rules || []).map(rule => {
+      const ruleKey = `${rule.type}:${rule.source_user_id || rule.source_id}:${rule.destination_id}:${rule.user}`;
+      return el("div", { class: "ssh-rule-row" },
+        el("div", { class: "ssh-rule-main" },
+          el("span", { class: "ssh-rule-summary" }, formatSSHRuleSummary(rule, names)),
+          el("span", { class: rule.active ? "pill" : "pill muted", title: rule.active ? "Active" : (rule.reason || "Inactive") }, rule.active ? "Active" : "Inactive"),
+          !rule.active && rule.reason ? el("span", { class: "ssh-rule-reason" }, rule.reason) : null),
+        rule.origin === "config"
+          ? el("span", { class: "ssh-origin-label", title: "Pinned in workflow.json (read-only)" }, "Config-pinned")
+          : (canManage
+            ? el("div", { class: "ssh-rule-actions" },
+                button("Edit", "secondary", () => openSSHRuleDialog(rule), { "data-focus-key": `ssh-rule-edit:${ruleKey}` }),
+                el("button", { type: "button", class: "ssh-revoke-btn", onclick: () => revokeSSHRuleDialog(rule, names), "data-focus-key": `ssh-rule-revoke:${ruleKey}` }, "Revoke"))
+            : el("span", { class: "ssh-origin-label" }, "Ledger-managed")));
+    });
+    return el("div", { class: "card" }, head, ...(items.length ? items : [el("p", { class: "secondary-text" }, "No SSH login rules configured.")]));
+  }
   const lines = (rows || []).map(s => el("div", {class:"rule-line"},
     el("span", {}, label(s.source_id) + " → " + label(s.destination_id) + " as " + s.user + " · " + s.action + (s.check_period ? " every " + s.check_period : "")),
     el("span", {}, s.active ? "Active" : "Inactive: " + s.reason)));
-  return card(title, el("p", {}, "Host-account SSH logins are pinned by administrators outside proposals. A pin activates whenever the plan grants tcp:22 from a team containing its source device to its destination."), ...(lines.length ? lines : [el("p", {}, "No SSH login pins configured.")]));
+  return card(title, el("p", {}, "SSH login rules activate whenever the plan grants tcp:22 from a source to the destination."), ...(lines.length ? lines : [el("p", {}, "No SSH login pins configured.")]));
 }
 function edgeDiffCard(title, diff, names) {
   const label = id => (names[id] || "device") + " (#" + id + ")";
@@ -2741,7 +3017,10 @@ function approvals() {
     }, { "data-focus-key": `proposal-approve:${p.id}` }) : null,
     w.writes ? button("Reject", "secondary", () => workflowAction("reject", {id:p.id}), { "data-focus-key": `proposal-reject:${p.id}` }) : null))));
   section.append(card("Applied plan", el("pre", {class:"code"}, JSON.stringify(w.plan, null, 2)), el("p", {}, "Only enrolled destination devices and concrete ports are supported. Subnet, exit-node and server-key provisioning remain separate administrator operations.")));
-  section.append(sshAccessCard("SSH logins (applied plan)", w.ssh_access, deviceNames));
+  section.append(sshAccessCard("SSH logins (applied plan)", w.ssh_access, deviceNames, {
+    rules: w.ssh_rules !== undefined ? w.ssh_rules : (w.ssh_access || []).map(s => ({ ...s, type: "device", origin: "config" })),
+    canManage: !!(w.writes && !w.blocked && !w.writes_paused),
+  }));
   section.append(card("Recent approval journal",
     el("div", { class: "card-header" },
       el("p", { class: "subtitle" }, "Latest 12 policy and membership decisions."),
