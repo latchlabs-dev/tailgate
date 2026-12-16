@@ -104,39 +104,42 @@ func TestSSHAccessPreviewProjectsNewDeviceReceipts(t *testing.T) {
 		t.Fatalf("preview under-reports SSH that approval would activate: %+v", s)
 	}
 }
-func TestNativeSSHConfigDriftIsApplied(t *testing.T) {
-	_, a, _, _ := nativeApprovalFixture(t)
-	fw, p := sshFixture()
-	w := a.workflow
-	w.sshAccess, w.state.Receipts, w.state.Plan = fw.sshAccess, fw.state.Receipts, p
-	ctx := context.Background()
-	raw, err := w.compileAccess(p)
-	if err != nil || a.putPolicy(ctx, raw) != nil {
-		t.Fatal("seed policy failed", err)
+func TestSSHConfigDriftIsAppliedByReconciler(t *testing.T) {
+	f := newApprovalFixture(t)
+	plan := fixturePlan()
+	plan.Grants[0].Ports = []string{"tcp:22"}
+	id := f.propose(t, plan)
+	if r := f.request("approve", map[string]string{"id": id}); r.Code != 200 {
+		t.Fatalf("approve failed: %d %s", r.Code, r.Body.String())
 	}
-	w.state.PolicyHash, _ = canonicalPolicy(raw)
+	w := f.a.workflow
+	pin := sshAccessPin{
+		Source:                 "1",
+		Destination:            "2",
+		SourceFingerprint:      w.state.Receipts["1"].Fingerprint,
+		DestinationFingerprint: w.state.Receipts["2"].Fingerprint,
+		User:                   "operator",
+	}
+	w.sshAccess = []sshAccessPin{pin}
+	ctx := context.Background()
+	if err := f.a.reconcileWorkflow(ctx, false, "system"); err != nil {
+		t.Fatalf("adding SSH pin failed: %v", err)
+	}
+	var v compiledPolicy
+	if json.Unmarshal([]byte(f.policy), &v) != nil || len(v.SSH) != 1 || v.SSH[0].Users[0] != "operator" {
+		t.Fatalf("SSH pin was not applied by reconciler: %s", f.policy)
+	}
 	rev := w.state.Revision
-	if err = a.syncSSHAccess(ctx); err != nil || w.state.Revision != rev {
-		t.Fatal("no-op sync changed state", err)
+	if err := f.a.reconcileWorkflow(ctx, false, "system"); err != nil || w.state.Revision != rev {
+		t.Fatalf("no-op reconcile changed state: err=%v rev=%d->%d", err, rev, w.state.Revision)
 	}
 	// Removing the pin from configuration must revoke it without a plan approval.
 	w.sshAccess = nil
-	if err = a.syncSSHAccess(ctx); err != nil {
-		t.Fatal(err)
+	if err := f.a.reconcileWorkflow(ctx, false, "system"); err != nil {
+		t.Fatalf("removing SSH pin failed: %v", err)
 	}
-	live, _ := a.currentPolicy(ctx)
-	var v compiledPolicy
-	if json.Unmarshal([]byte(live), &v) != nil || len(v.SSH) != 0 || w.state.Revision != rev+1 {
-		t.Fatalf("removed SSH pin still enforced: %s", live)
-	}
-	// Non-SSH divergence is never pushed by the SSH sync.
-	w.sshAccess = fw.sshAccess
-	w.state.Plan.Grants[0].Ports = []string{"tcp:22", "tcp:443"}
-	before, _ := a.currentPolicy(ctx)
-	if err = a.syncSSHAccess(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if after, _ := a.currentPolicy(ctx); after != before {
-		t.Fatal("SSH sync pushed a non-SSH policy change")
+	v = compiledPolicy{}
+	if json.Unmarshal([]byte(f.policy), &v) != nil || len(v.SSH) != 0 || w.state.Revision != rev+1 {
+		t.Fatalf("removed SSH pin still enforced: %s", f.policy)
 	}
 }

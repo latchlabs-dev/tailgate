@@ -104,6 +104,19 @@ class SafetyContract(unittest.TestCase):
             config = tailgate.read_json(Path(d)/'headscale.json')
             self.assertEqual([], config['derp']['urls'])
             self.assertFalse(config['derp']['server']['enabled'])
+            self.assertEqual(['/etc/tailgate/derp.yaml'], config['derp']['paths'])
+            header, *rows = (Path(d)/'derp.yaml').read_text().splitlines()
+            self.assertEqual('regions:', header)
+            self.assertEqual(2, len(rows))
+            for row, node in zip(rows, self.spec['relay']['nodes']):
+                key, value = row.split(': ', 1)
+                self.assertEqual(f"  {node['region_id']}", key)
+                region = json.loads(value)
+                self.assertEqual(node['region_id'], region['regionid'])
+                self.assertEqual(node['code'], region['regioncode'])
+                self.assertEqual([dict(name=node['code'], regionid=node['region_id'],
+                                       hostname=node['hostname'], ipv4=node['ipv4'],
+                                       ipv6='none', derpport=443, stunport=3478)], region['nodes'])
             self.assertEqual({'grants': self.spec['policy']['grants'],
                               'groups': self.spec['policy']['groups'],
                               'tagOwners': self.spec['policy']['tagOwners']},
@@ -112,7 +125,31 @@ class SafetyContract(unittest.TestCase):
             self.assertIn('listen 100.64.0.20:443 ssl;', app)
             self.assertNotIn('listen 80', app)
             self.assertIn('-verify-client-url-fail-open=false', (Path(d)/'relay-a.service').read_text())
-            self.assertIn('deny all;', (Path(d)/'controller.nginx.conf').read_text())
+            nginx = (Path(d)/'controller.nginx.conf').read_text()
+            self.assertIn('deny all;', nginx)
+            self.assertIn('upstream tailgate_verify {', nginx)
+            self.assertIn('keepalive 16;', nginx)
+            self.assertIn('proxy_pass http://tailgate_verify;', nginx)
+            self.assertIn('proxy_set_header Connection "";', nginx)
+
+    def test_hybrid_embedded_plus_standalone_relay_rendering(self):
+        self.spec['relay']['nodes'] = [
+            {'region_id': 901, 'code': 'me-east', 'name': 'Middle East',
+             'hostname': 'relay-a.example.com', 'ipv4': '198.51.100.10'}
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            tailgate.render(self.spec, d)
+            config = tailgate.read_json(Path(d)/'headscale.json')
+            self.assertTrue(config['derp']['server']['enabled'])
+            self.assertEqual(['/etc/tailgate/derp.yaml'], config['derp']['paths'])
+            derp_yaml = (Path(d)/'derp.yaml').read_text()
+            self.assertIn('901:', derp_yaml)
+            self.assertIn('"regionname": "Middle East"', derp_yaml)
+            nginx = (Path(d)/'controller.nginx.conf').read_text()
+            self.assertIn('allow 198.51.100.10;', nginx)
+        self.spec['relay']['nodes'][0]['region_id'] = 999
+        with self.assertRaisesRegex(ValueError, '999'):
+            tailgate.validate(self.spec)
 
     def test_draft_is_marked_and_cannot_admit_arbitrary_google_users(self):
         self.spec['identity'] = {'client_id':None, 'allowed_domains':[], 'allowed_users':[]}

@@ -20,10 +20,12 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"os/signal"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -35,7 +37,7 @@ const maxResponse = 2 << 20
 type options struct {
 	listen, origin, upstream, keyFile, loginFile, configFile, googleFile             string
 	workflowFile, operationsFile, publicSite, configServiceFile                      string
-	deviceMetadataFile, deviceAuditFile                                              string
+	deviceMetadataFile, deviceAuditFile, operatorSocket                              string
 	verifyLease, withdrawOnly, demo, writes, accessWrites, configWrites, trustRealIP bool
 }
 type session struct {
@@ -735,14 +737,20 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	var (
+		policyErr     error
+		policyFetched bool
+	)
 	if s.PolicyMode == "database" {
+		policyFetched = true
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var v struct {
 				Policy string `json:"policy"`
 			}
-			if a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v) == nil {
+			policyErr = a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v)
+			if policyErr == nil {
 				p = v.Policy
 			}
 		}()
@@ -762,7 +770,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	var workflowData *workflowView
 	if a.workflow != nil {
 		var err error
-		workflowData, err = a.workflowSnapshotFromNodes(r.Context(), approvalNodes)
+		workflowData, err = a.workflowSnapshotFromNodesWithPolicy(r.Context(), approvalNodes, p, policyErr, policyFetched)
 		if err != nil {
 			fail(w, 502, err.Error())
 			return
@@ -1155,7 +1163,7 @@ func (a *app) bulkMachines(w http.ResponseWriter, r *http.Request, s session) {
 func (w *workflow) routeChangeAllowed(id string) (string, int) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	if w.state.Blocked != "" || w.state.Pending != "" {
+	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused {
 		return "Access changes are temporarily paused while an administrator reconciles the workflow", 409
 	}
 	if !slices.Contains(w.state.Plan.Devices, id) {
@@ -1327,12 +1335,67 @@ func demoData() snapshot {
 	}
 	return snapshot{Demo: true, Writes: true, ConfigAvailable: true, Nodes: nodes, Users: []user{alice, bob}, Policy: "{\n  \"grants\": []\n}\n", Settings: settings{ControlURL: "https://control.example.com", DeviceDomain: "mesh.example.com", MagicDNS: true, PolicyMode: "file", OwnRelaysOnly: true, Records: []record{{Name: "dashboard.apps.example.com", Type: "A", Value: "100.64.0.10"}}}}
 }
+func (a *app) close() {
+	if a == nil {
+		return
+	}
+	if a.workflow != nil && a.workflow.store != nil {
+		a.workflow.store.close()
+	}
+	if a.google != nil && a.google.identityStore != nil {
+		a.google.identityStore.close()
+	}
+	if a.bridge != nil && a.bridge.store != nil {
+		a.bridge.store.close()
+	}
+	if a.deviceAudit != nil {
+		a.deviceAudit.close()
+	}
+}
+
+func runOperatorCLI(o options, operatorFile string, operatorApply, offlineEmergency bool, defaultSocket string, out io.Writer) error {
+	if operatorFile == "" {
+		return errors.New("operator request file is required")
+	}
+	if offlineEmergency {
+		if o.operatorSocket != "" {
+			return errors.New("--offline-emergency cannot be combined with --operator-socket")
+		}
+		if o.origin == "" {
+			o.origin = "http://" + o.listen
+		}
+		a, err := newApp(o)
+		if err != nil {
+			if strings.Contains(err.Error(), "already in use") {
+				return fmt.Errorf("offline emergency mode failed (is tailgate-admin still running?): %w", err)
+			}
+			return err
+		}
+		defer a.close()
+		if o.googleFile == "" || o.loginFile != "" {
+			return errors.New("operator mode requires the existing Google administrator configuration")
+		}
+		return a.operatorApproval(operatorFile, operatorApply, out)
+	}
+	sockPath := o.operatorSocket
+	if sockPath == "" {
+		if operatorSocketExists(defaultSocket) {
+			sockPath = defaultSocket
+		} else {
+			return errors.New("operator mode requires --operator-socket (or --offline-emergency when tailgate-admin is stopped)")
+		}
+	}
+	return sendOperatorSocketRequest(sockPath, operatorFile, operatorApply, out)
+}
+
 func main() {
 	var o options
 	var operatorFile, withdrawLedger string
-	var operatorApply bool
-	flag.StringVar(&operatorFile, "operator-request-file", "", "private reviewed access request; no HTTP listener is started")
+	var operatorApply, offlineEmergency bool
+	flag.StringVar(&operatorFile, "operator-request-file", "", "private reviewed access request; sent over --operator-socket or run offline with --offline-emergency")
 	flag.BoolVar(&operatorApply, "operator-apply", false, "apply the reviewed operator request; default is review only")
+	flag.StringVar(&o.operatorSocket, "operator-socket", "", "root/service-only Unix domain control socket path for non-disruptive operator CLI requests")
+	flag.BoolVar(&offlineEmergency, "offline-emergency", false, "disaster-recovery offline operator execution using exclusive state locks (requires tailgate-admin to be stopped)")
 	flag.StringVar(&o.listen, "listen", "127.0.0.1:18100", "numeric loopback listener")
 	flag.StringVar(&o.origin, "origin", "", "exact browser origin (defaults to http://listen)")
 	flag.BoolVar(&o.demo, "demo", false, "local, fictitious in-memory preview")
@@ -1358,8 +1421,17 @@ func main() {
 	if operatorApply && operatorFile == "" {
 		log.Fatal("operator apply requires a reviewed request file")
 	}
+	if offlineEmergency && operatorFile == "" {
+		log.Fatal("--offline-emergency requires --operator-request-file")
+	}
 	if (o.withdrawOnly || o.verifyLease) && (withdrawLedger == "" || operatorFile != "" || o.workflowFile != "" || o.demo) {
 		log.Fatal("withdrawal requires the pinned ledger and no workflow or operator request")
+	}
+	if operatorFile != "" {
+		if err := runOperatorCLI(o, operatorFile, operatorApply, offlineEmergency, defaultOperatorSocket, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	if o.origin == "" {
 		o.origin = "http://" + o.listen
@@ -1368,6 +1440,7 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
+	defer a.close()
 	if o.withdrawOnly || o.verifyLease {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1382,26 +1455,51 @@ func main() {
 		}
 		return
 	}
-	if a.workflow != nil && !o.accessWrites && operatorFile == "" && len(a.workflow.state.InventoryGrants) > 0 {
+	if a.workflow != nil && !o.accessWrites && len(a.workflow.state.InventoryGrants) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		if e = a.withdrawInventory(ctx); e != nil {
 			log.Fatal(e)
 		}
 	}
-	if operatorFile != "" {
-		if o.googleFile == "" || o.loginFile != "" {
-			log.Fatal("operator mode requires the existing Google administrator configuration")
-		}
-		if e = a.operatorApproval(operatorFile, operatorApply, os.Stdout); e != nil {
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	var opSock *operatorSocketServer
+	if o.operatorSocket != "" {
+		opSock, e = a.startOperatorSocket(sigCtx, o.operatorSocket)
+		if e != nil {
 			log.Fatal(e)
 		}
-		return
+		defer opSock.Close()
+		log.Printf("Tailgate admin operator socket listening on %s", o.operatorSocket)
 	}
 	if a.workflow != nil {
 		go a.workflowMonitor()
 	}
 	s := &http.Server{Addr: o.listen, Handler: a.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
-	log.Printf("Tailgate admin listening on %s demo=%t device_changes=%t", o.listen, o.demo, o.writes)
-	log.Fatal(s.ListenAndServe())
+	srvErr := make(chan error, 1)
+	go func() {
+		log.Printf("Tailgate admin listening on %s demo=%t device_changes=%t", o.listen, o.demo, o.writes)
+		if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			srvErr <- err
+		}
+		close(srvErr)
+	}()
+	select {
+	case err := <-srvErr:
+		if err != nil {
+			if opSock != nil {
+				_ = opSock.Close()
+			}
+			log.Fatal(err)
+		}
+	case <-sigCtx.Done():
+		log.Printf("Tailgate admin shutting down")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = s.Shutdown(shutdownCtx)
+		cancel()
+		if opSock != nil {
+			_ = opSock.Close()
+		}
+	}
 }

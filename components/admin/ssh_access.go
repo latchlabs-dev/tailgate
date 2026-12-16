@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"regexp"
@@ -147,6 +146,19 @@ func sshAccessStatusFor(plan accessPlan, receipts map[string]deviceReceipt, pins
 			}
 		}
 	}
+	for _, dg := range plan.DeviceGrants {
+		if dg.Port != "tcp:22" || len(dg.Devices) == 0 {
+			continue
+		}
+		sources := tcp22SourcesByDst[dg.Destination]
+		if sources == nil {
+			sources = make(map[string]bool, len(dg.Devices))
+			tcp22SourcesByDst[dg.Destination] = sources
+		}
+		for _, src := range dg.Devices {
+			sources[src] = true
+		}
+	}
 	for _, pin := range pins {
 		action, period := pin.action()
 		s := sshAccessStatus{Source: pin.Source, Destination: pin.Destination, User: pin.User, Action: action, CheckPeriod: period}
@@ -189,44 +201,6 @@ func (w *workflow) compileAccess(plan accessPlan) (string, error) {
 	}
 	b, err := json.MarshalIndent(policy, "", "  ")
 	return string(b), err
-}
-
-// syncSSHAccess applies SSH pin configuration changes to the already-approved
-// plan. Pins live in root-owned config, so removing one must revoke it without
-// waiting for the next plan approval. Only the SSH section may differ; any
-// other divergence is left to the existing guards.
-func (a *app) syncSSHAccess(ctx context.Context) error {
-	w := a.workflow
-	w.mu.RLock()
-	desired, err := w.compileAccess(w.state.Plan)
-	policyHash := w.state.PolicyHash
-	w.mu.RUnlock()
-	if err != nil {
-		return err
-	}
-	h, err := canonicalPolicy(desired)
-	if err != nil || h == policyHash {
-		return err
-	}
-	live, err := a.currentPolicy(ctx)
-	if err != nil {
-		return err
-	}
-	liveRest, ok1 := policyWithoutSSH(live)
-	desiredRest, ok2 := policyWithoutSSH(desired)
-	if !ok1 || !ok2 || liveRest != desiredRest {
-		return nil
-	}
-	if err = a.putPolicy(ctx, desired); err != nil {
-		return err
-	}
-	w.mu.Lock()
-	w.state.PolicyHash = h
-	w.state.Revision++
-	w.record("system", "SSH access configuration applied", "")
-	err = w.store.write(w.state)
-	w.mu.Unlock()
-	return err
 }
 
 func policyWithoutSSH(raw string) (string, bool) {

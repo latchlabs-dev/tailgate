@@ -13,6 +13,16 @@ type serviceDefinition struct {
 	Name        string `json:"name"`
 	Destination string `json:"destination_id"`
 	Port        string `json:"port"`
+	Privileged  bool   `json:"privileged,omitempty"`
+}
+
+func isPrivilegedService(services []serviceDefinition, destination, port string) bool {
+	for _, s := range services {
+		if s.Destination == destination && s.Port == port && s.Privileged {
+			return true
+		}
+	}
+	return false
 }
 
 func serviceKey(s serviceDefinition) string { return s.Destination + "/" + s.Port }
@@ -58,6 +68,13 @@ func serviceInventory(state workflowState) []serviceDefinition {
 			}
 		}
 	}
+	for _, dg := range state.Plan.DeviceGrants {
+		s := serviceDefinition{Name: strings.ToUpper(strings.ReplaceAll(dg.Port, ":", " ")), Destination: dg.Destination, Port: dg.Port}
+		if !seen[serviceKey(s)] {
+			result = append(result, s)
+			seen[serviceKey(s)] = true
+		}
+	}
 	slices.SortFunc(result, func(a, b serviceDefinition) int { return strings.Compare(a.Name+serviceKey(a), b.Name+serviceKey(b)) })
 	return result
 }
@@ -67,6 +84,10 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 	if w.state.Blocked != "" || w.state.Pending != "" {
 		w.mu.RUnlock()
 		return errors.New("restore network access before changing services")
+	}
+	if w.state.WritesPaused {
+		w.mu.RUnlock()
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 	}
 	w.mu.RUnlock()
 	nodes, err := a.approvalInventory(ctx)
@@ -82,7 +103,7 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 		w.mu.RUnlock()
 		return errors.New("choose an approved destination device")
 	}
-	checked := copyPlan(w.state.Plan)
+	checked := w.effectiveBaselinePlan()
 	err = validatePlan(&checked, nodes, w)
 	w.mu.RUnlock()
 	if err != nil {
@@ -107,6 +128,13 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 	}
 	if err = validateServices(services); err != nil {
 		return err
+	}
+	if service.Privileged {
+		for _, entry := range w.state.UserAccess {
+			if entry.Destination == service.Destination && entry.Port == service.Port && len(entry.Users) > 0 {
+				return errors.New("remove user-wide access before marking a service privileged")
+			}
+		}
 	}
 	before, _ := json.Marshal(w.state)
 	w.state.Services = services
