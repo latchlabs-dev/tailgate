@@ -10,9 +10,22 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 )
+
+const (
+	headerAppliedRevision  = "X-Tailgate-Applied-Revision"
+	headerClientState      = "X-Tailgate-Client-State"
+	headerPermittedDevices = "X-Tailgate-Permitted-Devices"
+)
+
+type gatewayTelemetry struct {
+	AppliedRevision  uint64
+	ClientState      string
+	PermittedDevices int
+}
 
 type configSource struct {
 	URL       string `json:"url"`
@@ -36,9 +49,10 @@ type remoteRule struct {
 	AllowedUsers []string `json:"allowed_users"`
 }
 type configReader struct {
-	source configSource
-	client *http.Client
-	last   *remoteRule
+	source    configSource
+	client    *http.Client
+	last      *remoteRule
+	telemetry gatewayTelemetry
 	// problem is the last reported failure; logged only when it changes so a
 	// persistent failure is visible without flooding the once-a-second loop.
 	problem string
@@ -50,7 +64,23 @@ func newConfigReader(source *configSource) *configReader {
 	}
 	return &configReader{source: *source, client: &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
+
+func (r *configReader) setTelemetry(t gatewayTelemetry) {
+	if r == nil {
+		return
+	}
+	if t.PermittedDevices < 0 {
+		t.PermittedDevices = 0
+	}
+	r.telemetry = t
+}
+
 func (r *configReader) users(ctx context.Context) []string {
+	users, _, _ := r.poll(ctx)
+	return users
+}
+
+func (r *configReader) poll(ctx context.Context) ([]string, uint64, bool) {
 	users, err := r.read(ctx)
 	problem := ""
 	if err != nil {
@@ -67,7 +97,10 @@ func (r *configReader) users(ctx context.Context) []string {
 		}
 		r.problem = problem
 	}
-	return users
+	if err != nil || r.last == nil {
+		return nil, 0, false
+	}
+	return users, r.last.Revision, true
 }
 
 func (r *configReader) read(ctx context.Context) ([]string, error) {
@@ -99,6 +132,15 @@ func (r *configReader) fetch(ctx context.Context, token string) ([]string, error
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Cache-Control", "no-cache, no-store")
+	req.Header.Set(headerAppliedRevision, strconv.FormatUint(r.telemetry.AppliedRevision, 10))
+	if r.telemetry.ClientState != "" {
+		req.Header.Set(headerClientState, r.telemetry.ClientState)
+	}
+	permitted := r.telemetry.PermittedDevices
+	if permitted < 0 {
+		permitted = 0
+	}
+	req.Header.Set(headerPermittedDevices, strconv.Itoa(permitted))
 	response, err := r.client.Do(req)
 	if err != nil {
 		return nil, errors.New("configuration service unavailable")
