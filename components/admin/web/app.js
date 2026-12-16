@@ -3259,6 +3259,16 @@ function updateBridgeTelemetryDOM(latest) {
   if (latest.telemetry) {
     data.bridge.telemetry = latest.telemetry;
   }
+  const revisionChanged =
+    typeof latest.revision === "number" && latest.revision !== data.bridge.revision;
+  if (revisionChanged) {
+    const hasDraft =
+      Boolean(main.querySelector(".bridge-diff-pill")) ||
+      [...main.querySelectorAll(".bridge-picker-input")].some((el) => el.value.trim() !== "");
+    if (!hasDraft && !inFlightRefreshes) {
+      void refresh({ background: true });
+    }
+  }
   const savedRev = latest.revision || data.bridge.revision;
   for (const strip of main.querySelectorAll(".bridge-reconciliation-strip")) {
     const id = strip.getAttribute("data-gateway-id");
@@ -3493,6 +3503,9 @@ function bridge() {
             input.focus();
           }
         };
+        const preventBlur = (e) => {
+          e?.preventDefault?.();
+        };
         if (opt.kind === "user") {
           const u = opt.user;
           return el(
@@ -3502,7 +3515,7 @@ function bridge() {
               role: "option",
               class: `bridge-option${selected ? " active" : ""}`,
               "aria-selected": String(selected),
-              onmousedown: choose,
+              onmousedown: preventBlur,
               onclick: choose,
             },
             el(
@@ -3521,7 +3534,7 @@ function bridge() {
             role: "option",
             class: `bridge-option custom${selected ? " active" : ""}`,
             "aria-selected": String(selected),
-            onmousedown: choose,
+            onmousedown: preventBlur,
             onclick: choose,
           },
           "Add custom hosted email: ",

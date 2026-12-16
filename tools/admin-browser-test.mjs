@@ -3273,7 +3273,7 @@ test("bridge searchable user picker supports autocomplete, normalization, bulk p
   const input = h.element("bridge-users-example-gateway");
   const listbox = h.element("bridge-listbox-example-gateway");
 
-  // Search for Carol in workspace directory and select from autocomplete.
+  // Search for Carol in workspace directory and select from autocomplete using real browser mousedown + click sequence.
   input.value = "carol";
   await input.dispatch("input");
   assert.equal(listbox.hidden, false);
@@ -3281,7 +3281,12 @@ test("bridge searchable user picker supports autocomplete, normalization, bulk p
   assert.ok(options.length >= 1);
   assert.match(options[0].textContent, /Carol Lin/);
   assert.match(options[0].textContent, /carol@example\.com/);
+  let mousedownPrevented = false;
+  await options[0].dispatch("mousedown", { preventDefault() { mousedownPrevented = true; } });
+  assert.equal(mousedownPrevented, true, "mousedown should prevent input blur");
+  assert.equal(h.element("main").querySelectorAll(".bridge-chip").length, 2, "mousedown alone must not commit option");
   await options[0].dispatch("click");
+  assert.equal(h.element("main").querySelector(".bridge-picker-error").textContent, "", "mousedown+click must not trigger duplicate-email error");
 
   // Chip added and diff preview updated.
   const chipsAfterAdd = h.element("main").querySelectorAll(".bridge-chip").map(c => c.getAttribute("data-email"));
@@ -3365,5 +3370,59 @@ test("bridge telemetry updates in-place via updateBridgeTelemetryDOM without dis
   assert.match(strip.textContent, /Connected · Synced/);
   assert.match(strip.textContent, /Applied revision 5 of 5/);
   assert.equal(h.element("bridge-users-example-gateway").value, "draft@example.com");
+
+  // External revision advance with an unsaved draft preserves the draft and does not force a re-render.
+  h.run(`updateBridgeTelemetryDOM({
+    revision: 6,
+    telemetry: {
+      "example-gateway": {
+        status: "syncing",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 6,
+        applied_revision: 5,
+        client_state: "Running",
+        permitted_devices: 2
+      }
+    }
+  });`);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.element("bridge-users-example-gateway").value, "draft@example.com");
+
+  // When idle (no unsaved draft), an external revision advance triggers a background refresh so Saved revision stays consistent.
+  input.value = "";
+  h.run(`updateBridgeTelemetryDOM({
+    revision: 6,
+    telemetry: {
+      "example-gateway": {
+        status: "connected",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 6,
+        applied_revision: 6,
+        client_state: "Running",
+        permitted_devices: 2
+      }
+    }
+  });`);
+  const snapReq = h.take("/api/snapshot");
+  snapReq.reply({
+    ...JSON.parse(JSON.stringify(privateSnapshot)),
+    bridge: {
+      ...br,
+      revision: 6,
+      telemetry: {
+        "example-gateway": {
+          status: "connected",
+          last_poll_at: new Date(Date.now() - 1000).toISOString(),
+          served_revision: 6,
+          applied_revision: 6,
+          client_state: "Running",
+          permitted_devices: 2,
+        },
+      },
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.match(h.element("main").querySelector(".bridge-meta").textContent, /Saved revision 6/);
+  assert.match(h.element("main").querySelector(".bridge-reconciliation-strip").textContent, /Applied revision 6 of 6/);
 });
 

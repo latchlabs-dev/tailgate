@@ -200,6 +200,9 @@ func run(c Config) error {
 		fetchedOK := false
 		if remote != nil {
 			c.AllowedUsers, fetchedRev, fetchedOK = remote.poll(ctx)
+			if !fetchedOK {
+				appliedRevision = 0
+			}
 			if len(c.AllowedUsers) == 0 && len(sources) != 0 {
 				sources = nil
 				if err = apply(active); err != nil {
