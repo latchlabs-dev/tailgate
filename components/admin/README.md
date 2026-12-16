@@ -321,9 +321,10 @@ may name the dedicated local snapshot producer by numeric UID. The file must
 be regular and protected against group and other writes.
 
 The writer requires a recent guard heartbeat for its own ledger. The persistent
-guard daemon refreshes its heartbeat every 15 seconds, skips unchanged ledger
-reads between 5-minute periodic baseline checks, and wakes early at durably
-installed grant expiry or pending deadlines. When due, it fences the
+guard daemon observes the ledger every 5 seconds via metadata checks (waking
+early at durably installed grant expiry or pending deadlines), skips re-reading
+unchanged ledgers, and verifies unit load state plus the idle baseline before
+refreshing its heartbeat every 15 seconds. When due, it fences the
 console, takes the exclusive policy lock, withdraws the derived grants, verifies
 policy readback, and restarts a previously running console. Read-only startup
 also withdraws outstanding grants. Check and alert on failed guard service runs
