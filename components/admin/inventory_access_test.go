@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -480,5 +484,237 @@ func TestInventoryPolicyLedgerCapacityLimit(t *testing.T) {
 	res = call(f.a, "POST", "/api/workflow/inventory-propose", string(body), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
 	if res.Code != 409 {
 		t.Fatalf("expected 409 when exceeding ledger capacity, got %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestInventorySyncTransientPutPolicyDegradesWithoutBlockingOrMutatingState(t *testing.T) {
+	f := newApprovalFixture(t)
+	var failPolicyPut bool
+	var mu sync.Mutex
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		fp := failPolicyPut
+		mu.Unlock()
+		if fp && r.Method == "PUT" && r.URL.Path == "/api/v1/policy" {
+			w.WriteHeader(503)
+			return
+		}
+		f.serve(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	f.a.o.upstream = proxy.URL
+
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-degrade.json")
+	externalFP := digest("kiosk-degrade-hw")
+	w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 600,
+		Groups:        map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: externalFP},
+		},
+		Rules: []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+	}
+	b, _ := json.Marshal(inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Identities: map[string]string{"kiosk-1": externalFP},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}},
+	})
+	if err := os.WriteFile(snapPath, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	failPolicyPut = true
+	mu.Unlock()
+	res := call(f.a, "POST", "/api/workflow/inventory-sync", `{}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 on transient putPolicy error, got %d %s", res.Code, res.Body.String())
+	}
+	if w.state.Blocked != "" {
+		t.Fatalf("transient putPolicy error must not block workflow, got blocked=%q", w.state.Blocked)
+	}
+	if !w.state.WritesPaused || w.state.Degraded == "" {
+		t.Fatalf("expected degraded/writes_paused on transient putPolicy error, got degraded=%q paused=%v", w.state.Degraded, w.state.WritesPaused)
+	}
+	if len(w.state.InventoryGrants) != 0 || w.state.InventoryGeneration != "" || w.state.InventoryDigest != "" || w.state.InventoryExpires != 0 {
+		t.Fatalf("expected inventory state uncommitted after failed putPolicy, got grants=%d gen=%q digest=%q exp=%d",
+			len(w.state.InventoryGrants), w.state.InventoryGeneration, w.state.InventoryDigest, w.state.InventoryExpires)
+	}
+
+	// Once Headscale recovers, reconcileWorkflow converges cleanly.
+	mu.Lock()
+	failPolicyPut = false
+	mu.Unlock()
+	if err := f.a.reconcileWorkflow(context.Background(), false, "system"); err != nil {
+		t.Fatalf("expected recovery reconcile to succeed: %v", err)
+	}
+	if w.state.Degraded != "" || w.state.WritesPaused || len(w.state.InventoryGrants) != 1 {
+		t.Fatalf("expected converged inventory grants after recovery, got degraded=%q paused=%v grants=%d",
+			w.state.Degraded, w.state.WritesPaused, len(w.state.InventoryGrants))
+	}
+}
+
+func TestInventoryApproveVerifiesLiveSnapshotAndStagesAtomically(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-approve-check.json")
+	externalFP := digest("kiosk-approve-hw")
+	w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 600,
+	}
+	snap := inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Identities: map[string]string{"kiosk-1": externalFP},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}},
+	}
+	writeSnap := func(s inventorySnapshot) {
+		t.Helper()
+		b, _ := json.Marshal(s)
+		if err := os.WriteFile(snapPath, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSnap(snap)
+
+	res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	var view workflowView
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+
+	proposed := inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: externalFP},
+		},
+		Rules: []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+	}
+	proposeBody, _ := json.Marshal(map[string]any{
+		"revision":         view.Revision,
+		"inventory":        view.Inventory,
+		"inventory_policy": proposed,
+		"comment":          "approve check",
+	})
+	res = call(f.a, "POST", "/api/workflow/inventory-propose", string(proposeBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 200 {
+		t.Fatalf("inventory-propose failed: %d %s", res.Code, res.Body.String())
+	}
+	var propResp struct {
+		ProposalID string `json:"proposal_id"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &propResp)
+
+	// 1. Mutate snapshot identity between propose and approve -> approve must reject with 409.
+	snap.Identities["kiosk-1"] = digest("rotated-before-approve")
+	writeSnap(snap)
+	revBefore := w.state.Revision
+	approveBody, _ := json.Marshal(map[string]string{"id": propResp.ProposalID})
+	res = call(f.a, "POST", "/api/workflow/approve", string(approveBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 when snapshot identity changed before approve, got %d %s", res.Code, res.Body.String())
+	}
+	if w.state.InventoryPolicy != nil || w.state.Revision != revBefore {
+		t.Fatalf("expected state unchanged after rejected approve, got policy=%+v rev=%d", w.state.InventoryPolicy, w.state.Revision)
+	}
+
+	// 2. Restore snapshot, make ledger directory read-only so w.store.write fails -> in-memory state must remain untouched.
+	snap.Identities["kiosk-1"] = externalFP
+	writeSnap(snap)
+	ledgerDir := filepath.Dir(w.store.path)
+	if err := os.Chmod(ledgerDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ledgerDir, 0700) })
+
+	res = call(f.a, "POST", "/api/workflow/approve", string(approveBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 when store.write fails during approve, got %d %s", res.Code, res.Body.String())
+	}
+	if w.state.InventoryPolicy != nil || w.state.Revision != revBefore || w.state.Blocked != "" {
+		t.Fatalf("store.write failure mutated in-memory state: policy=%+v rev=%d (want %d) blocked=%q",
+			w.state.InventoryPolicy, w.state.Revision, revBefore, w.state.Blocked)
+	}
+	for _, p := range w.state.Proposals {
+		if p.ID == propResp.ProposalID && p.Status != "pending" {
+			t.Fatalf("expected proposal to remain pending after store.write failure, got %q", p.Status)
+		}
+	}
+}
+
+func TestBuildInventoryViewClearsResolvedErrorsAndExcludesExpiredReceiptTags(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-recovery-view.json")
+	externalFP := digest("kiosk-recovery-hw")
+	w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 600,
+		Groups:        map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: externalFP},
+		},
+		Rules: []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+	}
+	b, _ := json.Marshal(inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Identities: map[string]string{"kiosk-1": externalFP},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}},
+	})
+	if err := os.WriteFile(snapPath, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate stale guard_unready and expired errors recorded by a prior reconciler cycle
+	// while live guard heartbeat and snapshot are now healthy.
+	for _, cat := range []string{"guard_unready", "expired"} {
+		w.mu.Lock()
+		w.inventoryLastError = &inventoryError{Category: cat, Message: "stale " + cat}
+		w.mu.Unlock()
+		res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+		if res.Code != 200 {
+			t.Fatalf("GET /api/workflow failed: %d", res.Code)
+		}
+		var view workflowView
+		_ = json.Unmarshal(res.Body.Bytes(), &view)
+		if !view.InventoryStatus.GuardReady || view.InventoryStatus.LastError != nil {
+			t.Fatalf("expected resolved %s error ignored when fresh reads pass, got %+v", cat, view.InventoryStatus)
+		}
+	}
+
+	// Non-guard/snapshot errors (e.g. capacity) should still surface.
+	w.mu.Lock()
+	w.inventoryLastError = &inventoryError{Category: "capacity", Message: "Inventory grants exceed approval ledger capacity"}
+	w.mu.Unlock()
+	res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	var view workflowView
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+	if view.InventoryStatus.LastError == nil || view.InventoryStatus.LastError.Category != "capacity" {
+		t.Fatalf("expected capacity error to remain visible, got %+v", view.InventoryStatus.LastError)
+	}
+
+	// Expire node 2's approval receipt: inventory_tags["2"] must be omitted consistently with inventoryGrantsFor.
+	w.mu.Lock()
+	r2 := w.state.Receipts["2"]
+	r2.Expiry = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	w.state.Receipts["2"] = r2
+	w.mu.Unlock()
+	res = call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	view = workflowView{}
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+	if len(view.InventoryTags["2"]) != 0 {
+		t.Fatalf("expected expired receipt node to have no inventory_tags, got %+v", view.InventoryTags["2"])
 	}
 }

@@ -1122,28 +1122,58 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		if guardErr != nil {
 			return guardErr
 		}
+		snap, snapErr := w.inventoryAccess.loadDetailed(time.Now())
+		var snapPtr *inventorySnapshot
+		if snapErr == nil {
+			snapPtr = &snap
+		}
 		w.mu.Lock()
-		if err := w.validateInventoryPolicyContext(p.InventoryPolicy, nil, nil); err != nil {
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			w.mu.Unlock()
+			return errors.New("workflow is blocked; reconcile first")
+		}
+		if w.state.WritesPaused {
+			w.mu.Unlock()
+			return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+		}
+		if p.Revision != w.state.Revision || index >= len(w.state.Proposals) || w.state.Proposals[index].ID != p.ID || w.state.Proposals[index].Status != "pending" {
+			w.mu.Unlock()
+			return errors.New("proposal revision is stale")
+		}
+		if err := w.validateInventoryPolicyContext(p.InventoryPolicy, snapPtr, snapErr); err != nil {
 			w.mu.Unlock()
 			return err
 		}
 		normalized := normalizeInventoryPolicy(*p.InventoryPolicy)
 		candidate := w.state
 		candidate.InventoryPolicy = &normalized
+		candidate.Proposals = append([]accessProposal(nil), w.state.Proposals...)
+		candidate.Proposals[index].Status = "approved"
+		candidate.Revision++
+		candidate.Audit = append([]workflowAudit(nil), w.state.Audit...)
+		candidate.Audit = append(candidate.Audit, workflowAudit{
+			At:       time.Now().UTC().Format(time.RFC3339),
+			Actor:    who,
+			Action:   "inventory policy approved",
+			Proposal: p.ID,
+			Revision: candidate.Revision,
+		})
+		if len(candidate.Audit) > 512 {
+			candidate.Audit = candidate.Audit[len(candidate.Audit)-512:]
+		}
 		if encoded, err := json.MarshalIndent(candidate, "", "  "); err != nil || len(encoded) > maxResponse-4096 {
 			w.mu.Unlock()
 			return errors.New("inventory policy exceeds approval ledger capacity")
 		}
-		w.state.InventoryPolicy = &normalized
-		w.state.Proposals[index].Status = "approved"
-		w.state.Revision++
-		w.record(who, "inventory policy approved", p.ID)
-		err := w.store.write(w.state)
+		err := w.store.write(candidate)
+		if err == nil {
+			w.state = candidate
+		}
 		w.mu.Unlock()
 		if err != nil {
-			return a.blockWorkflow("Inventory policy persistence could not be confirmed")
+			return errors.New("inventory policy persistence could not be confirmed")
 		}
-		return a.syncInventoryAccess(ctx)
+		return a.reconcileWorkflow(ctx, false, who)
 	}
 	w.mu.RLock()
 	if p.UserAccess == nil && len(w.state.UserAccess) > 0 {
@@ -1625,10 +1655,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 			break
 		}
-		if err = a.policyGuard(ctx); err != nil {
-			break
-		}
-		err = a.syncInventoryAccess(ctx)
+		err = a.reconcileWorkflow(ctx, false, actor(s))
 	case "/api/workflow/approve":
 		err = a.applyProposal(ctx, in.ID, actor(s))
 	case "/api/workflow/reject":

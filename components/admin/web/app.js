@@ -2500,15 +2500,27 @@ function shortFingerprint(fp) {
   if (!fp) return "—";
   return fp.length > 14 ? `${fp.slice(0, 12)}…` : fp;
 }
-function verifiedCompanyMembers(w) {
+function parseTimestampMs(raw) {
+  if (!raw) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
+}
+function latestCompanyRequestsBySubject(w) {
   const latest = new Map();
   for (const r of w.requests || []) {
     if (!r.subject || !["approved", "revoked", "rejected"].includes(r.status)) continue;
     const prev = latest.get(r.subject);
-    if (prev && (r.reviewed_at || "") < (prev.reviewed_at || "")) continue;
+    if (prev) {
+      const tCur = parseTimestampMs(r.reviewed_at);
+      const tPrev = parseTimestampMs(prev.reviewed_at);
+      if (tCur < tPrev || (tCur === tPrev && prev.status !== "approved")) continue;
+    }
     latest.set(r.subject, r);
   }
-  return [...latest.values()]
+  return latest;
+}
+function verifiedCompanyMembers(w) {
+  return [...latestCompanyRequestsBySubject(w).values()]
     .filter((r) => r.status === "approved")
     .sort((a, b) => (a.email || "").localeCompare(b.email || ""));
 }
@@ -2724,22 +2736,63 @@ function inventoryGroupDialog(existingName = "") {
   const updateCount = () => {
     count.textContent = `${selected.size} ${selected.size === 1 ? "member" : "members"} selected`;
   };
-  const rows = members.map((m) => {
-    const input = el("input", {
-      type: "checkbox",
-      value: m.subject,
-      "aria-label": "Include " + m.email,
-      onchange: () => {
-        if (input.checked) selected.add(m.subject);
-        else selected.delete(m.subject);
-        updateCount();
-      },
+  const latestBySubject = latestCompanyRequestsBySubject(w);
+  const verifiedSubjects = new Set(members.map((m) => m.subject));
+  const nonVerifiedExisting = [...existingSubjects]
+    .filter((s) => !verifiedSubjects.has(s))
+    .sort()
+    .map((subject) => {
+      const req = latestBySubject.get(subject);
+      const statusLabel = req?.status === "revoked" ? "Revoked" : req?.status === "rejected" ? "Rejected" : "Unverified";
+      return { subject, email: req?.email || "", statusLabel };
     });
-    input.checked = selected.has(m.subject);
-    const row = el("label", {}, input, el("span", {}, el("strong", {}, m.email), el("small", { class: "mono" }, m.subject)));
-    list.append(row);
-    return { row, text: `${m.email} ${m.subject}`.toLowerCase() };
-  });
+  const rows = [
+    ...nonVerifiedExisting.map((m) => {
+      const label = m.email ? `${m.email} (${m.statusLabel})` : `${m.subject} (${m.statusLabel})`;
+      const input = el("input", {
+        type: "checkbox",
+        value: m.subject,
+        "aria-label": "Include " + label,
+        onchange: () => {
+          if (input.checked) selected.add(m.subject);
+          else selected.delete(m.subject);
+          updateCount();
+        },
+      });
+      input.checked = selected.has(m.subject);
+      const row = el(
+        "label",
+        {},
+        input,
+        el(
+          "span",
+          {},
+          el("strong", {}, m.email || m.subject),
+          " ",
+          el("span", { class: "badge pending" }, m.statusLabel),
+          el("small", { class: "mono" }, m.subject),
+        ),
+      );
+      list.append(row);
+      return { row, text: `${m.email} ${m.subject} ${m.statusLabel}`.toLowerCase() };
+    }),
+    ...members.map((m) => {
+      const input = el("input", {
+        type: "checkbox",
+        value: m.subject,
+        "aria-label": "Include " + m.email,
+        onchange: () => {
+          if (input.checked) selected.add(m.subject);
+          else selected.delete(m.subject);
+          updateCount();
+        },
+      });
+      input.checked = selected.has(m.subject);
+      const row = el("label", {}, input, el("span", {}, el("strong", {}, m.email), el("small", { class: "mono" }, m.subject)));
+      list.append(row);
+      return { row, text: `${m.email} ${m.subject}`.toLowerCase() };
+    }),
+  ];
   const search = el("input", {
     type: "search",
     placeholder: "Filter verified users by email…",
@@ -2786,9 +2839,9 @@ function inventoryGroupDialog(existingName = "") {
     existingName ? `Edit group ${existingName}` : "Add inventory group",
     el("p", {}, "Select verified company Google members for this inventory group."),
     labeledField("inv-group-name", "Group name", nameInput, "Lowercase identifier such as support or operators."),
-    members.length ? search : el("p", { class: "secondary-text" }, "Approve a company access request before adding members."),
+    rows.length ? search : el("p", { class: "secondary-text" }, "Approve a company access request before adding members."),
     count,
-    members.length ? list : null,
+    rows.length ? list : null,
     labeledField("inv-group-comment", "Change reason", comment),
     error,
     el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),

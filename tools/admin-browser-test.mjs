@@ -3333,6 +3333,75 @@ test("Inventory access card surfaces exact error cause and affected bindings whe
  assert.match(alertEl.textContent, /External fingerprint in snapshot does not match bound fingerprint/);
 });
 
+test("verifiedCompanyMembers handles mixed RFC3339 timestamps and tie-breakers, and inventoryGroupDialog lets admins uncheck revoked or unverified members", async () => {
+  const h = await signedIn();
+  const groupWorkflow = {
+    ...structuredClone(permissionsFixture),
+    requests: [
+      // Mixed fractional and whole-second timestamps: fractional .500Z is newer than Z, so revoked wins.
+      { id: "r1", subject: "subj-revoked", email: "revoked@example.com", status: "approved", reviewed_at: "2026-06-01T10:00:00Z" },
+      { id: "r2", subject: "subj-revoked", email: "revoked@example.com", status: "revoked", reviewed_at: "2026-06-01T10:00:00.500Z" },
+      // Equal timestamps: non-approved wins tie-breaker (matching Go verifiedGoogleSubjects).
+      { id: "r3", subject: "subj-tie", email: "tie@example.com", status: "revoked", reviewed_at: "2026-06-01T12:00:00Z" },
+      { id: "r4", subject: "subj-tie", email: "tie@example.com", status: "approved", reviewed_at: "2026-06-01T12:00:00Z" },
+      // Verified approved member.
+      { id: "r5", subject: "subj-alice", email: "alice@example.com", status: "approved", reviewed_at: "2026-06-01T09:00:00Z" },
+    ],
+    inventory_rules: [],
+    inventory_groups: {
+      support: ["subj-alice", "subj-revoked", "subj-seeded-unverified"],
+    },
+    inventory_bindings: [],
+    inventory_status: {
+      configured: true,
+      source: "config",
+      generated_at: new Date().toISOString(),
+      max_age_seconds: 900,
+      guard_ready: true,
+      bindings: [],
+      snapshot_devices: [],
+      approved_nodes: [],
+    },
+  };
+
+  h.run(`data.workflow=${JSON.stringify(groupWorkflow)};location.hash='#access';render();`);
+  const verified = [...h.run(`verifiedCompanyMembers(data.workflow).map(m => m.subject)`)];
+  assert.deepEqual(verified, ["subj-alice"]);
+
+  const mainEl = h.element("main");
+  const groupsTab = mainEl.querySelectorAll("button.inventory-tab").find((b) => b.getAttribute("data-tab") === "groups");
+  await groupsTab.dispatch("click");
+  const editBtn = mainEl.querySelector('button[data-focus-key="inv-group-edit:support"]');
+  assert.ok(editBtn, "expected Edit button for support group");
+  await editBtn.dispatch("click");
+
+  const modal = h.element("modal");
+  assert.match(modal.textContent, /Revoked/);
+  assert.match(modal.textContent, /Unverified/);
+  const checkboxes = modal.querySelectorAll('input[type="checkbox"]');
+  assert.equal(checkboxes.length, 3);
+  const byVal = Object.fromEntries(checkboxes.map((cb) => [cb.getAttribute("value"), cb]));
+  assert.equal(byVal["subj-alice"].checked, true);
+  assert.equal(byVal["subj-revoked"].checked, true);
+  assert.equal(byVal["subj-seeded-unverified"].checked, true);
+
+  // Uncheck revoked and unverified subjects so the group can be saved cleanly.
+  byVal["subj-revoked"].checked = false;
+  await byVal["subj-revoked"].dispatch("change");
+  byVal["subj-seeded-unverified"].checked = false;
+  await byVal["subj-seeded-unverified"].dispatch("change");
+
+  const reviewBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Review changes");
+  const submitClick = reviewBtn.dispatch("click");
+  const propReq = h.take("/api/workflow/inventory-propose");
+  const propBody = JSON.parse(propReq.options.body);
+  assert.deepEqual(propBody.inventory_policy.groups.support, ["subj-alice"]);
+  propReq.reply({ ok: true, proposal_id: "prop-clean-group" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: groupWorkflow });
+  await submitClick;
+});
+
 test("device approval expiry requires confirmation and sends a bounded workflow request", async () => {
   for (const disabled of [false, true]) {
     const h = await signedIn();

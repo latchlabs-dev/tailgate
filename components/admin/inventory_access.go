@@ -335,10 +335,6 @@ func (c *inventoryAccessConfig) load(now time.Time) (inventorySnapshot, error) {
 	return data, nil
 }
 
-func (w *workflow) inventoryGrants(data inventorySnapshot) ([]compiledGrant, []inventoryAccessRule) {
-	return w.inventoryGrantsFor(w.effectiveBaselinePlan(), data)
-}
-
 func (w *workflow) inventoryGrantsFor(plan accessPlan, data inventorySnapshot) ([]compiledGrant, []inventoryAccessRule) {
 	policy := w.activeInventoryPolicy()
 	var grants []compiledGrant
@@ -401,81 +397,6 @@ func (w *workflow) activeInventoryGrantsFor(plan accessPlan, grants []compiledGr
 		}
 	}
 	return out
-}
-
-// Called under w.opMu after the live policy and receipts pass their guards.
-// Never holds w.mu during disk reads or Headscale HTTP calls.
-func (a *app) syncInventoryAccess(ctx context.Context) error {
-	w := a.workflow
-	var next []compiledGrant
-	var origins []inventoryAccessRule
-	updated := false
-	var lastErr *inventoryError
-	if c := w.inventoryAccess; c != nil {
-		now := time.Now()
-		guardOK, _, guardErr := w.guardStatus(now)
-		if !guardOK {
-			lastErr = guardErr
-			if lastErr != nil {
-				log.Printf("inventory access: %s", lastErr.Message)
-			}
-		} else {
-			data, snapErr := c.loadDetailed(now)
-			if snapErr != nil {
-				lastErr = snapErr
-				log.Printf("inventory access: %s", snapErr.Message)
-			} else {
-				hash := digest(data)
-				w.mu.Lock()
-				prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-				if data.Generated.Before(prior) {
-					lastErr = &inventoryError{Category: "rollback", Message: "Inventory snapshot timestamp rolled back before the accepted generation"}
-					log.Printf("inventory access: %s", lastErr.Message)
-				} else if data.Generated.Equal(prior) && hash != w.state.InventoryDigest {
-					if w.state.InventoryDigest != "conflict" {
-						// Neither version can reauthorize the device until a newer source read.
-						w.state.InventoryDigest = "conflict"
-						updated = true
-					}
-					lastErr = &inventoryError{Category: "conflict", Message: "Inventory snapshot conflicts with the accepted generation"}
-					log.Printf("inventory access: %s", lastErr.Message)
-				} else {
-					deadline := data.Generated.Add(time.Duration(c.MaxAgeSeconds) * time.Second).Unix()
-					next, origins = w.inventoryGrants(data)
-					tags := map[string]bool{}
-					for _, grant := range next {
-						for _, t := range grant.Src {
-							tags[t] = true
-						}
-						for _, t := range grant.Dst {
-							tags[t] = true
-						}
-					}
-					for _, r := range w.state.Receipts {
-						if !tags[r.Tag] {
-							continue
-						}
-						if until, err := time.Parse(time.RFC3339Nano, r.effectiveExpiry()); err == nil && !until.IsZero() && until.Unix() < deadline {
-							deadline = until.Unix()
-						}
-					}
-					if now.Unix() >= deadline {
-						next = nil
-						origins = nil
-					}
-					updated = w.state.InventoryDigest != hash || deadline != w.state.InventoryExpires
-					w.state.InventoryGeneration = data.Generated.UTC().Format(time.RFC3339Nano)
-					w.state.InventoryDigest = hash
-					w.state.InventoryExpires = deadline
-				}
-				w.mu.Unlock()
-			}
-		}
-	}
-	w.mu.Lock()
-	w.inventoryLastError = lastErr
-	w.mu.Unlock()
-	return a.setInventoryGrants(ctx, next, origins, updated)
 }
 
 type inventoryComputedState struct {
@@ -591,72 +512,6 @@ func (w *workflow) guardReady(now time.Time) bool {
 	return ready
 }
 
-func (a *app) setInventoryGrants(ctx context.Context, next []compiledGrant, origins []inventoryAccessRule, updated bool) error {
-	w := a.workflow
-	w.mu.Lock()
-	if len(next) > 0 && digest(next) != digest(w.state.InventoryGrants) {
-		candidate := w.state
-		candidate.InventoryGrants = next
-		candidate.InventoryOrigins = origins
-		encoded, err := json.MarshalIndent(candidate, "", "  ")
-		// Leave room for the intent marker and the final audit entry. A
-		// configuration which cannot fit withdraws only derived grants.
-		if err != nil || len(encoded) > maxResponse-4096 {
-			log.Print("inventory access exceeds ledger capacity; withdrawing derived grants")
-			w.inventoryLastError = &inventoryError{Category: "capacity", Message: "Inventory grants exceed approval ledger capacity; derived grants withdrawn"}
-			next = nil
-			origins = nil
-		}
-	}
-	same := digest(next) == digest(w.state.InventoryGrants)
-	if same && len(next) > 0 {
-		expected, err := w.compileAccess(w.effectiveBaselinePlan())
-		if err != nil {
-			w.mu.Unlock()
-			return a.blockWorkflow("Cannot verify inventory policy")
-		}
-		expectedHash, _ := canonicalPolicy(expected)
-		same = expectedHash == w.state.PolicyHash
-	}
-	if same {
-		if updated || digest(origins) != digest(w.state.InventoryOrigins) {
-			w.state.InventoryOrigins = origins
-			if err := w.store.write(w.state); err != nil {
-				w.mu.Unlock()
-				return a.blockWorkflow("Inventory generation persistence failed")
-			}
-		}
-		w.mu.Unlock()
-		return nil
-	}
-	w.state.InventoryGrants = next
-	w.state.InventoryOrigins = origins
-	policy, err := w.compileAccess(w.effectiveBaselinePlan())
-	if err != nil {
-		w.mu.Unlock()
-		return a.blockWorkflow("Inventory grant compilation failed")
-	}
-	w.state.Pending = "inventory-access"
-	if err = w.store.write(w.state); err != nil {
-		w.mu.Unlock()
-		return a.blockWorkflow("Inventory intent persistence failed")
-	}
-	w.mu.Unlock()
-	if err = a.putPolicy(ctx, policy); err != nil {
-		return a.blockWorkflow("Inventory access policy could not be verified")
-	}
-	w.mu.Lock()
-	w.state.Pending = ""
-	w.state.PolicyHash, _ = canonicalPolicy(policy)
-	w.state.Revision++
-	w.record("system", "inventory access updated", "")
-	if err = w.store.write(w.state); err != nil {
-		w.mu.Unlock()
-		return a.blockWorkflow("Inventory approval persistence failed")
-	}
-	w.mu.Unlock()
-	return nil
-}
 // Project the same persisted grants that were installed. Keep inherited
 // recipients out of editable direct permissions and future plan compilation.
 type inventoryAudience struct {
@@ -829,6 +684,15 @@ func (a *app) checkInstalledBaseline(ctx context.Context) error {
 	return nil
 }
 
+func isGuardOrSnapshotError(category string) bool {
+	switch category {
+	case "guard_unready", "missing", "untrusted", "invalid", "expired", "rollback", "conflict":
+		return true
+	default:
+		return false
+	}
+}
+
 func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySnapshot, snapErr *inventoryError, guardOK bool, guardMod time.Time, guardErr *inventoryError) (
 	rules []inventoryAccessRule,
 	groups map[string][]string,
@@ -887,7 +751,8 @@ func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySn
 			}
 		}
 		for external, b := range policy.Bindings {
-			if snapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && effectiveDevices[b.Node] {
+			r := w.state.Receipts[b.Node]
+			if snapshot.Identities[external] == b.ExternalFingerprint && r.Fingerprint == b.Fingerprint && effectiveDevices[b.Node] && !expiredAt(r.effectiveExpiry()) {
 				tags[b.Node] = snapshot.Devices[external]
 			}
 		}
@@ -961,7 +826,7 @@ func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySn
 		lastErr = guardErr
 	} else if effectiveErr != nil {
 		lastErr = effectiveErr
-	} else if w.inventoryLastError != nil {
+	} else if w.inventoryLastError != nil && !isGuardOrSnapshotError(w.inventoryLastError.Category) {
 		cp := *w.inventoryLastError
 		lastErr = &cp
 	}
