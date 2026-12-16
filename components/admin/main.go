@@ -38,7 +38,7 @@ type options struct {
 	listen, origin, upstream, keyFile, loginFile, configFile, googleFile             string
 	workflowFile, operationsFile, publicSite, configServiceFile                      string
 	deviceMetadataFile, deviceAuditFile, operatorSocket                              string
-	verifyLease, withdrawOnly, demo, writes, accessWrites, configWrites, trustRealIP bool
+	verifyLease, withdrawOnly, demo, writes, keyWrites, accessWrites, configWrites, trustRealIP bool
 }
 type session struct {
 	id      string
@@ -103,6 +103,7 @@ type snapshot struct {
 	Bridge          json.RawMessage   `json:"bridge,omitempty"`
 	Demo            bool              `json:"demo"`
 	Writes          bool              `json:"writes"`
+	KeyWrites       bool              `json:"keyWrites"`
 	Nodes           []node            `json:"nodes"`
 	Users           []user            `json:"users"`
 	Settings        settings          `json:"settings"`
@@ -125,6 +126,8 @@ type app struct {
 	sessions        map[string]session
 	attempts        map[string]attempt
 	demo            snapshot
+	demoKeys        []preAuthKeyMeta
+	demoKeySeq      int
 }
 
 func secret(path string, minimum int) (string, error) {
@@ -156,7 +159,7 @@ func newApp(o options) (*app, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("origin must be an exact HTTP(S) origin")
 	}
-	a := &app{o: o, sessions: map[string]session{}, attempts: map[string]attempt{}, demo: demoData()}
+	a := &app{o: o, sessions: map[string]session{}, attempts: map[string]attempt{}, demo: demoData(), demoKeys: demoPreAuthKeys(), demoKeySeq: 3}
 	if o.publicSite != "" {
 		public, err := url.Parse(o.publicSite)
 		if err != nil || public.Scheme != "https" || public.Host == "" || public.User != nil || (public.Path != "" && public.Path != "/") || public.RawQuery != "" || public.Fragment != "" || !publicSiteDomain.MatchString(public.Hostname()) || net.ParseIP(public.Hostname()) != nil || strings.HasSuffix(public.Hostname(), ".localhost") || (public.Port() != "" && public.Port() != "443") {
@@ -440,6 +443,14 @@ func (a *app) handler() http.Handler {
 			}
 			if strings.HasPrefix(r.URL.Path, "/api/workflow") {
 				a.workflowRequest(w, r, s)
+				return
+			}
+			if r.URL.Path == "/api/preauth-keys" {
+				a.preAuthKeys(w, r, s)
+				return
+			}
+			if r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/preauth-keys/") {
+				a.preAuthKeyAction(w, r, s)
 				return
 			}
 			if r.Method == "POST" && r.URL.Path == "/api/machines/bulk" {
@@ -839,7 +850,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	if users.Users == nil {
 		users.Users = []user{}
 	}
-	respondSnapshot(w, r, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
+	respondSnapshot(w, r, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, KeyWrites: a.o.keyWrites, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
 }
 
 var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
@@ -1383,7 +1394,7 @@ func demoData() snapshot {
 			nodes[i].Expiry = now.Add(60 * 24 * time.Hour).Format(time.RFC3339)
 		}
 	}
-	return snapshot{Demo: true, Writes: true, ConfigAvailable: true, Nodes: nodes, Users: []user{alice, bob}, Policy: "{\n  \"grants\": []\n}\n", Settings: settings{ControlURL: "https://control.example.com", DeviceDomain: "mesh.example.com", MagicDNS: true, PolicyMode: "file", OwnRelaysOnly: true, Records: []record{{Name: "dashboard.apps.example.com", Type: "A", Value: "100.64.0.10"}}}}
+	return snapshot{Demo: true, Writes: true, KeyWrites: true, ConfigAvailable: true, Nodes: nodes, Users: []user{alice, bob}, Policy: "{\n  \"grants\": []\n}\n", Settings: settings{ControlURL: "https://control.example.com", DeviceDomain: "mesh.example.com", MagicDNS: true, PolicyMode: "file", OwnRelaysOnly: true, Records: []record{{Name: "dashboard.apps.example.com", Type: "A", Value: "100.64.0.10"}}}}
 }
 func (a *app) close() {
 	if a == nil {
@@ -1450,6 +1461,7 @@ func main() {
 	flag.StringVar(&o.origin, "origin", "", "exact browser origin (defaults to http://listen)")
 	flag.BoolVar(&o.demo, "demo", false, "local, fictitious in-memory preview")
 	flag.BoolVar(&o.writes, "allow-device-changes", false, "enable authenticated rename/expire/remove")
+	flag.BoolVar(&o.keyWrites, "allow-key-changes", false, "enable authenticated pre-auth key creation and revocation")
 	flag.StringVar(&o.upstream, "headscale-url", "", "private Headscale HTTP(S) origin")
 	flag.StringVar(&o.keyFile, "api-key-file", "", "owner-only Headscale API credential file")
 	flag.BoolVar(&o.trustRealIP, "trust-proxy-real-ip", false, "key sign-in rate limits on X-Real-IP from a loopback reverse proxy that overwrites it with the client address")
@@ -1529,7 +1541,7 @@ func main() {
 	s := &http.Server{Addr: o.listen, Handler: a.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	srvErr := make(chan error, 1)
 	go func() {
-		log.Printf("Tailgate admin listening on %s demo=%t device_changes=%t", o.listen, o.demo, o.writes)
+		log.Printf("Tailgate admin listening on %s demo=%t device_changes=%t key_changes=%t", o.listen, o.demo, o.writes, o.keyWrites)
 		if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			srvErr <- err
 		}
