@@ -177,6 +177,14 @@ func run(c Config) error {
 		return errors.New("client configuration failed")
 	}
 	active := false
+	var appliedRevision uint64
+	if remote != nil {
+		remote.setTelemetry(gatewayTelemetry{
+			AppliedRevision:  appliedRevision,
+			ClientState:      s.BackendState,
+			PermittedDevices: 0,
+		})
+	}
 	defer os.Remove("/run/gateway-ready")
 	for {
 		select {
@@ -188,8 +196,13 @@ func run(c Config) error {
 		}
 		// Fetch before evaluating identities. Failed reads replace the allowlist
 		// with empty; never fall back to local rules or a last-known allow grant.
+		var fetchedRev uint64
+		fetchedOK := false
 		if remote != nil {
-			c.AllowedUsers = remote.users(ctx)
+			c.AllowedUsers, fetchedRev, fetchedOK = remote.poll(ctx)
+			if !fetchedOK {
+				appliedRevision = 0
+			}
 			if len(c.AllowedUsers) == 0 && len(sources) != 0 {
 				sources = nil
 				if err = apply(active); err != nil {
@@ -199,6 +212,17 @@ func run(c Config) error {
 		}
 		s, err = status()
 		if err != nil || s.BackendState != "Running" {
+			if remote != nil {
+				state := "Unavailable"
+				if err == nil && s.BackendState != "" {
+					state = s.BackendState
+				}
+				remote.setTelemetry(gatewayTelemetry{
+					AppliedRevision:  appliedRevision,
+					ClientState:      state,
+					PermittedDevices: 0,
+				})
+			}
 			if active {
 				return errors.New("client lost readiness; forwarding closed")
 			}
@@ -254,6 +278,16 @@ func run(c Config) error {
 				}
 				fmt.Printf("bridge authorization refreshed: %d permitted source devices\n", len(sources))
 			}
+		}
+		if remote != nil {
+			if fetchedOK {
+				appliedRevision = fetchedRev
+			}
+			remote.setTelemetry(gatewayTelemetry{
+				AppliedRevision:  appliedRevision,
+				ClientState:      s.BackendState,
+				PermittedDevices: len(sources),
+			})
 		}
 	}
 }
