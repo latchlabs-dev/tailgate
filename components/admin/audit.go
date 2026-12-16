@@ -759,6 +759,17 @@ func seedDemoAudit(a *app) {
 				},
 			},
 		},
+		telemetry: map[string]gatewayTelemetryRecord{
+			"example-gateway": {
+				LastPollAt:          now.Add(-1 * time.Second),
+				ServedRevision:      14,
+				HasAppliedRevision:  true,
+				AppliedRevision:     14,
+				ClientState:         "Running",
+				HasPermittedDevices: true,
+				PermittedDevices:    3,
+			},
+		},
 	}
 	a.demoAccessAudit = []workflowAudit{
 		{
