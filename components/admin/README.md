@@ -233,7 +233,7 @@ installed with `--config-service-file` and `--allow-config-changes`.
 
 ## Audit logs and durable device audit persistence
 
-The **Audit logs** tab merges access approval (`workflow`), migration bridge (`bridge`), and device lifecycle (`rename`, `expire`, `delete`) audit events with search, filtering, pagination, and CSV/JSON export. Add `--device-audit-file /var/lib/tailgate-admin/device-audit.json` to persist device lifecycle events across restarts in an owner-only, fsynced, bounded JSON store (up to 512 entries); provision its parent directory with mode `0700` owned by the service user. Without `--device-audit-file`, device audit entries live only in memory and reset on restart.
+The **Audit logs** tab merges access approval (`workflow`, including member self-service requests), migration bridge (`bridge`), and device lifecycle and route-update (`device-renamed`, `device-expired`, `device-deleted`, `device-routes-updated`) audit events with search, category/action/actor/date-range (`from`/`to`) filtering, pagination, and CSV/JSON export. Route-change approvals are recorded in the device audit store (`category=device`) with structured added/removed CIDR diffs rather than in the workflow ledger (`approvals.json`). Add `--device-audit-file /var/lib/tailgate-admin/device-audit.json` to persist device lifecycle and route-update events across restarts in an owner-only, fsynced, bounded JSON store (up to 512 entries); provision its parent directory with mode `0700` owned by the service user. Without `--device-audit-file`, device audit entries (including `device-routes-updated`, even when `--workflow-config-file` is configured) live only in memory and reset on restart.
 
 ## Device model and operating-system metadata
 
@@ -310,22 +310,29 @@ The normal approval monitor checks the snapshot every 30 seconds. Administrators
 
 ### Independent inventory expiry
 
-Install the four units from inventory-guard/ in /etc/systemd/system and
+Install the three units from inventory-guard/ in /etc/systemd/system and
 guard.py as root-owned /opt/tailgate/lib/inventory-guard.py. The withdrawal unit
 uses the admin service account, the same private controller credential, the
 same workflow ledger, and HEADSCALE_URL from /etc/tailgate-admin/inventory-guard.env.
 Match these paths to the installation. Pin the exact ledger path in the guard, verification and withdrawal units. Before migrating
 the ledger, withdraw and verify the installed grants against its old path. Run systemctl daemon-reload,
-then systemctl enable --now tailgate-inventory-guard.timer. Verify a successful
-guard run before enabling inventory rules. On a shared host, publisher_uid
+then systemctl enable --now tailgate-inventory-guard.service. When upgrading from
+the legacy timer unit, disable and remove it first (`systemctl disable --now tailgate-inventory-guard.timer`,
+remove `/etc/systemd/system/tailgate-inventory-guard.timer`, then run `systemctl daemon-reload`
+and `systemctl enable --now tailgate-inventory-guard.service`). Verify a successful
+guard startup before enabling inventory rules. On a shared host, publisher_uid
 may name the dedicated local snapshot producer by numeric UID. The file must
 be regular and protected against group and other writes.
 
-The writer requires a recent guard heartbeat for its own ledger. The independent
-five-second timer checks the durably installed expiry. When due, it fences the
+The writer requires a recent guard heartbeat for its own ledger. The persistent
+guard daemon observes the ledger every 5 seconds via metadata checks (waking
+early at durably installed grant expiry or pending deadlines), skips re-reading
+unchanged ledgers, and verifies unit load state plus the idle baseline before
+refreshing its heartbeat every 15 seconds. When due, it fences the
 console, takes the exclusive policy lock, withdraws the derived grants, verifies
 policy readback, and restarts a previously running console. Read-only startup
-also withdraws outstanding grants. Check and alert on failed timer jobs.
+also withdraws outstanding grants. Check and alert on failed guard service runs
+or restarts.
 Withdrawal requires a reachable Headscale controller and propagation to peers.
 The ledger retains the most recent accepted source timestamp and digest even
 when a newer snapshot makes no policy changes.

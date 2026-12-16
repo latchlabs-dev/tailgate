@@ -75,6 +75,9 @@ type workloadPin struct {
 }
 type accessProposal struct {
 	UserAccess      []userServiceAccess `json:"user_access,omitempty"`
+	ClearUserAccess bool                `json:"clear_user_access,omitempty"`
+	Services        []serviceDefinition `json:"services,omitempty"`
+	ClearServices   bool                `json:"clear_services,omitempty"`
 	InventoryPolicy *inventoryPolicy    `json:"inventory_policy,omitempty"`
 	ID              string              `json:"id"`
 	Revision        uint64              `json:"revision"`
@@ -1094,7 +1097,15 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	revision := w.state.Revision
 	services := append([]serviceDefinition{}, w.state.Services...)
+	if p.Services != nil || p.ClearServices {
+		services = append([]serviceDefinition{}, p.Services...)
+	}
 	w.mu.RUnlock()
+	if p.Services != nil || p.ClearServices {
+		if err := validateServices(services); err != nil {
+			return err
+		}
+	}
 	if err := validateUserAccessAgainstServices(p.UserAccess, services); err != nil {
 		return err
 	}
@@ -1184,8 +1195,8 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		return a.reconcileWorkflow(ctx, false, who)
 	}
 	w.mu.RLock()
-	if p.UserAccess == nil && len(w.state.UserAccess) > 0 {
-		p.Plan = compileUserServices(p.Plan, w.state.UserAccess, nodes, w)
+	if p.UserAccess == nil && !p.ClearUserAccess && len(w.state.UserAccess) > 0 {
+		p.Plan = compileUserServicesWithServices(p.Plan, w.state.UserAccess, services, nodes, w)
 	}
 	effectivePlan := copyPlan(p.Plan)
 	hasQuarantined := false
@@ -1381,7 +1392,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		w.state.LastPlan = nil
 	}
 	w.state.BlockedDetail = ""
-	if p.UserAccess != nil {
+	if p.Services != nil || p.ClearServices {
+		w.state.Services = p.Services
+	}
+	if p.UserAccess != nil || p.ClearUserAccess {
 		w.state.UserAccess = p.UserAccess
 	}
 	w.state.PolicyHash, _ = canonicalPolicy(final)
@@ -1416,20 +1430,22 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		return
 	}
 	var in struct {
-		Transfer          *sharedTransfer   `json:"transfer"`
-		Disabled          *bool             `json:"disabled"`
-		DeviceClass       string            `json:"device_class"`
-		ExcludeUserGrants *bool             `json:"exclude_user_grants"`
-		Destination       string            `json:"destination_id"`
-		Port              string            `json:"port"`
-		UserIDs           []string          `json:"user_ids"`
-		Service           serviceDefinition `json:"service"`
-		InventoryPolicy   *inventoryPolicy  `json:"inventory_policy"`
-		Revision          uint64            `json:"revision"`
-		Inventory         string            `json:"inventory"`
-		Plan              accessPlan        `json:"plan"`
-		Comment           string            `json:"comment"`
-		ID                string            `json:"id"`
+		Transfer            *sharedTransfer   `json:"transfer"`
+		Disabled            *bool             `json:"disabled"`
+		DeviceClass         string            `json:"device_class"`
+		ExcludeUserGrants   *bool             `json:"exclude_user_grants"`
+		Destination         string            `json:"destination_id"`
+		Port                string            `json:"port"`
+		OriginalDestination string            `json:"original_destination_id"`
+		OriginalPort        string            `json:"original_port"`
+		UserIDs             []string          `json:"user_ids"`
+		Service             serviceDefinition `json:"service"`
+		InventoryPolicy     *inventoryPolicy  `json:"inventory_policy"`
+		Revision            uint64            `json:"revision"`
+		Inventory           string            `json:"inventory"`
+		Plan                accessPlan        `json:"plan"`
+		Comment             string            `json:"comment"`
+		ID                  string            `json:"id"`
 	}
 	if !body(out, r, &in) {
 		return
@@ -1465,6 +1481,22 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		}
 	case "/api/workflow/service-save":
 		err = a.saveService(ctx, in.Service, in.Revision, in.Inventory, actor(s))
+	case "/api/workflow/service-update":
+		var res serviceMutationResult
+		res, err = a.updateService(ctx, in.OriginalDestination, in.OriginalPort, in.Service, in.Revision, in.Inventory, in.Comment, actor(s))
+		if err == nil && res.ProposalID != "" {
+			response["proposal_id"] = res.ProposalID
+			response["added_edges"] = res.AddedEdges
+			response["removed_edges"] = res.RemovedEdges
+		}
+	case "/api/workflow/service-delete":
+		var res serviceMutationResult
+		res, err = a.deleteService(ctx, in.Destination, in.Port, in.Revision, in.Inventory, in.Comment, actor(s))
+		if err == nil && res.ProposalID != "" {
+			response["proposal_id"] = res.ProposalID
+			response["added_edges"] = res.AddedEdges
+			response["removed_edges"] = res.RemovedEdges
+		}
 	case "/api/workflow/propose", "/api/workflow/service-propose":
 		w.mu.RLock()
 		blocked := w.state.Blocked != ""
@@ -1800,9 +1832,17 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 	}
 	w.mu.Lock()
 	w.state.Plan = plan
+	targetSet := make(map[string]bool, len(targets))
 	for _, id := range targets {
+		targetSet[id] = true
 		delete(w.state.Quarantined, id)
 	}
+	w.state.Services = slices.DeleteFunc(append([]serviceDefinition{}, w.state.Services...), func(s serviceDefinition) bool {
+		return targetSet[s.Destination]
+	})
+	w.state.UserAccess = slices.DeleteFunc(append([]userServiceAccess{}, w.state.UserAccess...), func(u userServiceAccess) bool {
+		return targetSet[u.Destination]
+	})
 	if len(w.state.Quarantined) == 0 {
 		w.state.Quarantined = nil
 		w.state.EffectivePlan = nil
