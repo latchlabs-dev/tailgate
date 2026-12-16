@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
@@ -15,6 +16,7 @@ const (
 	maxPreAuthKeyTTL     = 90 * 24 * time.Hour
 	maxPreAuthKeyTags    = 16
 	preAuthKeyPrefixKeep = 15
+	preAuthKeyPrefixMax  = 23
 )
 
 // preAuthKeyMeta is the safe, non-secret metadata projection for pre-auth keys.
@@ -47,16 +49,36 @@ func preAuthKeyPrefix(prefix, rawKey string) string {
 	p := strings.TrimSpace(prefix)
 	k := strings.TrimSpace(rawKey)
 	if p != "" && (k == "" || (p != k && len(p) < len(k))) {
-		if len(p) > preAuthKeyPrefixKeep+3 {
-			return p[:preAuthKeyPrefixKeep] + "…"
-		}
-		if strings.HasSuffix(p, "…") {
-			return p
+		p = strings.TrimSuffix(p, "…")
+		if len(p) > preAuthKeyPrefixMax {
+			return p[:preAuthKeyPrefixMax] + "…"
 		}
 		return p + "…"
 	}
 	if k == "" {
 		return "key…"
+	}
+	// Headscale v0.29.7 list responses return masked keys like "hskey-auth-<12chars>-***".
+	if strings.HasSuffix(k, "-***") {
+		base := strings.TrimSuffix(k, "-***")
+		if base == "" {
+			return "key…"
+		}
+		if len(base) > preAuthKeyPrefixMax {
+			return base[:preAuthKeyPrefixMax] + "…"
+		}
+		return base + "…"
+	}
+	// Headscale v0.29.7 create responses return "<kind>-auth-<12chars>-<secret>".
+	// Preserve the identifying prefix segment before the secret delimiter without exposing secret bytes.
+	for _, kind := range []string{"hskey-auth-", "tskey-auth-"} {
+		if strings.HasPrefix(k, kind) {
+			rest := k[len(kind):]
+			if sep := strings.IndexByte(rest, '-'); sep > 0 && sep <= 12 && sep < len(rest)-1 {
+				return kind + rest[:sep] + "…"
+			}
+			break
+		}
 	}
 	keep := preAuthKeyPrefixKeep
 	if len(k) <= keep {
@@ -85,7 +107,7 @@ func projectPreAuthKey(raw upstreamPreAuthKey) preAuthKeyMeta {
 	}
 }
 
-func validatePreAuthKeyRequest(tags []string, expiration string, now time.Time) ([]string, time.Time, error) {
+func validatePreAuthKeyRequest(tags []string, expiration string, now time.Time, workflowEnabled bool) ([]string, time.Time, error) {
 	if len(tags) == 0 {
 		return nil, time.Time{}, errors.New("At least one tag is required")
 	}
@@ -106,6 +128,9 @@ func validatePreAuthKeyRequest(tags []string, expiration string, now time.Time) 
 			seen[tag] = true
 			clean = append(clean, tag)
 		}
+	}
+	if workflowEnabled && len(clean) != 1 {
+		return nil, time.Time{}, errors.New("Exactly one tag is required when the approval workflow is enabled")
 	}
 	exp, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(expiration))
 	if err != nil || strings.HasPrefix(strings.TrimSpace(expiration), "0001-") {
@@ -217,7 +242,7 @@ func (a *app) createPreAuthKey(w http.ResponseWriter, r *http.Request, s session
 		return
 	}
 	now := time.Now().UTC()
-	cleanTags, exp, err := validatePreAuthKeyRequest(in.ACLTags, in.Expiration, now)
+	cleanTags, exp, err := validatePreAuthKeyRequest(in.ACLTags, in.Expiration, now, a.workflow != nil)
 	if err != nil {
 		fail(w, 400, err.Error())
 		return
@@ -240,6 +265,7 @@ func (a *app) createPreAuthKey(w http.ResponseWriter, r *http.Request, s session
 		}
 		a.demoKeys = append([]preAuthKeyMeta{meta}, a.demoKeys...)
 		a.mu.Unlock()
+		a.recordPreAuthKeyAudit(actorLabel, "preauth-key-created", meta.ID, meta.Prefix, fmt.Sprintf("tags=%s reusable=%t ephemeral=%t", strings.Join(meta.ACLTags, ","), meta.Reusable, meta.Ephemeral))
 		log.Printf("preauth_key_action action=create id=%s tags=%d reusable=%t ephemeral=%t actor=%q result=success demo=true", meta.ID, len(meta.ACLTags), meta.Reusable, meta.Ephemeral, actorLabel)
 		respond(w, 200, map[string]any{"preAuthKey": meta, "key": rawKey})
 		return
@@ -268,8 +294,26 @@ func (a *app) createPreAuthKey(w http.ResponseWriter, r *http.Request, s session
 		return
 	}
 	meta := projectPreAuthKey(resp.PreAuthKey)
+	a.recordPreAuthKeyAudit(actorLabel, "preauth-key-created", meta.ID, meta.Prefix, fmt.Sprintf("tags=%s reusable=%t ephemeral=%t", strings.Join(meta.ACLTags, ","), meta.Reusable, meta.Ephemeral))
 	log.Printf("preauth_key_action action=create id=%s tags=%d reusable=%t ephemeral=%t actor=%q result=success demo=false", meta.ID, len(meta.ACLTags), meta.Reusable, meta.Ephemeral, actorLabel)
 	respond(w, 200, map[string]any{"preAuthKey": meta, "key": resp.PreAuthKey.Key})
+}
+
+func (a *app) recordPreAuthKeyAudit(actor, action, id, prefix, detail string) {
+	if a.deviceAudit == nil {
+		return
+	}
+	entry := deviceAudit{
+		At:       time.Now().UTC().Format(time.RFC3339),
+		Actor:    actor,
+		Action:   action,
+		DeviceID: id,
+		Device:   prefix,
+		Detail:   detail,
+	}
+	if err := a.deviceAudit.record(entry); err != nil {
+		log.Printf("preauth_key_audit_error action=%s id=%s actor=%q err=%v", action, id, actor, err)
+	}
 }
 
 func (a *app) preAuthKeyAction(w http.ResponseWriter, r *http.Request, s session) {
@@ -301,9 +345,11 @@ func (a *app) preAuthKeyAction(w http.ResponseWriter, r *http.Request, s session
 	if a.o.demo {
 		a.mu.Lock()
 		found := false
+		prefix := ""
 		for i := range a.demoKeys {
 			if a.demoKeys[i].ID == id {
 				a.demoKeys[i].Expiration = time.Now().UTC().Format(time.RFC3339)
+				prefix = a.demoKeys[i].Prefix
 				found = true
 				break
 			}
@@ -313,6 +359,7 @@ func (a *app) preAuthKeyAction(w http.ResponseWriter, r *http.Request, s session
 			fail(w, 404, "Pre-auth key not found")
 			return
 		}
+		a.recordPreAuthKeyAudit(actorLabel, "preauth-key-expired", id, prefix, "")
 		log.Printf("preauth_key_action action=expire id=%s actor=%q result=success demo=true", id, actorLabel)
 		respond(w, 200, map[string]bool{"ok": true})
 		return
@@ -325,6 +372,7 @@ func (a *app) preAuthKeyAction(w http.ResponseWriter, r *http.Request, s session
 		fail(w, 502, err.Error())
 		return
 	}
+	a.recordPreAuthKeyAudit(actorLabel, "preauth-key-expired", id, "", "")
 	log.Printf("preauth_key_action action=expire id=%s actor=%q result=success demo=false", id, actorLabel)
 	respond(w, 200, map[string]bool{"ok": true})
 }

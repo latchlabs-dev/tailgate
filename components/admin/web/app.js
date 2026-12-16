@@ -3093,8 +3093,12 @@ async function loadPreAuthKeys({ force = false } = {}) {
   if (!force && preAuthKeysState.loading) return;
   const epoch = authEpoch;
   const seq = ++preAuthKeysReqSeq;
+  const hadLoaded = preAuthKeysState.loaded;
+  const hadError = Boolean(preAuthKeysState.error);
   preAuthKeysState = { ...preAuthKeysState, loading: true, error: "" };
-  updatePreAuthKeysMount();
+  if (!hadLoaded || hadError) {
+    updatePreAuthKeysMount();
+  }
   try {
     const result = await request("/api/preauth-keys");
     if (epoch !== authEpoch || seq !== preAuthKeysReqSeq) return;
@@ -3120,20 +3124,26 @@ async function loadPreAuthKeys({ force = false } = {}) {
 }
 function showGeneratedKeySecret(rawKey, keyMeta) {
   let secretKey = String(rawKey || "");
-  const controlURL = data?.settings?.controlURL || "https://control.example.com";
-  const commandText = `sudo tailscale up --login-server=${controlURL} --auth-key=${secretKey}`;
-  const commandCode = el("code", { class: "preauth-secret-code" }, commandText);
-  const copyCommandBtn = button("Copy command", "primary", () => {
-    if (!secretKey) return;
-    void TailgateOnboarding.copyText(commandCode.textContent, {
-      targetElement: commandCode,
-      onStatus: toast,
-      label: "Command",
-    });
-  });
-  const copyKeyBtn = button("Copy key", "secondary", () => {
+  const controlURL = String(data?.settings?.controlURL || "").trim();
+  const hasControlURL = Boolean(controlURL);
+  const displayText = hasControlURL
+    ? `sudo tailscale up --login-server=${controlURL} --auth-key=${secretKey}`
+    : secretKey;
+  const commandCode = el("code", { class: "preauth-secret-code" }, displayText);
+  const copyCommandBtn = hasControlURL
+    ? button("Copy command", "primary", () => {
+        if (!secretKey) return;
+        void TailgateOnboarding.copyText(commandCode.textContent, {
+          targetElement: commandCode,
+          onStatus: toast,
+          label: "Command",
+        });
+      })
+    : null;
+  const copyKeyBtn = button("Copy key", hasControlURL ? "secondary" : "primary", () => {
     if (!secretKey) return;
     void TailgateOnboarding.copyText(secretKey, {
+      targetElement: hasControlURL ? null : commandCode,
       onStatus: toast,
       label: "Pre-auth key",
     });
@@ -3157,6 +3167,13 @@ function showGeneratedKeySecret(rawKey, keyMeta) {
       { class: "preauth-secret-warning" },
       "Copy this key now. Raw secrets are shown only once and cannot be retrieved after you close this dialog.",
     ),
+    !hasControlURL
+      ? el(
+          "p",
+          { class: "preauth-footer-note", role: "alert" },
+          "Control server URL is unavailable in the current configuration. Copy the raw key below and pass your server URL to --login-server.",
+        )
+      : null,
     keyMeta?.aclTags?.length
       ? el(
           "p",
@@ -3430,9 +3447,7 @@ function preAuthKeysCard() {
 }
 function settings() {
   const s = data.settings;
-  if (!preAuthKeysState.loaded && !preAuthKeysState.loading && !preAuthKeysState.error) {
-    void loadPreAuthKeys();
-  }
+  void loadPreAuthKeys({ force: true });
   return el(
     "section",
     {},

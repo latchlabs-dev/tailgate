@@ -166,6 +166,119 @@ func TestPreAuthKeysConnectedLifecycleAndRedaction(t *testing.T) {
 		t.Fatalf("expected expiredID=12, got %q", expiredID)
 	}
 	mu.Unlock()
+
+	// 5. Key creation and revocation appear in /api/audit and /api/audit/export without leaking raw secrets.
+	w = call(a, "GET", "/api/audit?category=device", "", cookie, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/audit status %d: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), createdSecret) || strings.Contains(w.Body.String(), rawSecret) {
+		t.Fatalf("audit endpoint leaked raw secret: %s", w.Body.String())
+	}
+	var auditResp auditResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &auditResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(auditResp.Events) != 2 || auditResp.Events[0].Action != "preauth-key-expired" || auditResp.Events[1].Action != "preauth-key-created" {
+		t.Fatalf("expected preauth-key-expired and preauth-key-created in audit log, got %+v", auditResp.Events)
+	}
+	if !strings.Contains(auditResp.Events[1].Details, "tags=tag:worker") {
+		t.Fatalf("expected created audit details to include tags, got %q", auditResp.Events[1].Details)
+	}
+	w = call(a, "GET", "/api/audit/export?format=json&category=device", "", cookie, "", "", "127.0.0.1:18100")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "preauth-key-created") || !strings.Contains(w.Body.String(), "preauth-key-expired") || strings.Contains(w.Body.String(), createdSecret) {
+		t.Fatalf("unexpected audit export: code=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestPreAuthKeyPrefixFormats(t *testing.T) {
+	cases := []struct {
+		name   string
+		prefix string
+		rawKey string
+		want   string
+	}{
+		{
+			name:   "Headscale v0.29.7 masked list key preserves full 12-char prefix",
+			rawKey: "hskey-auth-a1b2c3d4e5f6-***",
+			want:   "hskey-auth-a1b2c3d4e5f6…",
+		},
+		{
+			name:   "Headscale v0.29.7 unmasked create key matches list prefix without leaking secret",
+			rawKey: "hskey-auth-a1b2c3d4e5f6-supersecret9876543210",
+			want:   "hskey-auth-a1b2c3d4e5f6…",
+		},
+		{
+			name:   "Explicit 23-char prefix field preserved intact",
+			prefix: "hskey-auth-a1b2c3d4e5f6",
+			rawKey: "hskey-auth-a1b2c3d4e5f6-secretpart",
+			want:   "hskey-auth-a1b2c3d4e5f6…",
+		},
+		{
+			name:   "Unmasked legacy hskey without delimiter is redacted",
+			rawKey: "hskey-auth-supersecretvalue9876543210",
+			want:   "hskey-auth-supe…",
+		},
+		{
+			name:   "Unmasked legacy hex key is redacted",
+			rawKey: "abcdef1234567890abcdef1234567890",
+			want:   "abcdef123456789…",
+		},
+		{
+			name:   "Empty key falls back cleanly",
+			rawKey: "",
+			want:   "key…",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := preAuthKeyPrefix(tc.prefix, tc.rawKey)
+			if got != tc.want {
+				t.Fatalf("preAuthKeyPrefix(%q, %q) = %q, want %q", tc.prefix, tc.rawKey, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPreAuthKeysWorkflowRequiresSingleTag(t *testing.T) {
+	var upstreamCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls++
+		if r.Method == "POST" && r.URL.Path == "/api/v1/preauthkey" {
+			respond(w, 200, map[string]any{
+				"preAuthKey": upstreamPreAuthKey{
+					ID:         "21",
+					Key:        "hskey-auth-1234567890ab-secretvalue999",
+					ACLTags:    []string{"tag:build"},
+					Expiration: time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+				},
+			})
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	defer server.Close()
+
+	a := testPreAuthApp(t, server.URL, true)
+	// Enable workflow to verify single-tag admission constraint.
+	a.workflow = &workflow{}
+	cookie, csrf := authorized(t, a)
+	validExp := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+
+	// Multi-tag key must be rejected with 400 when workflow is enabled.
+	w := call(a, "POST", "/api/preauth-keys", `{"aclTags":["tag:build","tag:ci"],"expiration":"`+validExp+`"}`, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+	if w.Code != 400 {
+		t.Fatalf("expected 400 for multi-tag key with workflow enabled, got %d: %s", w.Code, w.Body.String())
+	}
+	if upstreamCalls != 0 {
+		t.Fatalf("upstream should not be called when multi-tag key is rejected")
+	}
+
+	// Single-tag key succeeds.
+	w = call(a, "POST", "/api/preauth-keys", `{"aclTags":["tag:build"],"expiration":"`+validExp+`"}`, cookie, csrf, a.o.origin, "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("expected 200 for single-tag key with workflow enabled, got %d: %s", w.Code, w.Body.String())
+	}
 }
 
 func TestPreAuthKeysSecurityGuardsAndReadOnlyMode(t *testing.T) {

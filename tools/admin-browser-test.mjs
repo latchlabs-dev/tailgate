@@ -998,6 +998,7 @@ test("service changes submit user identities and require separate apply confirma
   assert.equal(h.requests.length,0);
   req.reply({ok:true,proposal_id:'review-users'});await settle();
   h.take('/api/snapshot').reply({...privateSnapshot,workflow:permissionsFixture});await action;
+  h.take('/api/preauth-keys').reply({preAuthKeys:[]});await settle();
   assert.match(h.element('modal').textContent,/Grant accessBob Example/);
   assert.match(h.element('modal').textContent,/Remove direct accessAlice Example/);
   assert.equal(h.requests.length,0,'proposal does not apply permissions');
@@ -2392,6 +2393,8 @@ test("visibilitychange pauses polling when hidden and refreshes on return after 
   const poll = h.take("/api/snapshot");
   poll.reply(JSON.parse(JSON.stringify(privateSnapshot)));
   await settle();
+  h.take("/api/preauth-keys").reply({ preAuthKeys: [] });
+  await settle();
   assert.equal(h.element("freshness-label").textContent, "Updated just now");
 
   // Hide briefly (10s) and return: should not immediately fetch, but should fetch after remaining 20s.
@@ -3368,4 +3371,115 @@ test("addDevice Linux server tab shows --auth-key command and links to Settings"
   assert.equal(modal.open, false);
   assert.equal(h.run("location.hash"), "#settings");
 });
+
+test("Settings Pre-auth keys refreshes on global-refresh and revisit without flashing loading state", async () => {
+  const h = await signedIn();
+  const futureExp = new Date(Date.now() + 29 * 24 * 3600 * 1000).toISOString();
+  h.run(`data.keyWrites = true; location.hash = "#settings"; render();`);
+  await settle();
+
+  h.take("/api/preauth-keys").reply({
+    preAuthKeys: [
+      {
+        id: "10",
+        prefix: "hskey-auth-a1b2c3d4e5f6…",
+        aclTags: ["tag:build"],
+        reusable: false,
+        ephemeral: false,
+        used: false,
+        expiration: futureExp,
+        createdAt: "2026-12-01T00:00:00Z",
+      },
+    ],
+  });
+  await settle();
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("Active"));
+
+  // Explicit #global-refresh refreshes pre-auth keys without replacing existing rows with Loading…
+  const refreshPromise = h.element("global-refresh").dispatch("click");
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+  // While the refreshed /api/preauth-keys request is still in-flight, existing rows remain visible.
+  assert.equal(h.element("pre-auth-keys-card").textContent.includes("Loading pre-auth keys"), false);
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("hskey-auth-a1b2c3d4e5f6…"));
+
+  h.take("/api/preauth-keys").reply({
+    preAuthKeys: [
+      {
+        id: "10",
+        prefix: "hskey-auth-a1b2c3d4e5f6…",
+        aclTags: ["tag:build"],
+        reusable: false,
+        ephemeral: false,
+        used: true,
+        expiration: futureExp,
+        createdAt: "2026-12-01T00:00:00Z",
+      },
+    ],
+  });
+  await refreshPromise;
+  await settle();
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("Used"));
+
+  // Navigating away and revisiting #settings triggers another refresh.
+  h.run(`location.hash = "#machines"; render();`);
+  h.run(`location.hash = "#settings"; render();`);
+  await settle();
+  const revisitReq = h.take("/api/preauth-keys");
+  revisitReq.reply({ preAuthKeys: [] });
+  await settle();
+  assert.ok(h.element("pre-auth-keys-card").textContent.includes("No pre-auth keys"));
+});
+
+test("Generate pre-auth key omits fake control.example.com when controlURL is unavailable", async () => {
+  const h = await signedIn();
+  const futureExp = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+  h.run(`data.keyWrites = true; data.settings.controlURL = ""; location.hash = "#settings"; render();`);
+  await settle();
+  h.take("/api/preauth-keys").reply({ preAuthKeys: [] });
+  await settle();
+
+  const genBtn = h.element("pre-auth-keys-card").querySelectorAll("button").find((b) => b.textContent === "Generate key");
+  await genBtn.dispatch("click");
+  const modal = h.element("modal");
+  modal.querySelector("#preauth-tag").value = "tag:worker";
+  modal.querySelector("#preauth-expiry").value = "24";
+  const submitBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Generate key");
+  const submitPromise = submitBtn.dispatch("click");
+  await settle();
+
+  const rawSecret = "hskey-auth-a1b2c3d4e5f6-realsecretvalue999";
+  h.take("/api/preauth-keys").reply({
+    preAuthKey: {
+      id: "5",
+      prefix: "hskey-auth-a1b2c3d4e5f6…",
+      aclTags: ["tag:worker"],
+      reusable: false,
+      ephemeral: false,
+      used: false,
+      expiration: futureExp,
+      createdAt: "2026-12-16T00:00:00Z",
+    },
+    key: rawSecret,
+  });
+  await submitPromise;
+  await settle();
+  h.take("/api/preauth-keys").reply({ preAuthKeys: [] });
+  await settle();
+
+  assert.equal(modal.textContent.includes("control.example.com"), false, "Must not interpolate fake control.example.com");
+  assert.equal(modal.querySelector(".preauth-secret-code").textContent, rawSecret);
+  assert.ok(modal.textContent.includes("Control server URL is unavailable"));
+  assert.equal(modal.querySelectorAll("button").some((b) => b.textContent === "Copy command"), false);
+  const copyKeyBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Copy key");
+  assert.ok(copyKeyBtn, "Copy key button is shown");
+  await copyKeyBtn.dispatch("click");
+  await settle();
+  assert.equal(h.copied.at(-1), rawSecret);
+
+  modal.close();
+  assert.equal(modal.textContent.includes(rawSecret), false);
+});
+
 
