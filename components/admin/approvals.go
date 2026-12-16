@@ -794,7 +794,32 @@ func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	return a.workflowSnapshotFromNodes(ctx, nodes)
 }
 func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode) (*workflowView, error) {
+	return a.workflowSnapshotFromNodesWithPolicy(ctx, nodes, "", nil, false)
+}
+func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []approvalNode, prefetchedPolicy string, prefetchedPolicyErr error, hasPrefetchedPolicy bool) (*workflowView, error) {
 	w := a.workflow
+	// Perform outbound Headscale HTTP and inventory snapshot disk reads before
+	// taking w.mu.RLock so slow I/O can never stall workflow state writers.
+	w.mu.RLock()
+	needPolicy := len(w.state.InventoryGrants) > 0
+	invCfg := w.inventoryAccess
+	w.mu.RUnlock()
+
+	policyRaw := prefetchedPolicy
+	policyErr := prefetchedPolicyErr
+	policyAttempted := hasPrefetchedPolicy
+	if needPolicy && !policyAttempted {
+		policyRaw, policyErr = a.currentPolicy(ctx)
+		policyAttempted = true
+	}
+	var (
+		invSnapshot inventorySnapshot
+		invErr      error
+	)
+	if invCfg != nil {
+		invSnapshot, invErr = invCfg.load(time.Now())
+	}
+
 	w.mu.RLock()
 	services := serviceInventory(w.state)
 	access := w.effectiveUserAccessWithServices(nodes, services)
@@ -803,7 +828,11 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 		planDevices[id] = true
 	}
 	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
-	v.Inherited, v.InheritedUnverified = a.inventoryAudience(ctx)
+	if !policyAttempted && len(w.state.InventoryGrants) > 0 {
+		v.InheritedUnverified = true
+	} else {
+		v.Inherited, v.InheritedUnverified = w.inventoryAudienceFromPolicy(policyRaw, policyErr)
+	}
 	usersByID := map[string]*permissionUser{}
 	for i := range v.Users {
 		usersByID[v.Users[i].ID] = &v.Users[i]
@@ -820,24 +849,23 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			}
 		}
 	}
-	if c := w.inventoryAccess; c != nil {
-		v.InventoryRules = c.Rules
-		snapshot, err := c.load(time.Now())
+	if invCfg != nil {
+		v.InventoryRules = invCfg.Rules
 		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-		v.InventoryUnavailable = err != nil || snapshot.Generated.Before(prior) || (snapshot.Generated.Equal(prior) && digest(snapshot) != w.state.InventoryDigest)
+		v.InventoryUnavailable = invErr != nil || invSnapshot.Generated.Before(prior) || (invSnapshot.Generated.Equal(prior) && digest(invSnapshot) != w.state.InventoryDigest)
 		if !v.InventoryUnavailable {
 			v.InventoryTags = make(map[string][]string)
-			v.InventoryLabels = snapshot.Labels
+			v.InventoryLabels = invSnapshot.Labels
 			v.InventoryCounts = make(map[string]int)
-			for _, tags := range snapshot.Devices {
+			for _, tags := range invSnapshot.Devices {
 				for _, tag := range tags {
 					v.InventoryCounts[tag]++
 				}
 			}
 			effectiveDevices := w.effectiveBaselinePlan().Devices
-			for external, b := range c.Bindings {
-				if snapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(effectiveDevices, b.Node) {
-					v.InventoryTags[b.Node] = snapshot.Devices[external]
+			for external, b := range invCfg.Bindings {
+				if invSnapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(effectiveDevices, b.Node) {
+					v.InventoryTags[b.Node] = invSnapshot.Devices[external]
 				}
 			}
 		}
