@@ -305,6 +305,9 @@ func (a *app) setDeviceClass(ctx context.Context, id string, shared bool, revisi
 // the original login and machine without restoring its tag or admitting it.
 // Call with the workflow lock held, both at preview and at commit.
 func (w *workflow) classChangeCandidate(id string, shared bool, nodes []approvalNode) bool {
+	if w.state.Receipts[id].TransferApproval != "" {
+		return false
+	}
 	if slices.Contains(w.effectiveBaselinePlan().Devices, id) {
 		return true
 	}

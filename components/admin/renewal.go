@@ -33,6 +33,12 @@ func (w *workflow) renewalDenied(r deviceReceipt) bool {
 	if r.Workload {
 		return false
 	}
+	// Only a separately reviewed shared login may rely on a later
+	// approval. A new decision invalidates this exact binding.
+	if r.TransferApproval != "" && r.excludesUserGrants() {
+		current := w.approvedRequestForIdentity(r.Original.Email, r.ProviderID)
+		return current == nil || current.ID != r.TransferApproval
+	}
 	sub := googleSubject(r.ProviderID)
 	if sub == "" {
 		return true

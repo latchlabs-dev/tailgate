@@ -73,3 +73,9 @@ Open `http://127.0.0.1:18100`. Demo identities are fictitious and edits reset on
 ## Delivering a change
 
 Keep examples generic and never add company identities, secrets or runtime state. Validate material component changes with unit/security checks and the relevant isolated integration. Record exactly which evidence was collected. A local commit is source delivery; a deployment repository must separately select and qualify that revision before it reaches a live service.
+
+### Shared kiosk login transfer
+
+In the device drawer or the Devices list, use **Transfer shared login** after a different approved company user signs in on the same machine. Verify the displayed device ID and both addresses before confirming. The action is available for a parked receipt or a quarantined shared device. An active personal device cannot transfer this way. A parked device still requires separate admission and explicit device rules.
+
+The operator request uses a standalone `transfer` object with `id`, `from` and `to`. Review the current revision and inventory before applying. Transfers retain the fingerprint and tag, record both addresses and the approving actor, and bind the receipt to the current company approval. A later revocation prevents restoration. Transferred devices cannot be converted to personal devices through the class toggle.

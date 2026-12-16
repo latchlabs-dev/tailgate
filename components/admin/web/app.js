@@ -1063,6 +1063,24 @@ function changeApprovalExpiry(n, receipt, workflow) {
   );
 }
 
+function transferSharedLogin(device, workflow) {
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const confirm = button("Approve shared login", "primary", () =>
+    workflowAction("transfer-shared", {
+      transfer: { id: device.id, from: device.email, to: device.transfer_to },
+      revision: workflow.revision, inventory: workflow.inventory,
+    }, { errorEl: error, submitBtn: confirm }));
+  showDialog("Transfer shared login for " + device.name + " (#" + device.id + ")?",
+    el("p", {}, "Current owner: " + device.email),
+    el("p", {}, "New verified login: " + device.transfer_to),
+    el("p", {}, "The device will stay shared and inherit no personal permissions. " +
+      (device.approved ? "Existing device rules can resume after verification." :
+        "Access will remain off until an administrator approves device rules.")),
+    error, el("div", { class: "dialog-actions" },
+      button("Cancel", "secondary", () => modal.close()), confirm));
+}
+
 function changeDeviceClass(n, receipt, workflow) {
   const nextShared = !receipt.exclude_user_grants;
   const action = nextShared ? "Mark as shared device" : "Mark as personal device";
@@ -1343,6 +1361,9 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       workflow?.writes && receipt?.can_toggle_expiry
         ? button(receipt.expiry_disabled ? "Enable approval expiry…" : "Disable approval expiry…",
             "secondary", () => changeApprovalExpiry(n, receipt, workflow))
+        : null,
+      workflow?.writes && receipt?.transfer_to
+        ? button("Transfer shared login…", "secondary", () => transferSharedLogin(receipt, workflow))
         : null,
       workflow?.writes && receipt?.can_set_device_class
         ? button(receipt.exclude_user_grants ? "Mark as personal device…" : "Mark as shared device…",
@@ -2593,6 +2614,9 @@ function approvals() {
             ? el("span", {class: "quarantine-reason"}, n.quarantine_reason || n.reason)
             : null)
       : el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
+    n.transfer_to && w.writes
+      ? button("Transfer shared login…", "secondary", () => transferSharedLogin(n, w))
+      : null,
     n.can_set_device_class && w.writes
       ? button(n.exclude_user_grants ? "Set personal" : "Set shared", "secondary", () => changeDeviceClass(n, n, w), { "data-focus-key": `approval-device-class:${n.id}` })
       : null,

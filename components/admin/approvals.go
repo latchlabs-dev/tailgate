@@ -48,17 +48,18 @@ type approvalNode struct {
 	} `json:"user"`
 }
 type deviceReceipt struct {
+	TransferApproval string `json:"transfer_approval,omitempty"`
 	// The containing receipt binds this pre-tag deadline to the original
 	// identity, exact machine, node ID and unique approval tag.
-	PendingRenewal string `json:"pending_renewal,omitempty"`
-	ExpiryDisabled bool   `json:"expiry_disabled,omitempty"`
-	ID             string `json:"id"`
-	Fingerprint    string `json:"fingerprint"`
-	Tag            string `json:"tag"`
-	Original       user   `json:"original"`
-	ProviderID     string `json:"provider_id"`
-	Expiry         string `json:"expiry"`
-	ApprovedAt     string `json:"approved_at"`
+	PendingRenewal    string `json:"pending_renewal,omitempty"`
+	ExpiryDisabled    bool   `json:"expiry_disabled,omitempty"`
+	ID                string `json:"id"`
+	Fingerprint       string `json:"fingerprint"`
+	Tag               string `json:"tag"`
+	Original          user   `json:"original"`
+	ProviderID        string `json:"provider_id"`
+	Expiry            string `json:"expiry"`
+	ApprovedAt        string `json:"approved_at"`
 	Workload          bool   `json:"workload,omitempty"`
 	EnrollmentTag     string `json:"enrollment_tag,omitempty"`
 	DeviceClass       string `json:"device_class,omitempty"`
@@ -135,6 +136,7 @@ type workflow struct {
 	state     workflowState
 }
 type pendingDevice struct {
+	TransferTo        string `json:"transfer_to,omitempty"`
 	ApprovalExpiry    string `json:"approval_expiry,omitempty"`
 	ExpiryDisabled    bool   `json:"expiry_disabled,omitempty"`
 	CanToggleExpiry   bool   `json:"can_toggle_expiry,omitempty"`
@@ -560,6 +562,9 @@ func expiredAt(value string) bool {
 }
 func (w *workflow) eligible(n approvalNode) (bool, string) {
 	if r, ok := w.state.Receipts[n.ID]; ok {
+		if r.TransferApproval != "" && w.renewalDenied(r) {
+			return false, "Shared login approval is no longer current"
+		}
 		if r.Workload {
 			pin, exists := w.workloads[n.ID]
 			if expiry, ok := w.extendedPin(n, r); ok {
@@ -855,13 +860,16 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			pd.CanToggleExpiry = ok && !receipt.Workload && (receipt.ExpiryDisabled || !w.renewalDenied(receipt)) && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
 			pd.DeviceClass = receipt.effectiveDeviceClass()
 			pd.ExcludeUserGrants = receipt.excludesUserGrants()
-			pd.CanSetDeviceClass = ok && !receipt.Workload && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
+			pd.CanSetDeviceClass = ok && receipt.TransferApproval == "" && !receipt.Workload && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
 		}
 		if q, isQ := w.state.Quarantined[n.ID]; isQ {
 			pd.CanToggleExpiry = false
 			pd.CanSetDeviceClass = false
 			pd.Quarantined = true
 			pd.QuarantineReason = q.Reason
+		}
+		if next, yes := w.transferCandidate(n); yes && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == "" {
+			pd.TransferTo = next.Original.Email
 		}
 		v.Devices = append(v.Devices, pd)
 	}
@@ -1291,6 +1299,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		return
 	}
 	var in struct {
+		Transfer          *sharedTransfer   `json:"transfer"`
 		Disabled          *bool             `json:"disabled"`
 		DeviceClass       string            `json:"device_class"`
 		ExcludeUserGrants *bool             `json:"exclude_user_grants"`
@@ -1320,6 +1329,15 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			err = errors.New("choose an expiry setting")
 		} else {
 			err = a.setReceiptExpiry(ctx, in.ID, *in.Disabled, in.Revision, in.Inventory, actor(s))
+		}
+	case "/api/workflow/transfer-shared":
+		if in.Transfer == nil {
+			err = errors.New("confirm both logins")
+		} else {
+			_, err = a.transferShared(ctx, *in.Transfer, in.Revision, in.Inventory, actor(s), true)
+			if err == nil {
+				err = a.reconcileWorkflow(ctx, false, actor(s))
+			}
 		}
 	case "/api/workflow/device-class":
 		var shared bool
