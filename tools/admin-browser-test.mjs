@@ -2141,6 +2141,160 @@ test("Audit logs tab loads unified events, applies filters, and builds filtered 
   assert.ok(h.navigations[1].includes("category=bridge"));
 });
 
+test("Audit logs action filter, custom date pickers, Clear filters, and export URLs", async () => {
+  const h = await signedIn();
+  h.run('location.hash = "#audit"; render();');
+
+  const initialReq = h.requests.at(-1);
+  assert.ok(initialReq.path.includes("range=30d"));
+  initialReq.reply({
+    events: [
+      {
+        id: "device-4-0",
+        at: "2026-12-09T10:42:00Z",
+        category: "device",
+        action: "device-routes-updated",
+        actor: "alice@example.com",
+        details: "Updated routes for exit-london (#4) · +10.30.0.0/16",
+      },
+    ],
+    total: 1,
+    limit: 25,
+    offset: 0,
+    actors: ["alice@example.com"],
+    actions: ["bridge-updated", "device-routes-updated"],
+  });
+  await settle();
+
+  const main = h.element("main");
+  const searchInput = main.querySelector(".audit-search input");
+  const [categorySelect, actionSelect, actorSelect, rangeSelect] =
+    main.querySelectorAll(".audit-filters select");
+  assert.equal(categorySelect.getAttribute("aria-label"), "Filter by category");
+  assert.equal(actionSelect.getAttribute("aria-label"), "Filter by action");
+  assert.equal(actorSelect.getAttribute("aria-label"), "Filter by actor");
+  assert.equal(rangeSelect.getAttribute("aria-label"), "Filter by time range");
+  const dateRangeRow = main.querySelector(".audit-date-range");
+  const fromInput = main.querySelector("#audit-date-from");
+  const toInput = main.querySelector("#audit-date-to");
+  const clearBtn = main.querySelector(".clear-filters");
+
+  // Default state: custom date pickers and Clear filters are hidden; action dropdown is populated
+  assert.equal(dateRangeRow.hidden, true);
+  assert.equal(clearBtn.hidden, true);
+  assert.deepEqual(
+    actionSelect.querySelectorAll("option").map((o) => o.value),
+    ["all", "bridge-updated", "device-routes-updated"],
+  );
+
+  // Filter by action and verify selected action is preserved even on a zero-result reply
+  actionSelect.value = "device-routes-updated";
+  await actionSelect.dispatch("change");
+  const actionReq = h.requests.at(-1);
+  assert.ok(actionReq.path.includes("action=device-routes-updated"));
+  assert.equal(clearBtn.hidden, false);
+  actionReq.reply({ events: [], total: 0, limit: 25, offset: 0, actors: [], actions: [] });
+  await settle();
+  assert.equal(actionSelect.value, "device-routes-updated");
+  assert.ok(
+    actionSelect.querySelectorAll("option").some((o) => o.value === "device-routes-updated"),
+    "selected action option is retained when zero events match",
+  );
+
+  // Switch to custom range: date pickers appear, range= is omitted
+  rangeSelect.value = "custom";
+  await rangeSelect.dispatch("change");
+  assert.equal(dateRangeRow.hidden, false);
+  const customEmptyReq = h.requests.at(-1);
+  assert.ok(!customEmptyReq.path.includes("range="));
+  assert.ok(!customEmptyReq.path.includes("from="));
+  assert.ok(!customEmptyReq.path.includes("to="));
+
+  // Set custom from/to dates and verify query + export URLs
+  fromInput.value = "2026-12-01";
+  await fromInput.dispatch("change");
+  assert.ok(h.requests.at(-1).path.includes("from=2026-12-01"));
+  assert.ok(!h.requests.at(-1).path.includes("range="));
+
+  toInput.value = "2026-12-09";
+  await toInput.dispatch("change");
+  const rangedReq = h.requests.at(-1);
+  assert.ok(rangedReq.path.includes("action=device-routes-updated"));
+  assert.ok(rangedReq.path.includes("from=2026-12-01"));
+  assert.ok(rangedReq.path.includes("to=2026-12-09"));
+  assert.ok(!rangedReq.path.includes("range="));
+
+  const buttons = main.querySelectorAll("button");
+  const csvBtn = buttons.find((b) => b.textContent === "Export CSV");
+  const jsonBtn = buttons.find((b) => b.textContent === "Export JSON");
+  await csvBtn.dispatch("click");
+  await jsonBtn.dispatch("click");
+  assert.equal(h.navigations.length, 2);
+  for (const [idx, fmt] of [[0, "csv"], [1, "json"]]) {
+    const url = h.navigations[idx];
+    assert.ok(url.startsWith(`/api/audit/export?format=${fmt}`));
+    assert.ok(url.includes("action=device-routes-updated"));
+    assert.ok(url.includes("from=2026-12-01"));
+    assert.ok(url.includes("to=2026-12-09"));
+    assert.ok(!url.includes("range="));
+    assert.ok(!url.includes("limit="));
+    assert.ok(!url.includes("offset="));
+  }
+
+  // Switching back to a preset range clears from/to and hides date pickers
+  rangeSelect.value = "7d";
+  await rangeSelect.dispatch("change");
+  assert.equal(dateRangeRow.hidden, true);
+  assert.equal(fromInput.value, "");
+  assert.equal(toInput.value, "");
+  const presetReq = h.requests.at(-1);
+  assert.ok(presetReq.path.includes("range=7d"));
+  assert.ok(!presetReq.path.includes("from="));
+  assert.ok(!presetReq.path.includes("to="));
+
+  await csvBtn.dispatch("click");
+  const presetExport = h.navigations.at(-1);
+  assert.ok(presetExport.includes("range=7d"));
+  assert.ok(presetExport.includes("action=device-routes-updated"));
+  assert.ok(!presetExport.includes("from="));
+  assert.ok(!presetExport.includes("to="));
+
+  // Clear filters resets all controls, hides secondary controls, focuses search, and reloads default range
+  categorySelect.value = "device";
+  await categorySelect.dispatch("change");
+  searchInput.value = "10.30.0.0/16";
+  await searchInput.dispatch("input");
+  const beforeFocus = searchInput.focusCount;
+  await clearBtn.dispatch("click");
+
+  assert.equal(searchInput.value, "");
+  assert.equal(categorySelect.value, "all");
+  assert.equal(actionSelect.value, "all");
+  assert.equal(actorSelect.value, "all");
+  assert.equal(rangeSelect.value, "30d");
+  assert.equal(fromInput.value, "");
+  assert.equal(toInput.value, "");
+  assert.equal(dateRangeRow.hidden, true);
+  assert.equal(clearBtn.hidden, true);
+  assert.equal(searchInput.focusCount, beforeFocus + 1);
+  const resetReq = h.requests.at(-1);
+  assert.equal(resetReq.path, "/api/audit?range=30d&limit=25&offset=0");
+
+  // Sign-out resets auditAction, auditFrom, and auditTo state
+  actionSelect.value = "device-routes-updated";
+  await actionSelect.dispatch("change");
+  rangeSelect.value = "custom";
+  await rangeSelect.dispatch("change");
+  fromInput.value = "2026-12-01";
+  await fromInput.dispatch("change");
+  toInput.value = "2026-12-09";
+  await toInput.dispatch("change");
+  await h.run("showLogin()");
+  assert.equal(h.run("auditAction"), "all");
+  assert.equal(h.run("auditFrom"), "");
+  assert.equal(h.run("auditTo"), "");
+});
+
 test("Access controls and Migration bridge View all links navigate to pre-filtered Audit logs", async () => {
   const h = await signedIn();
   h.run(`
