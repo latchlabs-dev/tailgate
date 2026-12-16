@@ -367,6 +367,7 @@ func parseLivePolicy(raw string) parsedLivePolicy {
 	return parsedLivePolicy{ok: true, hash: hash, live: live}
 }
 
+// Caller must hold w.mu (RLock or Lock); performs no network, disk, or JSON/hash work.
 func (w *workflow) inventoryAudience(policy parsedLivePolicy) ([]inventoryAudience, bool) {
 	if len(w.state.InventoryGrants) == 0 {
 		return nil, w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"

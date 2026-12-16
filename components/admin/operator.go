@@ -9,7 +9,7 @@ import (
 	"maps"
 	"os"
 	"regexp"
-	"slices"
+
 	"time"
 )
 
@@ -25,6 +25,7 @@ var operatorActorPattern = regexp.MustCompile(`^operator:[a-zA-Z0-9._-]{1,64}$`)
 // running daemon's Unix domain control socket or, in disaster recovery, via
 // --offline-emergency with exclusive state locks while the daemon is stopped.
 type operatorRequest struct {
+	Transfer               *sharedTransfer      `json:"transfer,omitempty"`
 	MigrateUserServices    bool                 `json:"migrate_user_services"`
 	UserService            *userServiceAccess   `json:"user_service,omitempty"`
 	DeviceClass            *operatorDeviceClass `json:"device_class,omitempty"`
@@ -99,6 +100,16 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 	w := a.workflow
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
+	if request.Transfer != nil {
+		if request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
+			return nil, errors.New("review shared login transfer separately")
+		}
+		result, err := a.transferShared(ctx, *request.Transfer, request.Revision, request.Inventory, request.Actor, apply)
+		if err == nil && apply {
+			err = a.reconcileWorkflow(ctx, false, request.Actor)
+		}
+		return result, err
+	}
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return nil, err
@@ -122,7 +133,7 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 			return nil, errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 		}
 		r, ok := w.state.Receipts[request.DeviceClass.ID]
-		if !ok || r.Workload || !slices.Contains(w.effectiveBaselinePlan().Devices, request.DeviceClass.ID) || shared == r.excludesUserGrants() {
+		if !ok || r.Workload || !w.classChangeCandidate(request.DeviceClass.ID, shared, nodes) || shared == r.excludesUserGrants() {
 			w.mu.RUnlock()
 			return nil, errors.New("requires an active human device and a changed device class")
 		}

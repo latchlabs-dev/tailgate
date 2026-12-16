@@ -431,3 +431,47 @@ func TestSnapshotWithInventoryAccessDoesNotHoldWorkflowLock(t *testing.T) {
 	checkEndpoint("GET /api/snapshot", "/api/snapshot")
 	checkEndpoint("GET /api/workflow", "/api/workflow")
 }
+
+func TestWorkflowLockNotHeldAcrossInventoryPolicyIO(t *testing.T) {
+	f, _, _, _ := newDelayedWorkflowFixture(t, 60*time.Millisecond, nil)
+
+	// Populate InventoryGrants so GET /api/workflow must fetch /api/v1/policy
+	// from Headscale, and ensure w.mu is never held across that HTTP call.
+	f.a.workflow.mu.Lock()
+	r1 := f.a.workflow.state.Receipts["1"]
+	r2 := f.a.workflow.state.Receipts["2"]
+	f.a.workflow.state.InventoryGrants = []compiledGrant{{Src: []string{r1.Tag}, Dst: []string{r2.Tag}, IP: []string{"tcp:22"}}}
+	f.a.workflow.state.InventoryOrigins = []inventoryAccessRule{{Group: "ops", Tag: "lab", Ports: []string{"tcp:22"}}}
+	f.a.workflow.mu.Unlock()
+
+	done := make(chan struct{})
+	var status int
+	go func() {
+		resp := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+		status = resp.Code
+		close(done)
+	}()
+
+	var maxMuBlock time.Duration
+	for {
+		select {
+		case <-done:
+			goto checked
+		default:
+			t0 := time.Now()
+			f.a.workflow.mu.Lock()
+			f.a.workflow.mu.Unlock()
+			if d := time.Since(t0); d > maxMuBlock {
+				maxMuBlock = d
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+checked:
+	if status != 200 {
+		t.Fatalf("GET /api/workflow failed: %d", status)
+	}
+	if maxMuBlock >= 15*time.Millisecond {
+		t.Fatalf("w.mu blocked across inventory policy I/O: %v", maxMuBlock)
+	}
+}
