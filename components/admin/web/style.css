@@ -1531,6 +1531,13 @@ dialog.drawer.has-footer {
 .services-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 20px; align-items: start; }
 .services-grid .card { margin: 0; min-width: 0; }
 .service-endpoint, .service-recipient { overflow-wrap: anywhere; }
+.service-card-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.service-card-secondary-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.service-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.service-migration-callout { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: #f6f7f4; color: #242622; font-size: 13px; }
+.service-migration-callout p { margin: 0; color: #242622; background: #f6f7f4; }
+.danger-outline { border: 1px solid #a4352d; border-radius: 7px; padding: 8px 15px; font-weight: 570; font-size: 13px; white-space: nowrap; min-height: 37px; background: #ffffff; color: #a4352d; }
+.danger-outline:hover { background: #fff5f4; color: #8c2820; }
 .service-picker { max-height: 380px; overflow-y: auto; margin: 16px 0; }
 .service-picker label { display: flex; gap: 12px; align-items: start; padding: 10px; }
 .service-picker label[hidden] { display: none; }
