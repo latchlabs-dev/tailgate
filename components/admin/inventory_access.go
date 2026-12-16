@@ -693,7 +693,7 @@ func isGuardOrSnapshotError(category string) bool {
 	}
 }
 
-func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySnapshot, invDigest string, snapErr *inventoryError, guardOK bool, guardMod time.Time, guardErr *inventoryError) (
+func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySnapshot, snapErr *inventoryError, guardOK bool, guardMod time.Time, guardErr *inventoryError) (
 	rules []inventoryAccessRule,
 	groups map[string][]string,
 	bindings []inventoryBindingView,
@@ -714,10 +714,7 @@ func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySn
 	effectiveErr := snapErr
 	if effectiveErr == nil {
 		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-		hash := invDigest
-		if hash == "" {
-			hash = digest(snapshot)
-		}
+		hash := digest(snapshot)
 		if snapshot.Generated.Before(prior) {
 			effectiveErr = &inventoryError{Category: "rollback", Message: "Inventory snapshot timestamp rolled back before the accepted generation"}
 		} else if snapshot.Generated.Equal(prior) && hash != w.state.InventoryDigest {

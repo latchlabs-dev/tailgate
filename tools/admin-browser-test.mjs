@@ -3132,7 +3132,7 @@ test("editService renders all fields via labeledField without aria-label overrid
   assert.deepEqual(JSON.parse(createReq.options.body), {
     revision: 4,
     inventory: "test-only-inventory-fingerprint",
-    service: { name: "Internal API", destination_id: "3", port: "tcp:8443" },
+    service: { name: "Internal API", destination_id: "3", port: "tcp:8443", privileged: false },
   });
   createReq.reply({ ok: true });
   await settle();

@@ -790,3 +790,4 @@ func TestWorkflowOptimizationEdgeCases(t *testing.T) {
 		assertJSONEqual(t, "compileUserServices workload+unapproved", got, want)
 	})
 }
+

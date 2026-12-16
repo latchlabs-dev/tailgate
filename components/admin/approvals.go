@@ -868,7 +868,7 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 		}
 	}
 	if invCfg != nil {
-		v.InventoryRules, v.InventoryGroups, v.InventoryBindings, v.InventoryStatus, v.InventoryUnavailable, v.InventoryCounts, v.InventoryTags, v.InventoryLabels = w.buildInventoryView(nodes, invSnap, "", snapErr, guardOK, guardMod, guardErr)
+		v.InventoryRules, v.InventoryGroups, v.InventoryBindings, v.InventoryStatus, v.InventoryUnavailable, v.InventoryCounts, v.InventoryTags, v.InventoryLabels = w.buildInventoryView(nodes, invSnap, snapErr, guardOK, guardMod, guardErr)
 	}
 	effectivePlan := w.effectiveBaselinePlan()
 	v.SSHAccess = w.sshAccessUnder(effectivePlan)
