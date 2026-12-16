@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -311,6 +312,124 @@ func TestMemberPollRevocationConsistency(t *testing.T) {
 	if err := json.Unmarshal(r.Body.Bytes(), &view); err != nil || len(view.Requests) != 1 || view.Requests[0].Status != "revoked" {
 		t.Fatalf("expected revoked request status in member view, got: %s", r.Body.String())
 	}
+}
+
+func TestSnapshotWithInventoryAccessDoesNotHoldWorkflowLock(t *testing.T) {
+	const rtt = 200 * time.Millisecond
+	f, memberCookie, _, _ := newDelayedWorkflowFixture(t, 0, nil)
+	w := f.a.workflow
+	w.guardHeartbeat = credential(t, "heartbeat-lock", w.store.path)
+
+	invPath := privateFilename(t, "inventory-lock.json")
+	external := digest("hardware-lock")
+	cfgRaw, _ := json.Marshal(map[string]any{
+		"snapshot":        invPath,
+		"max_age_seconds": 600,
+		"groups":          map[string][]string{"support": {"subject-1"}},
+		"bindings": map[string]any{
+			"device-A": map[string]string{
+				"node_id":              "2",
+				"fingerprint":          w.state.Receipts["2"].Fingerprint,
+				"external_fingerprint": external,
+			},
+		},
+		"rules": []any{
+			map[string]any{"group": "support", "tag": "floor-a", "ports": []string{"tcp:2222"}},
+		},
+	})
+	var invCfg inventoryAccessConfig
+	if err := json.Unmarshal(cfgRaw, &invCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := invCfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	w.inventoryAccess = &invCfg
+
+	invSnap := inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Labels:     map[string]string{"floor-a": "Floor A"},
+		Identities: map[string]string{"device-A": external},
+		Devices:    map[string][]string{"device-A": {"floor-a"}},
+	}
+	b, _ := json.Marshal(invSnap)
+	if err := os.WriteFile(invPath, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.reconcileWorkflow(context.Background(), false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.state.InventoryGrants) == 0 {
+		t.Fatal("expected active InventoryGrants")
+	}
+
+	var (
+		mu            sync.Mutex
+		policyEntered chan struct{}
+	)
+	delayedServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/policy" {
+			mu.Lock()
+			ch := policyEntered
+			policyEntered = nil
+			mu.Unlock()
+			if ch != nil {
+				close(ch)
+			}
+			time.Sleep(rtt)
+		}
+		f.serve(rw, r)
+	}))
+	defer delayedServer.Close()
+	f.a.o.upstream = delayedServer.URL
+
+	checkEndpoint := func(name, path string) {
+		t.Helper()
+		entered := make(chan struct{})
+		mu.Lock()
+		policyEntered = entered
+		mu.Unlock()
+
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			done <- call(f.a, "GET", path, "", f.cookie, "", f.a.o.origin, "127.0.0.1:18100")
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s did not reach GET /api/v1/policy", name)
+		}
+
+		// While the 200ms policy fetch is in flight, both workflow.mu.Lock() and
+		// GET /api/member must complete promptly without stalling behind Headscale RTT.
+		lockStart := time.Now()
+		w.mu.Lock()
+		w.mu.Unlock()
+		lockDur := time.Since(lockStart)
+
+		memberStart := time.Now()
+		memberRes := call(f.a, "GET", "/api/member", "", memberCookie, "", "", "127.0.0.1:18100")
+		memberDur := time.Since(memberStart)
+
+		res := <-done
+		if res.Code != 200 {
+			t.Fatalf("%s failed: %d %s", name, res.Code, res.Body.String())
+		}
+		if memberRes.Code != 200 {
+			t.Fatalf("GET /api/member during %s failed: %d %s", name, memberRes.Code, memberRes.Body.String())
+		}
+		if lockDur >= 50*time.Millisecond {
+			t.Fatalf("workflow.mu.Lock() stalled behind %s Headscale RTT: %v", name, lockDur)
+		}
+		if memberDur >= 100*time.Millisecond {
+			t.Fatalf("GET /api/member stalled behind %s Headscale RTT: %v", name, memberDur)
+		}
+	}
+
+	checkEndpoint("GET /api/snapshot", "/api/snapshot")
+	checkEndpoint("GET /api/workflow", "/api/workflow")
 }
 
 func TestWorkflowLockNotHeldAcrossInventoryPolicyIO(t *testing.T) {
