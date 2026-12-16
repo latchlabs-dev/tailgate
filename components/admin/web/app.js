@@ -20,8 +20,11 @@ let data = null,
   showAllRequests = false,
   auditQuery = "",
   auditCategory = "all",
+  auditAction = "all",
   auditActor = "all",
   auditRange = "30d",
+  auditFrom = "",
+  auditTo = "",
   auditOffset = 0,
   auditLimit = 25,
   auditResult = null,
@@ -41,6 +44,7 @@ let data = null,
   publicSiteURL = "",
   drawerReturnFocus = null,
   drawerRestoreFocus = true,
+  drawerFooterObserver = null,
   modalReturnFocus = null,
   modalRestoreFocus = true,
   pendingFocusRestore = null,
@@ -49,10 +53,14 @@ const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 const pendingRequests = new Set(),
   selectedDevices = new Set(),
-  liveStatusTimers = new Set();
-function clearLiveStatusTimers() {
-  for (const id of liveStatusTimers) clearTimeout(id);
-  liveStatusTimers.clear();
+  liveStatusTimers = new Map();
+function clearLiveStatusTimers(container = null) {
+  for (const [id, element] of liveStatusTimers) {
+    if (!container || !element.isConnected || container.contains?.(element)) {
+      clearTimeout(id);
+      liveStatusTimers.delete(id);
+    }
+  }
 }
 const el = (tag, attrs = {}, ...children) => {
   const n = document.createElement(tag);
@@ -128,13 +136,15 @@ const liveStatus = ({ className = "", srOnly = false, debounceMs = 250 } = {}) =
       return;
     }
     const epoch = authEpoch;
+    const wasConnected = element.isConnected;
     pendingTimer = setTimeout(() => {
       liveStatusTimers.delete(pendingTimer);
       pendingTimer = null;
       if (epoch !== authEpoch) return;
+      if (wasConnected && (!element.isConnected || element.closest?.("dialog:not([open])"))) return;
       target.textContent = message;
     }, debounceMs);
-    liveStatusTimers.add(pendingTimer);
+    liveStatusTimers.set(pendingTimer, element);
   };
   const update = (
     visualNodes,
@@ -403,8 +413,11 @@ function clearProtectedState() {
   showAllRequests = false;
   auditQuery = "";
   auditCategory = "all";
+  auditAction = "all";
   auditActor = "all";
   auditRange = "30d";
+  auditFrom = "";
+  auditTo = "";
   auditOffset = 0;
   auditResult = null;
   auditReqSeq++;
@@ -983,6 +996,41 @@ function closeOverlaysForRefresh() {
   closeModal({ restoreFocus: false });
   closeDrawer({ restoreFocus: false });
 }
+function clearDrawerFooterSync() {
+  if (drawerFooterObserver) {
+    drawerFooterObserver.disconnect();
+    drawerFooterObserver = null;
+  }
+  drawer.classList?.remove?.("has-footer");
+  drawer.style?.removeProperty?.("--drawer-footer-height");
+}
+function syncDrawerFooter() {
+  if (drawerFooterObserver) {
+    drawerFooterObserver.disconnect();
+    drawerFooterObserver = null;
+  }
+  const footer = drawer.querySelector(".drawer-footer");
+  if (!footer) {
+    drawer.classList?.remove?.("has-footer");
+    drawer.style?.removeProperty?.("--drawer-footer-height");
+    return;
+  }
+  drawer.classList?.add?.("has-footer");
+  const updateFooterHeight = () => {
+    const height = footer.getBoundingClientRect?.().height;
+    if (typeof height === "number" && height > 0) {
+      drawer.style?.setProperty?.(
+        "--drawer-footer-height",
+        `${Math.ceil(height)}px`,
+      );
+    }
+  };
+  updateFooterHeight();
+  if (typeof ResizeObserver === "function") {
+    drawerFooterObserver = new ResizeObserver(updateFooterHeight);
+    drawerFooterObserver.observe(footer);
+  }
+}
 function openDrawer(nodes, returnFocusTarget) {
   if (returnFocusTarget) drawerReturnFocus = captureFocusTarget(returnFocusTarget);
   else if (!drawer.open) drawerReturnFocus = captureFocusTarget();
@@ -991,6 +1039,7 @@ function openDrawer(nodes, returnFocusTarget) {
     ...nodes.filter((node) => node !== null && node !== undefined),
   );
   if (!drawer.open) drawer.showModal();
+  syncDrawerFooter();
   drawer.querySelector(".close")?.focus();
 }
 function closeDrawer({ restoreFocus = true } = {}) {
@@ -1017,6 +1066,7 @@ function showDialog(title, ...content) {
   if (returnFocusTarget) modalReturnFocus = captureFocusTarget(returnFocusTarget);
   else if (!modal.open) modalReturnFocus = captureFocusTarget();
   modalRestoreFocus = true;
+  clearLiveStatusTimers(modal);
   modal.replaceChildren(
     closeButton("Close dialog", () => modal.close()),
     el("h2", { id: "modal-title" }, title),
@@ -2915,9 +2965,23 @@ function manageService(service) {
   });
   const noMatches = el("p", {class:"secondary-text"}, "No matching users.");
   noMatches.hidden = true;
+  const searchStatus = liveStatus({ srOnly: true });
   const search = el("input", {type:"search", placeholder:"Search by name or email…", "aria-label":"Find service recipients", oninput:() => {
-    rows.forEach(r => r.row.hidden = !r.text.includes(search.value.toLowerCase()));
-    noMatches.hidden = rows.some(r => !r.row.hidden);
+    const query = search.value.toLowerCase();
+    let visible = 0;
+    rows.forEach(r => {
+      const match = r.text.includes(query);
+      r.row.hidden = !match;
+      if (match) visible++;
+    });
+    noMatches.hidden = visible > 0;
+    if (!visible) {
+      searchStatus.announce("No matching users.", { debounce: true });
+    } else if (visible < rows.length) {
+      searchStatus.announce(`${visible} of ${rows.length} users shown.`, { debounce: true });
+    } else {
+      searchStatus.announce(`${visible} ${visible === 1 ? "user" : "users"} shown.`, { debounce: true });
+    }
   }});
   const review = button("Review changes", "primary", async () => {
     const epoch = authEpoch, desired = [...selected];
@@ -2948,7 +3012,7 @@ function manageService(service) {
   updateCount();
   review.disabled = !candidates.length;
   showDialog("Access to "+service.name, el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
-    el("p", {}, "Select people for direct access. Group access is managed by the inventory rules."), ...inheritanceDetails(service), search, count, list, noMatches,
+    el("p", {}, "Select people for direct access. Group access is managed by the inventory rules."), ...inheritanceDetails(service), search, searchStatus.element, count, list, noMatches,
     !candidates.length ? el("p", {}, "Approve a company member before assigning service access.") : null, error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), review));
 }
@@ -3297,8 +3361,14 @@ function buildAuditParams({ includePagination = true, format = "" } = {}) {
   if (format) push("format", format);
   if (auditQuery.trim()) push("q", auditQuery.trim());
   if (auditCategory && auditCategory !== "all") push("category", auditCategory);
+  if (auditAction && auditAction !== "all") push("action", auditAction);
   if (auditActor && auditActor !== "all") push("actor", auditActor);
-  if (auditRange && auditRange !== "all") push("range", auditRange);
+  if (auditRange === "custom") {
+    if (auditFrom) push("from", auditFrom);
+    if (auditTo) push("to", auditTo);
+  } else if (auditRange && auditRange !== "all") {
+    push("range", auditRange);
+  }
   if (includePagination) {
     push("limit", auditLimit);
     push("offset", auditOffset);
@@ -3333,6 +3403,11 @@ function auditPage() {
   );
   categorySelect.value = auditCategory;
 
+  const actionSelect = el(
+    "select",
+    { "aria-label": "Filter by action" },
+    el("option", { value: "all" }, "All actions"),
+  );
   const actorSelect = el(
     "select",
     { "aria-label": "Filter by actor" },
@@ -3345,8 +3420,69 @@ function auditPage() {
     el("option", { value: "7d" }, "Last 7 days"),
     el("option", { value: "24h" }, "Last 24 hours"),
     el("option", { value: "all" }, "All time"),
+    el("option", { value: "custom" }, "Custom range"),
   );
   rangeSelect.value = auditRange;
+
+  const fromInput = el("input", {
+    type: "date",
+    id: "audit-date-from",
+    value: auditFrom,
+  });
+  const toInput = el("input", {
+    type: "date",
+    id: "audit-date-to",
+    value: auditTo,
+  });
+  const dateRangeRow = el(
+    "div",
+    { class: "audit-date-range" },
+    el("div", { class: "audit-date-field" }, el("label", { for: "audit-date-from" }, "From"), fromInput),
+    el("div", { class: "audit-date-field" }, el("label", { for: "audit-date-to" }, "To"), toInput),
+  );
+
+  const hasActiveFilters = () =>
+    Boolean(
+      auditQuery.trim() ||
+        auditCategory !== "all" ||
+        auditAction !== "all" ||
+        auditActor !== "all" ||
+        auditRange !== "30d" ||
+        auditFrom ||
+        auditTo,
+    );
+
+  const secondaryRow = el("div", { class: "audit-toolbar-secondary" });
+  const clearBtn = button("Clear filters", "secondary clear-filters", () => {
+    auditQuery = "";
+    auditCategory = "all";
+    auditAction = "all";
+    auditActor = "all";
+    auditRange = "30d";
+    auditFrom = "";
+    auditTo = "";
+    auditOffset = 0;
+    searchInput.value = "";
+    categorySelect.value = "all";
+    actionSelect.value = "all";
+    actorSelect.value = "all";
+    rangeSelect.value = "30d";
+    fromInput.value = "";
+    toInput.value = "";
+    syncFilterControls();
+    loadAudit();
+    searchInput.focus();
+  });
+  secondaryRow.append(dateRangeRow, clearBtn);
+
+  const syncFilterControls = () => {
+    const isCustom = auditRange === "custom";
+    const active = hasActiveFilters();
+    dateRangeRow.hidden = !isCustom;
+    clearBtn.hidden = !active;
+    secondaryRow.hidden = !isCustom && !active;
+  };
+  syncFilterControls();
 
   const body = el("tbody");
   const statusContainer = el("div", { class: "audit-status" });
@@ -3372,11 +3508,20 @@ function auditPage() {
     );
     actorSelect.value = auditActor;
   };
+  const populateActions = (actions) => {
+    const list = [...new Set([...(actions || []), ...(auditAction !== "all" ? [auditAction] : [])])];
+    actionSelect.replaceChildren(
+      el("option", { value: "all" }, "All actions"),
+      ...list.map((a) => el("option", { value: a }, a)),
+    );
+    actionSelect.value = auditAction;
+  };
 
   const renderRows = (res) => {
     statusContainer.replaceChildren();
     body.replaceChildren();
     populateActors(res.actors);
+    populateActions(res.actions);
     const events = res.events || [];
     const total = res.total || 0;
     if (!events.length) {
@@ -3433,21 +3578,49 @@ function auditPage() {
   searchInput.addEventListener("input", () => {
     auditQuery = searchInput.value;
     auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   categorySelect.addEventListener("change", () => {
     auditCategory = categorySelect.value;
     auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  actionSelect.addEventListener("change", () => {
+    auditAction = actionSelect.value;
+    auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   actorSelect.addEventListener("change", () => {
     auditActor = actorSelect.value;
     auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   rangeSelect.addEventListener("change", () => {
     auditRange = rangeSelect.value;
+    if (auditRange !== "custom") {
+      auditFrom = "";
+      auditTo = "";
+      fromInput.value = "";
+      toInput.value = "";
+    }
     auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  fromInput.addEventListener("change", () => {
+    auditFrom = fromInput.value;
+    auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  toInput.addEventListener("change", () => {
+    auditTo = toInput.value;
+    auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
 
@@ -3476,8 +3649,13 @@ function auditPage() {
     el(
       "div",
       { class: "audit-toolbar" },
-      el("div", { class: "search audit-search" }, el("span", { "aria-hidden": "true" }, "⌕"), searchInput),
-      el("div", { class: "audit-filters" }, categorySelect, actorSelect, rangeSelect),
+      el(
+        "div",
+        { class: "audit-toolbar-primary" },
+        el("div", { class: "search audit-search" }, el("span", { "aria-hidden": "true" }, "⌕"), searchInput),
+        el("div", { class: "audit-filters" }, categorySelect, actionSelect, actorSelect, rangeSelect),
+      ),
+      secondaryRow,
     ),
     statusContainer,
     el("div", { class: "table-scroll audit-table-scroll" }, table),
@@ -3489,7 +3667,10 @@ function auditPage() {
     ),
   );
 
-  if (auditResult) populateActors(auditResult.actors);
+  if (auditResult) {
+    populateActors(auditResult.actors);
+    populateActions(auditResult.actions);
+  }
   loadAudit();
 
   return el(
@@ -3852,6 +4033,7 @@ function trapTabInDialog(dialogEl) {
   });
 }
 drawer.addEventListener("close", () => {
+  clearDrawerFooterSync();
   const target = drawerRestoreFocus ? drawerReturnFocus : null;
   drawerReturnFocus = null;
   drawerRestoreFocus = true;
@@ -3859,6 +4041,7 @@ drawer.addEventListener("close", () => {
   resumeDeferredPoll();
 });
 modal.addEventListener("close", () => {
+  clearLiveStatusTimers(modal);
   const target = modalRestoreFocus ? modalReturnFocus : null;
   modalReturnFocus = null;
   modalRestoreFocus = true;
