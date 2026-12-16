@@ -1837,3 +1837,31 @@ td.select-col {
 .drawer-footer .primary {
   margin-top: 0;
 }
+.checkbox-field {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+.checkbox-field input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+.edge-diff-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+}
+.edge-added {
+  border-left: 3px solid var(--green, #16a34a);
+  padding-left: 8px;
+}
+.edge-removed {
+  border-left: 3px solid var(--amber, #d97706);
+  padding-left: 8px;
+}

@@ -189,7 +189,7 @@ func (w *workflow) inventoryGrantsFor(plan accessPlan, data inventorySnapshot) (
 		var src, dst []string
 		for _, id := range plan.Devices {
 			r := w.state.Receipts[id]
-			if !r.Workload && r.Original.Provider == "oidc" && !expiredAt(r.effectiveExpiry()) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(c.Groups[rule.Group], googleSubject(r.ProviderID)) {
+			if !r.excludesUserGrants() && r.Original.Provider == "oidc" && !expiredAt(r.effectiveExpiry()) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(c.Groups[rule.Group], googleSubject(r.ProviderID)) {
 				src = append(src, r.Tag)
 			}
 		}
@@ -223,7 +223,7 @@ func (w *workflow) activeInventoryGrantsFor(plan accessPlan, grants []compiledGr
 	for _, id := range plan.Devices {
 		r := w.state.Receipts[id]
 		active[r.Tag] = !expiredAt(r.effectiveExpiry())
-		sources[r.Tag] = active[r.Tag] && !r.Workload && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil
+		sources[r.Tag] = active[r.Tag] && !r.excludesUserGrants() && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil
 	}
 	filter := func(tags []string, allowed map[string]bool) []string {
 		var out []string
@@ -372,7 +372,7 @@ func (w *workflow) inventoryAudience(policy parsedLivePolicy) ([]inventoryAudien
 		return nil, w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
 	}
 	effective := w.effectiveBaselinePlan()
-	base := len(effective.Grants) + len(effective.Transport)
+	base := len(effective.Grants) + len(effective.DeviceGrants) + len(effective.Transport)
 	if !policy.ok || policy.hash != w.state.PolicyHash || base > len(policy.live.Grants) {
 		return nil, true
 	}
