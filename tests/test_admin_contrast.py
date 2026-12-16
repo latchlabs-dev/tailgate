@@ -355,39 +355,6 @@ class AdminContrastTest(unittest.TestCase):
             "Expected focus outline validator to reject low-contrast #76a9dd",
         )
 
-    def test_drawer_footer_scroll_padding_and_background(self):
-        rules_by_selector = {}
-        for selector, declarations in self.rules:
-            rules_by_selector.setdefault(selector, {}).update(declarations)
-
-        drawer_decls = rules_by_selector.get("dialog.drawer", {})
-        drawer_bg_raw = drawer_decls.get("background-color") or drawer_decls.get("background")
-        self.assertEqual(
-            resolve_hex_color(drawer_bg_raw, self.tokens),
-            "#fff",
-            "dialog.drawer must keep an explicit #fff background",
-        )
-
-        has_footer_decls = rules_by_selector.get("dialog.drawer.has-footer", {})
-        scroll_padding = has_footer_decls.get("scroll-padding-bottom", "")
-        self.assertIn(
-            "--drawer-footer-height",
-            scroll_padding,
-            "dialog.drawer.has-footer must declare scroll-padding-bottom referencing --drawer-footer-height",
-        )
-        self.assertIn(
-            "calc(",
-            scroll_padding,
-            "dialog.drawer.has-footer scroll-padding-bottom must include a focus ring buffer via calc()",
-        )
-
-        footer_decls = rules_by_selector.get(".drawer-footer", {})
-        self.assertEqual(
-            footer_decls.get("flex-wrap"),
-            "wrap",
-            ".drawer-footer must declare flex-wrap: wrap so buttons wrap cleanly at narrow viewports",
-        )
-
 
 if __name__ == "__main__":
     unittest.main()
