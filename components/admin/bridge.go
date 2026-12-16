@@ -5,14 +5,23 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	headerAppliedRevision     = "X-Tailgate-Applied-Revision"
+	headerClientState         = "X-Tailgate-Client-State"
+	headerPermittedDevices    = "X-Tailgate-Permitted-Devices"
+	bridgeTelemetryStaleAfter = 5 * time.Second
 )
 
 // The console and gateway readers share this durable, revisioned config service.
@@ -36,14 +45,41 @@ type bridgeState struct {
 	Gateways map[string]bridgeRule `json:"gateways"`
 	Audit    []bridgeAudit         `json:"audit"`
 }
+type gatewayTelemetryRecord struct {
+	LastPollAt          time.Time
+	ServedRevision      uint64
+	HasAppliedRevision  bool
+	AppliedRevision     uint64
+	ClientState         string
+	HasPermittedDevices bool
+	PermittedDevices    int
+}
+type gatewayTelemetryView struct {
+	Status           string  `json:"status"`
+	LastPollAt       string  `json:"last_poll_at,omitempty"`
+	ServedRevision   uint64  `json:"served_revision,omitempty"`
+	AppliedRevision  *uint64 `json:"applied_revision,omitempty"`
+	ClientState      string  `json:"client_state,omitempty"`
+	PermittedDevices *int    `json:"permitted_devices,omitempty"`
+}
 type bridgeService struct {
-	mu      sync.RWMutex
-	writeMu sync.Mutex
-	store   *privateState
-	persist func(bridgeState) error
-	tokens  map[string][32]byte
-	state   bridgeState
-	blocked bool
+	mu          sync.RWMutex
+	writeMu     sync.Mutex
+	telemetryMu sync.RWMutex
+	store       *privateState
+	persist     func(bridgeState) error
+	now         func() time.Time
+	tokens      map[string][32]byte
+	state       bridgeState
+	telemetry   map[string]gatewayTelemetryRecord
+	blocked     bool
+}
+
+func (svc *bridgeService) clock() time.Time {
+	if svc.now != nil {
+		return svc.now()
+	}
+	return time.Now()
 }
 
 func (svc *bridgeService) persistState(next bridgeState) error {
@@ -59,6 +95,122 @@ func (svc *bridgeService) persistState(next bridgeState) error {
 var bridgeID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
 var bridgeLocal = regexp.MustCompile(`^[a-z0-9._+-]{1,64}$`)
 var bridgeLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+var bridgeClientStateRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,31}$`)
+
+func parseAppliedRevisionHeader(raw string) (uint64, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" || len(v) > 20 {
+		return 0, false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseClientStateHeader(raw string) (string, bool) {
+	v := strings.TrimSpace(raw)
+	if !bridgeClientStateRe.MatchString(v) {
+		return "", false
+	}
+	return v, true
+}
+
+func parsePermittedDevicesHeader(raw string) (int, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" || len(v) > 6 {
+		return 0, false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 || n > 65535 {
+		return 0, false
+	}
+	return n, true
+}
+
+func (svc *bridgeService) recordTelemetry(id string, servedRevision uint64, headers http.Header) {
+	rec := gatewayTelemetryRecord{
+		LastPollAt:     svc.clock().UTC(),
+		ServedRevision: servedRevision,
+	}
+	if applied, ok := parseAppliedRevisionHeader(headers.Get(headerAppliedRevision)); ok {
+		rec.HasAppliedRevision = true
+		rec.AppliedRevision = applied
+	}
+	if state, ok := parseClientStateHeader(headers.Get(headerClientState)); ok {
+		rec.ClientState = state
+	}
+	if devices, ok := parsePermittedDevicesHeader(headers.Get(headerPermittedDevices)); ok {
+		rec.HasPermittedDevices = true
+		rec.PermittedDevices = devices
+	}
+	svc.telemetryMu.Lock()
+	if svc.telemetry == nil {
+		svc.telemetry = map[string]gatewayTelemetryRecord{}
+	}
+	svc.telemetry[id] = rec
+	svc.telemetryMu.Unlock()
+}
+
+func (svc *bridgeService) telemetryView(state bridgeState, demo bool) map[string]gatewayTelemetryView {
+	now := svc.clock().UTC()
+	svc.telemetryMu.RLock()
+	out := make(map[string]gatewayTelemetryView, len(state.Gateways))
+	for id := range state.Gateways {
+		rec, ok := svc.telemetry[id]
+		if !ok || rec.LastPollAt.IsZero() {
+			out[id] = gatewayTelemetryView{Status: "never_seen"}
+			continue
+		}
+		if demo {
+			// Local preview simulates an actively polling gateway synced to the current revision.
+			rec.LastPollAt = now.Add(-1 * time.Second)
+			rec.ServedRevision = state.Revision
+			if rec.HasAppliedRevision {
+				rec.AppliedRevision = state.Revision
+			}
+		}
+		view := gatewayTelemetryView{
+			LastPollAt:     rec.LastPollAt.UTC().Format(time.RFC3339),
+			ServedRevision: rec.ServedRevision,
+			ClientState:    rec.ClientState,
+		}
+		if rec.HasAppliedRevision {
+			v := rec.AppliedRevision
+			view.AppliedRevision = &v
+		}
+		if rec.HasPermittedDevices {
+			v := rec.PermittedDevices
+			view.PermittedDevices = &v
+		}
+		switch {
+		case now.Sub(rec.LastPollAt) > bridgeTelemetryStaleAfter:
+			view.Status = "offline"
+		case rec.ClientState != "" && rec.ClientState != "Running":
+			view.Status = "client_not_ready"
+		case !rec.HasAppliedRevision:
+			view.Status = "polling"
+		case rec.AppliedRevision == state.Revision:
+			view.Status = "connected"
+		default:
+			view.Status = "syncing"
+		}
+		out[id] = view
+	}
+	svc.telemetryMu.RUnlock()
+	return out
+}
 
 func validateBridgeRule(rule bridgeRule) error {
 	if len(rule.AllowedUsers) > 256 {
@@ -66,13 +218,22 @@ func validateBridgeRule(rule bridgeRule) error {
 	}
 	seen := map[string]bool{}
 	for _, u := range rule.AllowedUsers {
+		if u == "" || strings.TrimSpace(u) != u {
+			return fmt.Errorf("invalid account email %q: remove empty entries or surrounding whitespace", u)
+		}
+		if strings.ToLower(u) != u {
+			return fmt.Errorf("uppercase characters are not allowed in %q; use %q", u, strings.ToLower(u))
+		}
+		if seen[u] {
+			return fmt.Errorf("duplicate account email %q", u)
+		}
 		parts := strings.Split(u, "@")
-		if len(u) > 254 || len(parts) != 2 || !bridgeLocal.MatchString(parts[0]) || !strings.Contains(parts[1], ".") || seen[u] {
-			return errors.New("use unique lowercase account emails, without groups or wildcards")
+		if len(u) > 254 || len(parts) != 2 || !bridgeLocal.MatchString(parts[0]) || !strings.Contains(parts[1], ".") {
+			return fmt.Errorf("invalid account email %q: use a unique lowercase email without groups or wildcards", u)
 		}
 		for _, label := range strings.Split(parts[1], ".") {
 			if !bridgeLabel.MatchString(label) {
-				return errors.New("invalid account domain")
+				return fmt.Errorf("invalid account domain in %q", u)
 			}
 		}
 		seen[u] = true
@@ -177,6 +338,7 @@ func (a *app) gatewayConfig(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "Configuration unavailable")
 		return
 	}
+	svc.recordTelemetry(id, revision, r.Header)
 	respond(w, 200, struct {
 		Version  int    `json:"version"`
 		Gateway  string `json:"gateway"`
@@ -204,8 +366,9 @@ func (a *app) bridgeConfig(w http.ResponseWriter, r *http.Request, s session) {
 		view.Audit = annotateBridgeAudit(state.Audit)
 		respond(w, 200, struct {
 			bridgeState
-			Writes bool `json:"writes"`
-		}{view, writes})
+			Writes    bool                            `json:"writes"`
+			Telemetry map[string]gatewayTelemetryView `json:"telemetry"`
+		}{view, writes, svc.telemetryView(state, a.o.demo)})
 		return
 	}
 	svc.mu.RLock()
@@ -321,7 +484,8 @@ func (a *app) bridgeSnapshot() json.RawMessage {
 	view.Audit = annotateBridgeAudit(state.Audit)
 	b, _ := json.Marshal(struct {
 		bridgeState
-		Writes bool `json:"writes"`
-	}{view, a.o.configWrites || a.o.demo})
+		Writes    bool                            `json:"writes"`
+		Telemetry map[string]gatewayTelemetryView `json:"telemetry"`
+	}{view, a.o.configWrites || a.o.demo, a.bridge.telemetryView(state, a.o.demo)})
 	return b
 }

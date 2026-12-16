@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -208,9 +210,233 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 	return nil
 }
 
+type memberServiceSSH struct {
+	User        string `json:"user"`
+	Command     string `json:"command"`
+	CheckPeriod string `json:"checkPeriod,omitempty"`
+}
+
 type memberService struct {
-	Name string `json:"name"`
-	Port string `json:"port"`
+	Name   string            `json:"name"`
+	Port   string            `json:"port"`
+	Host   string            `json:"host,omitempty"`
+	IP     string            `json:"ip,omitempty"`
+	Online *bool             `json:"online,omitempty"`
+	URL    string            `json:"url,omitempty"`
+	SSH    *memberServiceSSH `json:"ssh,omitempty"`
+}
+
+func primaryNodeIP(ips []string) string {
+	first := ""
+	for _, raw := range ips {
+		ip := strings.TrimSpace(raw)
+		if ip == "" {
+			continue
+		}
+		if first == "" {
+			first = ip
+		}
+		if addr, err := netip.ParseAddr(ip); err == nil && addr.Is4() {
+			return ip
+		}
+	}
+	return first
+}
+
+func validServiceHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	return !strings.ContainsAny(host, " \t\r\n/@?#\\")
+}
+
+func resolveServiceHost(dst approvalNode, cfg settings, cfgAvailable bool) (string, string) {
+	ip := primaryNodeIP(dst.IPs)
+	if cfgAvailable && len(dst.IPs) > 0 && len(cfg.Records) > 0 {
+		ipSet := make(map[string]bool, len(dst.IPs))
+		for _, raw := range dst.IPs {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				ipSet[trimmed] = true
+			}
+		}
+		fallbackRecord := ""
+		for _, rec := range cfg.Records {
+			recType := strings.ToUpper(strings.TrimSpace(rec.Type))
+			if recType != "" && recType != "A" && recType != "AAAA" {
+				continue
+			}
+			if !ipSet[strings.TrimSpace(rec.Value)] {
+				continue
+			}
+			name := strings.TrimSuffix(strings.TrimSpace(rec.Name), ".")
+			if !validServiceHost(name) {
+				continue
+			}
+			if recType == "A" || recType == "" {
+				return name, ip
+			}
+			if fallbackRecord == "" {
+				fallbackRecord = name
+			}
+		}
+		if fallbackRecord != "" {
+			return fallbackRecord, ip
+		}
+	}
+	if cfgAvailable && cfg.MagicDNS {
+		domain := strings.Trim(strings.TrimSpace(cfg.DeviceDomain), ".")
+		label := strings.Trim(strings.TrimSpace(dst.GivenName), ".")
+		if label == "" {
+			label = strings.Trim(strings.TrimSpace(dst.Name), ".")
+		}
+		if domain != "" && label != "" {
+			candidate := label
+			if !strings.HasSuffix(strings.ToLower(candidate), "."+strings.ToLower(domain)) {
+				candidate = label + "." + domain
+			}
+			if validServiceHost(candidate) {
+				return candidate, ip
+			}
+		}
+	}
+	return ip, ip
+}
+
+func deriveServiceURL(host, port string) string {
+	if !validServiceHost(host) {
+		return ""
+	}
+	urlHost := host
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Is6() {
+		urlHost = "[" + host + "]"
+	}
+	switch port {
+	case "tcp:443":
+		return "https://" + urlHost
+	case "tcp:8443":
+		return "https://" + net.JoinHostPort(host, "8443")
+	case "tcp:80":
+		return "http://" + urlHost
+	default:
+		return ""
+	}
+}
+
+func (w *workflow) hasRevokedRequestLocked(subject string) bool {
+	if subject == "" {
+		return false
+	}
+	var latest *companyRequest
+	for i := range w.state.Requests {
+		r := &w.state.Requests[i]
+		if r.Subject != subject || (r.Status != "approved" && r.Status != "revoked" && r.Status != "rejected") {
+			continue
+		}
+		reviewed, _ := time.Parse(time.RFC3339Nano, r.ReviewedAt)
+		if latest != nil {
+			prev, _ := time.Parse(time.RFC3339Nano, latest.ReviewedAt)
+			if reviewed.Before(prev) || (reviewed.Equal(prev) && latest.Status != "approved") {
+				continue
+			}
+		}
+		latest = r
+	}
+	return latest != nil && latest.Status == "revoked"
+}
+
+func (w *workflow) hasSSHIdentityRuleLocked(subject, email, uid string) bool {
+	if subject == "" || email == "" || uid == "" || w.hasRevokedRequestLocked(subject) {
+		return false
+	}
+	effectivePlan := w.effectiveBaselinePlan()
+	for _, rule := range w.sshIdentityAccess {
+		if rule.Subject != subject || !strings.EqualFold(rule.Email, email) {
+			continue
+		}
+		if _, quarantined := w.state.Quarantined[rule.Destination]; quarantined || !slices.Contains(effectivePlan.Devices, rule.Destination) {
+			continue
+		}
+		receipt, hasReceipt := w.state.Receipts[rule.Destination]
+		if !hasReceipt || !rule.matchesDestination(receipt) {
+			continue
+		}
+		if isPrivilegedService(w.state.Services, rule.Destination, "tcp:22") {
+			continue
+		}
+		for _, entry := range w.state.UserAccess {
+			if entry.Destination == rule.Destination && entry.Port == "tcp:22" && slices.Contains(entry.Users, uid) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (w *workflow) hasMemberAccessLocked(subject, email, uid string) bool {
+	if w.hasSSHIdentityRuleLocked(subject, email, uid) {
+		return true
+	}
+	if uid == "" {
+		return false
+	}
+	for _, entry := range w.state.UserAccess {
+		if slices.Contains(entry.Users, uid) {
+			return true
+		}
+	}
+	grantedTeams := make(map[string]bool, len(w.state.Plan.Grants))
+	for _, g := range w.state.Plan.Grants {
+		if len(g.Destinations) > 0 && len(g.Ports) > 0 {
+			grantedTeams[g.Team] = true
+		}
+	}
+	if len(grantedTeams) == 0 {
+		return false
+	}
+	for _, team := range w.state.Plan.Teams {
+		if !grantedTeams[team.Name] {
+			continue
+		}
+		for _, devID := range team.Devices {
+			receipt, ok := w.state.Receipts[devID]
+			if ok && !receipt.Workload && permissionIdentity(receipt.ProviderID) == uid {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (w *workflow) resolveMemberSSHLocked(subject, email, destination, host string, effectiveDevices map[string]bool, memberApprovedDevices map[string]bool, activePins []sshAccessStatus) *memberServiceSSH {
+	if host == "" || !effectiveDevices[destination] {
+		return nil
+	}
+	if _, quarantined := w.state.Quarantined[destination]; quarantined {
+		return nil
+	}
+	for _, st := range activePins {
+		if st.Active && st.Destination == destination && memberApprovedDevices[st.Source] && st.User != "" {
+			return &memberServiceSSH{
+				User:        st.User,
+				Command:     fmt.Sprintf("ssh %s@%s", st.User, host),
+				CheckPeriod: st.CheckPeriod,
+			}
+		}
+	}
+	if subject != "" && email != "" && !w.hasRevokedRequestLocked(subject) && !isPrivilegedService(w.state.Services, destination, "tcp:22") {
+		receipt, hasReceipt := w.state.Receipts[destination]
+		if hasReceipt {
+			for _, rule := range w.sshIdentityAccess {
+				if rule.Subject == subject && strings.EqualFold(rule.Email, email) && rule.Destination == destination && rule.matchesDestination(receipt) && rule.User != "" {
+					return &memberServiceSSH{
+						User:    rule.User,
+						Command: fmt.Sprintf("ssh %s@%s", rule.User, host),
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 type memberDevice struct {
@@ -250,11 +476,13 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 	}
 	w := a.workflow
 	if r.Method == "GET" && r.URL.Path == "/api/member" {
+		uid := permissionIdentity("accounts.google.com/" + s.subject)
 		w.mu.RLock()
-		mine, approved := memberRequestsView(w.state.Requests, s.subject)
+		mine, hasApprovedReq := memberRequestsView(w.state.Requests, s.subject)
+		mayHaveAccess := hasApprovedReq || w.hasMemberAccessLocked(s.subject, s.email, uid)
 		blocked := w.state.Blocked != ""
 		w.mu.RUnlock()
-		if !approved && s.subject != "" {
+		if !hasApprovedReq && s.subject != "" {
 			redeemed, err := a.redeemCompanyInvite(s.email, s.subject)
 			if err != nil {
 				if errors.Is(err, errInviteRequestLimit) {
@@ -266,12 +494,13 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			}
 			if redeemed {
 				w.mu.RLock()
-				mine, approved = memberRequestsView(w.state.Requests, s.subject)
+				mine, hasApprovedReq = memberRequestsView(w.state.Requests, s.subject)
+				mayHaveAccess = hasApprovedReq || w.hasMemberAccessLocked(s.subject, s.email, uid)
 				blocked = w.state.Blocked != ""
 				w.mu.RUnlock()
 			}
 		}
-		if !approved {
+		if !mayHaveAccess {
 			respond(out, 200, map[string]any{
 				"email":        s.email,
 				"requests":     mine,
@@ -286,16 +515,79 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 		nodes, err := a.approvalInventory(ctx)
 		cancel()
 		var plainNodes []node
+		var nodesByID map[string]approvalNode
 		if err == nil {
 			plainNodes = make([]node, len(nodes))
+			nodesByID = make(map[string]approvalNode, len(nodes))
 			for i := range nodes {
 				plainNodes[i] = nodes[i].node
+				nodesByID[nodes[i].ID] = nodes[i]
 			}
 			applyDeviceMetadata(a.o.deviceMetadataFile, plainNodes)
 		}
 		settings, _, available := a.config()
 		w.mu.RLock()
-		mine, approved = memberRequestsView(w.state.Requests, s.subject)
+		mine, hasApprovedReq = memberRequestsView(w.state.Requests, s.subject)
+		hasSSHIdentity := w.hasSSHIdentityRuleLocked(s.subject, s.email, uid)
+		var accessNodes []approvalNode
+		if err == nil {
+			accessNodes = nodes
+		}
+		effectivePlan := w.effectiveBaselinePlan()
+		effectiveDevices := make(map[string]bool, len(effectivePlan.Devices))
+		for _, devID := range effectivePlan.Devices {
+			if _, quarantined := w.state.Quarantined[devID]; quarantined {
+				continue
+			}
+			effectiveDevices[devID] = true
+		}
+		memberApprovedDevices := make(map[string]bool)
+		for _, devID := range effectivePlan.Devices {
+			if !effectiveDevices[devID] {
+				continue
+			}
+			receipt, ok := w.state.Receipts[devID]
+			if !ok || receipt.excludesUserGrants() || expiredAt(receipt.effectiveExpiry()) || receipt.Original.Email != s.email || googleSubject(receipt.ProviderID) != s.subject {
+				continue
+			}
+			if err == nil {
+				if n, found := nodesByID[devID]; !found || receipt.Fingerprint != nodeFingerprint(n) {
+					continue
+				}
+			}
+			memberApprovedDevices[devID] = true
+		}
+		activePins := sshAccessStatusFor(effectivePlan, w.state.Receipts, w.sshAccess)
+		services := []memberService{}
+		hasActiveService := false
+		if uid != "" {
+			access := w.effectiveUserAccess(accessNodes)
+			for _, svc := range serviceInventory(w.state) {
+				for _, grant := range access {
+					if grant.Destination == svc.Destination && grant.Port == svc.Port && slices.Contains(grant.Users, uid) {
+						item := memberService{Name: svc.Name, Port: svc.Port}
+						if effectiveDevices[svc.Destination] {
+							hasActiveService = true
+							if dst, ok := nodesByID[svc.Destination]; ok {
+								online := dst.Online
+								host, ip := resolveServiceHost(dst, settings, available)
+								item.Host = host
+								item.IP = ip
+								item.Online = &online
+								item.URL = deriveServiceURL(host, svc.Port)
+								if svc.Port == "tcp:22" {
+									item.SSH = w.resolveMemberSSHLocked(s.subject, s.email, svc.Destination, host, effectiveDevices, memberApprovedDevices, activePins)
+								}
+							}
+						}
+						services = append(services, item)
+						break
+					}
+				}
+			}
+		}
+		revoked := w.hasRevokedRequestLocked(s.subject)
+		approved := hasApprovedReq || (!revoked && (hasActiveService || hasSSHIdentity))
 		result := map[string]any{
 			"email":        s.email,
 			"requests":     mine,
@@ -305,23 +597,6 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			"blocked":      w.state.Blocked != "",
 		}
 		if approved {
-			uid := permissionIdentity("accounts.google.com/" + s.subject)
-			services := []memberService{}
-			if uid != "" {
-				var accessNodes []approvalNode
-				if err == nil {
-					accessNodes = nodes
-				}
-				access := w.effectiveUserAccess(accessNodes)
-				for _, svc := range serviceInventory(w.state) {
-					for _, grant := range access {
-						if grant.Destination == svc.Destination && grant.Port == svc.Port && slices.Contains(grant.Users, uid) {
-							services = append(services, memberService{Name: svc.Name, Port: svc.Port})
-							break
-						}
-					}
-				}
-			}
 			result["services"] = services
 			if err == nil {
 				devices := []memberDevice{}
