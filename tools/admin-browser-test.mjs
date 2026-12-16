@@ -3578,9 +3578,82 @@ test("editService renders all fields via labeledField without aria-label overrid
 
   h.run("editService(data.workflow.services[0]);");
   assert.equal(modal.querySelector("#service-name").value, "Dashboard");
-  assert.equal(modal.querySelector("#service-destination").disabled, true);
-  assert.equal(modal.querySelector("#service-protocol").disabled, true);
-  assert.equal(modal.querySelector("#service-port").disabled, true);
+  assert.equal(modal.querySelector("#service-destination").disabled, false);
+  assert.equal(modal.querySelector("#service-protocol").disabled, false);
+  assert.equal(modal.querySelector("#service-port").disabled, false);
+  assert.match(modal.textContent, /1 person has access/);
+});
+
+test("services cards render Edit and Delete including orphaned services, and edit/delete flows handle migration proposals", async () => {
+  const h = await signedIn();
+  const fixture = structuredClone(permissionsFixture);
+  fixture.services.push({ name: "Legacy staging DB", destination_id: "99", port: "tcp:5432" });
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#services'; render();`);
+  const main = h.element("main");
+  const editButtons = main.querySelectorAll("button").filter((b) => b.textContent === "Edit");
+  const deleteButtons = main.querySelectorAll("button").filter((b) => b.textContent === "Delete");
+  assert.equal(editButtons.length, 1);
+  assert.equal(deleteButtons.length, 2, "Delete button must appear on both approved and orphaned service cards");
+  assert.match(main.textContent, /Destination is not currently approved\./);
+
+  // Active service endpoint edit -> Review migration -> Approve.
+  await editButtons[0].dispatch("click");
+  const modal = h.element("modal");
+  const portInput = modal.querySelector("#service-port");
+  portInput.value = "9443";
+  await portInput.dispatch("input");
+  const reviewBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Review migration");
+  assert.ok(reviewBtn, "active service endpoint change should label button Review migration");
+  const updateAction = reviewBtn.dispatch("click");
+  const updateReq = h.take("/api/workflow/service-update");
+  assert.deepEqual(JSON.parse(updateReq.options.body), {
+    revision: 4,
+    inventory: "test-only-inventory-fingerprint",
+    original_destination_id: "3",
+    original_port: "tcp:8443",
+    service: { name: "Dashboard", destination_id: "3", port: "tcp:9443" },
+    comment: "Update service: Dashboard (tcp:8443 -> tcp:9443)",
+  });
+  updateReq.reply({
+    ok: true,
+    proposal_id: "prop-migrate-1",
+    added_edges: [{ source_id: "1", destination_id: "3", port: "tcp:9443" }],
+    removed_edges: [{ source_id: "1", destination_id: "3", port: "tcp:8443" }],
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: fixture });
+  await updateAction;
+  assert.match(modal.textContent, /Review service migration/);
+  assert.match(modal.textContent, /Migrated recipients/);
+  const applyBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Apply changes");
+  assert.ok(applyBtn);
+  const approveAction = applyBtn.dispatch("click");
+  const approveReq = h.take("/api/workflow/approve");
+  assert.deepEqual(JSON.parse(approveReq.options.body), { id: "prop-migrate-1" });
+  approveReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: fixture });
+  await approveAction;
+
+  // Orphaned service delete -> direct deletion without proposal review.
+  const orphanDeleteBtn = h.element("main").querySelectorAll("button").filter((b) => b.textContent === "Delete")[1];
+  await orphanDeleteBtn.dispatch("click");
+  assert.match(modal.textContent, /Delete Legacy staging DB\?/);
+  const confirmDelete = modal.querySelectorAll("button").find((b) => b.textContent === "Delete service");
+  assert.ok(confirmDelete);
+  const delAction = confirmDelete.dispatch("click");
+  const delReq = h.take("/api/workflow/service-delete");
+  assert.deepEqual(JSON.parse(delReq.options.body), {
+    revision: 4,
+    inventory: "test-only-inventory-fingerprint",
+    destination_id: "99",
+    port: "tcp:5432",
+    comment: "Delete service: Legacy staging DB (tcp:5432)",
+  });
+  delReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: permissionsFixture });
+  await delAction;
 });
 
 test("group access is visible during direct service permission review", async () => {
