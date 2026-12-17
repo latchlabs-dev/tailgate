@@ -169,11 +169,7 @@ func TestSharedDeviceExcludesUserAccessSSHIdentityAndInventoryGroupRules(t *test
 		Snapshot:      filepath.Join(t.TempDir(), "inv.json"),
 		MaxAgeSeconds: 300,
 		Groups:        map[string][]string{"eng": {"subject-1"}},
-		Bindings: map[string]struct {
-			ExternalFingerprint string `json:"external_fingerprint"`
-			Node                string `json:"node_id"`
-			Fingerprint         string `json:"fingerprint"`
-		}{
+		Bindings: map[string]inventoryBinding{
 			"srv-2": {ExternalFingerprint: extFP, Node: "2", Fingerprint: f.a.workflow.state.Receipts["2"].Fingerprint},
 		},
 		Rules: []inventoryAccessRule{{Group: "eng", Tag: "prod", Ports: []string{"tcp:8443"}}},

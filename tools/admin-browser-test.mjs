@@ -3450,7 +3450,7 @@ test("editService renders all fields via labeledField without aria-label overrid
   assert.deepEqual(JSON.parse(createReq.options.body), {
     revision: 4,
     inventory: "test-only-inventory-fingerprint",
-    service: { name: "Internal API", destination_id: "3", port: "tcp:8443" },
+    service: { name: "Internal API", destination_id: "3", port: "tcp:8443", privileged: false },
   });
   createReq.reply({ ok: true });
   await settle();
@@ -3473,6 +3473,256 @@ test("group access is visible during direct service permission review", async ()
  assert.match(h.element('modal').textContent,/Inherited via support/);
  const bob=h.element('modal').querySelectorAll('input').find(i=>i.value==='person-bob');
  assert.equal(bob.checked,false);
+ const link = h.element('modal').querySelector('a.inline-link');
+ assert.ok(link, "expected direct link to Inventory access rules in Services dialog");
+ assert.equal(link.getAttribute('href'), '#access');
+ await link.dispatch('click');
+ assert.equal(h.run('location.hash'), '#access');
+});
+
+test("Inventory access card renders Sync health, switches tabs, syncs now, and proposes/approves rule and binding changes", async () => {
+ const h = await signedIn();
+ const now = Date.now();
+ const nodeFP = "a".repeat(64);
+ const extFP = "b".repeat(64);
+ const invWorkflow = {
+  ...structuredClone(permissionsFixture),
+  requests: [
+   { id: "req-1", subject: "subject-1", email: "alice@example.com", status: "approved", reviewed_at: "2026-12-10T00:00:00Z" },
+  ],
+  inventory_rules: [
+   { group: "support", tag: "folder:west", ports: ["tcp:22", "tcp:443"] },
+  ],
+  inventory_groups: { support: ["subject-1"] },
+  inventory_bindings: [
+   {
+    external_id: "kiosk-17",
+    node_id: "3",
+    node_name: "kiosk-node",
+    fingerprint: nodeFP,
+    external_fingerprint: extFP,
+    status: "matched",
+    tags: ["folder:west"],
+   },
+  ],
+  inventory_labels: { "folder:west": "West office" },
+  inventory_counts: { "folder:west": 1 },
+  inherited_access: [
+   { destinations: ["3"], users: ["person-alice"], rule: { group: "support", tag: "folder:west", ports: ["tcp:22", "tcp:443"] } },
+  ],
+  inventory_status: {
+   configured: true,
+   source: "ledger",
+   generated_at: new Date(now - 120_000).toISOString(),
+   max_age_seconds: 900,
+   expires_at: new Date(now + 780_000).toISOString(),
+   guard_ready: true,
+   guard_heartbeat_at: new Date(now - 4_000).toISOString(),
+   bindings: [
+    {
+     external_id: "kiosk-17",
+     node_id: "3",
+     node_name: "kiosk-node",
+     fingerprint: nodeFP,
+     external_fingerprint: extFP,
+     status: "matched",
+     tags: ["folder:west"],
+    },
+   ],
+   snapshot_devices: [
+    { external_id: "kiosk-17", external_fingerprint: extFP, tags: ["folder:west"] },
+   ],
+   approved_nodes: [
+    { node_id: "3", name: "kiosk-node", fingerprint: nodeFP },
+   ],
+  },
+ };
+
+ h.run(`data.workflow=${JSON.stringify(invWorkflow)};location.hash='#access';render();`);
+ const mainEl = h.element("main");
+ assert.match(mainEl.textContent, /Inventory access/);
+ assert.match(mainEl.textContent, /Fresh/);
+ assert.match(mainEl.textContent, /Healthy/);
+ assert.match(mainEl.textContent, /West office/);
+ assert.match(mainEl.textContent, /tcp:22, tcp:443/);
+ assert.match(mainEl.textContent, /1 user → 1 device/);
+
+ // Switch to Groups tab and Device bindings tab
+ const groupsTab = mainEl.querySelectorAll("button.inventory-tab").find((b) => b.getAttribute("data-tab") === "groups");
+ await groupsTab.dispatch("click");
+ assert.equal(groupsTab.getAttribute("aria-selected"), "true");
+ assert.match(mainEl.textContent, /alice@example\.com/);
+
+ const bindingsTab = mainEl.querySelectorAll("button.inventory-tab").find((b) => b.getAttribute("data-tab") === "bindings");
+ await bindingsTab.dispatch("click");
+ assert.equal(bindingsTab.getAttribute("aria-selected"), "true");
+ assert.match(mainEl.textContent, /kiosk-17/);
+ assert.match(mainEl.textContent, /Matched/);
+
+ // Open Bind device dialog and verify fingerprints + out-of-band confirmation
+ const bindBtn = mainEl.querySelectorAll("button").find((b) => b.textContent === "Bind device");
+ await bindBtn.dispatch("click");
+ const modal = h.element("modal");
+ assert.match(modal.textContent, new RegExp(nodeFP));
+ assert.match(modal.textContent, new RegExp(extFP));
+ const reviewBindBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Review changes");
+ await reviewBindBtn.dispatch("click");
+ assert.match(modal.textContent, /verified both SHA-256 fingerprints/);
+ modal.querySelector('input[type="checkbox"]').checked = true;
+ const proposeClick = reviewBindBtn.dispatch("click");
+ const propReq = h.take("/api/workflow/inventory-propose");
+ const propBody = JSON.parse(propReq.options.body);
+ assert.equal(propBody.inventory_policy.bindings["kiosk-17"].node_id, "3");
+ assert.equal(propBody.inventory_policy.bindings["kiosk-17"].external_fingerprint, extFP);
+ propReq.reply({ ok: true, proposal_id: "prop-inv-1" });
+ await settle();
+ h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: invWorkflow });
+ await proposeClick;
+
+ // Approve from the review modal
+ const approveBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Approve and apply");
+ const approveClick = approveBtn.dispatch("click");
+ const approveReq = h.take("/api/workflow/approve");
+ assert.deepEqual(JSON.parse(approveReq.options.body), { id: "prop-inv-1" });
+ approveReq.reply({ ok: true });
+ await settle();
+ h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: invWorkflow });
+ await approveClick;
+
+ // Sync now button triggers /api/workflow/inventory-sync
+ const syncBtn = mainEl.querySelectorAll("button").find((b) => b.textContent === "Sync now");
+ const syncClick = syncBtn.dispatch("click");
+ const syncReq = h.take("/api/workflow/inventory-sync");
+ syncReq.reply({ ok: true });
+ await settle();
+ h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: invWorkflow });
+ await syncClick;
+});
+
+test("Inventory access card surfaces exact error cause and affected bindings when degraded", async () => {
+ const h = await signedIn();
+ const degradedWorkflow = {
+  ...structuredClone(permissionsFixture),
+  inventory_unavailable: true,
+  inventory_rules: [{ group: "support", tag: "folder:west", ports: ["tcp:22"] }],
+  inventory_groups: { support: ["subject-1"] },
+  inventory_bindings: [
+   {
+    external_id: "kiosk-17",
+    node_id: "3",
+    node_name: "kiosk-node",
+    fingerprint: "a".repeat(64),
+    external_fingerprint: "b".repeat(64),
+    status: "external_mismatch",
+    detail: "External fingerprint in snapshot does not match bound fingerprint",
+   },
+  ],
+  inventory_status: {
+   configured: true,
+   source: "ledger",
+   generated_at: new Date(Date.now() - 3600_000).toISOString(),
+   max_age_seconds: 900,
+   guard_ready: false,
+   last_error: {
+    category: "guard_unready",
+    message: "Inventory guard heartbeat is missing",
+   },
+   bindings: [
+    {
+     external_id: "kiosk-17",
+     node_id: "3",
+     node_name: "kiosk-node",
+     fingerprint: "a".repeat(64),
+     external_fingerprint: "b".repeat(64),
+     status: "external_mismatch",
+     detail: "External fingerprint in snapshot does not match bound fingerprint",
+    },
+   ],
+  },
+ };
+
+ h.run(`data.workflow=${JSON.stringify(degradedWorkflow)};location.hash='#access';render();`);
+ const mainEl = h.element("main");
+ const alertEl = mainEl.querySelector(".inventory-diagnostics");
+ assert.ok(alertEl, "expected diagnostic alert box");
+ assert.match(alertEl.textContent, /Guard heartbeat unready/);
+ assert.match(alertEl.textContent, /Inventory guard heartbeat is missing/);
+ assert.match(alertEl.textContent, /kiosk-17/);
+ assert.match(alertEl.textContent, /External fingerprint in snapshot does not match bound fingerprint/);
+
+ // Verify node_quarantined binding renders amber "Node quarantined" badge.
+ const qMeta = h.run(`bindingStatusMeta("node_quarantined")`);
+ assert.equal(qMeta.label, "Node quarantined");
+ assert.equal(qMeta.cls, "badge amber");
+});
+
+test("verifiedCompanyMembers handles mixed RFC3339 timestamps and tie-breakers, and inventoryGroupDialog lets admins uncheck revoked or unverified members", async () => {
+  const h = await signedIn();
+  const groupWorkflow = {
+    ...structuredClone(permissionsFixture),
+    requests: [
+      // Mixed fractional and whole-second timestamps: fractional .500Z is newer than Z, so revoked wins.
+      { id: "r1", subject: "subj-revoked", email: "revoked@example.com", status: "approved", reviewed_at: "2026-06-01T10:00:00Z" },
+      { id: "r2", subject: "subj-revoked", email: "revoked@example.com", status: "revoked", reviewed_at: "2026-06-01T10:00:00.500Z" },
+      // Equal timestamps: non-approved wins tie-breaker (matching Go verifiedGoogleSubjects).
+      { id: "r3", subject: "subj-tie", email: "tie@example.com", status: "revoked", reviewed_at: "2026-06-01T12:00:00Z" },
+      { id: "r4", subject: "subj-tie", email: "tie@example.com", status: "approved", reviewed_at: "2026-06-01T12:00:00Z" },
+      // Verified approved member.
+      { id: "r5", subject: "subj-alice", email: "alice@example.com", status: "approved", reviewed_at: "2026-06-01T09:00:00Z" },
+    ],
+    inventory_rules: [],
+    inventory_groups: {
+      support: ["subj-alice", "subj-revoked", "subj-seeded-unverified"],
+    },
+    inventory_bindings: [],
+    inventory_status: {
+      configured: true,
+      source: "config",
+      generated_at: new Date().toISOString(),
+      max_age_seconds: 900,
+      guard_ready: true,
+      bindings: [],
+      snapshot_devices: [],
+      approved_nodes: [],
+    },
+  };
+
+  h.run(`data.workflow=${JSON.stringify(groupWorkflow)};location.hash='#access';render();`);
+  const verified = [...h.run(`verifiedCompanyMembers(data.workflow).map(m => m.subject)`)];
+  assert.deepEqual(verified, ["subj-alice"]);
+
+  const mainEl = h.element("main");
+  const groupsTab = mainEl.querySelectorAll("button.inventory-tab").find((b) => b.getAttribute("data-tab") === "groups");
+  await groupsTab.dispatch("click");
+  const editBtn = mainEl.querySelector('button[data-focus-key="inv-group-edit:support"]');
+  assert.ok(editBtn, "expected Edit button for support group");
+  await editBtn.dispatch("click");
+
+  const modal = h.element("modal");
+  assert.match(modal.textContent, /Revoked/);
+  assert.match(modal.textContent, /Unverified/);
+  const checkboxes = modal.querySelectorAll('input[type="checkbox"]');
+  assert.equal(checkboxes.length, 3);
+  const byVal = Object.fromEntries(checkboxes.map((cb) => [cb.getAttribute("value"), cb]));
+  assert.equal(byVal["subj-alice"].checked, true);
+  assert.equal(byVal["subj-revoked"].checked, true);
+  assert.equal(byVal["subj-seeded-unverified"].checked, true);
+
+  // Uncheck revoked and unverified subjects so the group can be saved cleanly.
+  byVal["subj-revoked"].checked = false;
+  await byVal["subj-revoked"].dispatch("change");
+  byVal["subj-seeded-unverified"].checked = false;
+  await byVal["subj-seeded-unverified"].dispatch("change");
+
+  const reviewBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Review changes");
+  const submitClick = reviewBtn.dispatch("click");
+  const propReq = h.take("/api/workflow/inventory-propose");
+  const propBody = JSON.parse(propReq.options.body);
+  assert.deepEqual(propBody.inventory_policy.groups.support, ["subj-alice"]);
+  propReq.reply({ ok: true, proposal_id: "prop-clean-group" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: groupWorkflow });
+  await submitClick;
 });
 
 test("304 background polls preserve #main node identity, skip /api/audit, recover from 502, and clear ETag on sign-out", async () => {
@@ -3846,4 +4096,280 @@ test("Users view hides Invite, Revoke, Re-approve, and Cancel invite when workfl
       assert.equal(hasButton(drawer, "Cancel invite"), false, `drawer Cancel invite hidden when ${label}`);
     }
   }
+});
+
+test("Machines shows amber Expires in Xd badges and filters via Expiring soon dropdown and qualifiers", async () => {
+  const now = Date.now();
+  const isoInDays = (days) => new Date(now + days * 86400000).toISOString();
+  const snap = {
+    ...privateSnapshot,
+    nodes: [
+      { id: "1", givenName: "soon-laptop", name: "soon-laptop", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: isoInDays(14) },
+      { id: "2", givenName: "urgent-box", name: "urgent-box", ipAddresses: ["100.64.0.3"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: false, os: "Windows", expiry: isoInDays(5) },
+      { id: "3", givenName: "healthy-phone", name: "healthy-phone", ipAddresses: ["100.64.0.4"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "iOS", expiry: isoInDays(60) },
+      { id: "4", givenName: "no-expiry-srv", name: "no-expiry-srv", ipAddresses: ["100.64.0.5"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: "" },
+      { id: "5", givenName: "expired-host", name: "expired-host", ipAddresses: ["100.64.0.6"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: false, os: "Linux", expiry: isoInDays(-2) },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+  const rows = () => h.element("main").querySelectorAll("tbody tr");
+  const rowByName = (name) => rows().find((r) => r.textContent.includes(name));
+
+  assert.match(rowByName("soon-laptop").textContent, /Expires in 14d/);
+  assert.match(rowByName("urgent-box").textContent, /Expires in 5d/);
+  assert.doesNotMatch(rowByName("healthy-phone").textContent, /Expires in/);
+  assert.match(rowByName("no-expiry-srv").textContent, /No expiry/);
+  assert.doesNotMatch(rowByName("no-expiry-srv").textContent, /Expires in/);
+  assert.match(rowByName("expired-host").textContent, /Expired/);
+  assert.doesNotMatch(rowByName("expired-host").textContent, /Expires in/);
+
+  const statusSelect = h.element("main").querySelector("select");
+  assert.ok(statusSelect.querySelectorAll("option").some((o) => o.getAttribute("value") === "expiring-soon" && o.textContent === "Expiring soon"));
+  statusSelect.value = "expiring-soon";
+  await statusSelect.dispatch("change");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["soon-laptop", "urgent-box"]);
+
+  statusSelect.value = "all";
+  await statusSelect.dispatch("change");
+  const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
+  search.value = "status:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["soon-laptop", "urgent-box"]);
+
+  search.value = "property:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["soon-laptop", "urgent-box"]);
+});
+
+test("Machine key expiry toggle works from row menu and device drawer with confirmation and workflow notice", async () => {
+  const now = Date.now();
+  const soonIso = new Date(now + 14 * 86400000).toISOString();
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: workflowFixture,
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+      { id: "2", givenName: "build-01", name: "build-01", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: "" },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+
+  // Row menu shows Disable key expiry… for expiring node and Enable key expiry… for no-expiry node.
+  const menus = h.element("main").querySelectorAll(".menu");
+  assert.ok(menus[0].querySelectorAll("button").some((b) => b.textContent === "Disable key expiry…"));
+  assert.ok(menus[1].querySelectorAll("button").some((b) => b.textContent === "Enable key expiry…"));
+
+  // Open device drawer for alice-macbook and click Disable key expiry…
+  const openAlice = h.element("main").querySelectorAll(".device-link").find((b) => b.textContent === "alice-macbook");
+  await openAlice.dispatch("click");
+  assert.match(h.element("drawer").textContent, /Key expiry/);
+  assert.match(h.element("drawer").textContent, /\(in 14 days\)/);
+
+  const drawerDisableBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Disable key expiry…");
+  assert.ok(drawerDisableBtn);
+  await drawerDisableBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /Tailgate approval expiry and workload pin deadlines still remain enforced/);
+
+  const confirmInput = h.element("modal").querySelector("#device-change");
+  confirmInput.value = "alice-macbook";
+  const submitDisable = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Disable key expiry");
+  const reqPromise = submitDisable.dispatch("click");
+  const req = h.take("/api/machines/1/expiry");
+  assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
+  assert.deepEqual(JSON.parse(req.options.body), { mode: "disable", confirmation: "alice-macbook" });
+  req.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({
+    ...snap,
+    nodes: [
+      { ...snap.nodes[0], expiry: "" },
+      snap.nodes[1],
+    ],
+  });
+  await reqPromise;
+
+  // Re-open alice-macbook and verify Enable key expiry… is now offered.
+  const openAlice2 = h.element("main").querySelectorAll(".device-link").find((b) => b.textContent === "alice-macbook");
+  await openAlice2.dispatch("click");
+  const drawerEnableBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Enable key expiry…");
+  assert.ok(drawerEnableBtn);
+  await drawerEnableBtn.dispatch("click");
+  const confirmInput2 = h.element("modal").querySelector("#device-change");
+  confirmInput2.value = "alice-macbook";
+  const submitEnable = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Enable key expiry");
+  const reqPromise2 = submitEnable.dispatch("click");
+  const req2 = h.take("/api/machines/1/expiry");
+  assert.deepEqual(JSON.parse(req2.options.body), { mode: "enable", confirmation: "alice-macbook" });
+  req2.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply(snap);
+  await reqPromise2;
+});
+
+test("Machine key expiry toggle is hidden when workflow.writes is false or node is already expired", async () => {
+  const now = Date.now();
+  const soonIso = new Date(now + 14 * 86400000).toISOString();
+  const expiredIso = new Date(now - 2 * 86400000).toISOString();
+
+  // Workflow mode with access writes disabled hides key expiry controls even when device writes=true.
+  const noAccessWritesSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: { ...workflowFixture, writes: false },
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(noAccessWritesSnap)}; location.hash = '#machines'; render();`);
+  const menuButtons = h.element("main").querySelector(".menu").querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(!menuButtons.some((t) => /key expiry/i.test(t)), "row menu hides key expiry when workflow.writes is false");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section when workflow.writes is false");
+  h.element("drawer").close();
+
+  // Expired node hides key expiry controls even when workflow.writes=true.
+  const expiredNodeSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: workflowFixture,
+    nodes: [
+      { id: "1", givenName: "expired-host", name: "expired-host", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: false, os: "Linux", expiry: expiredIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(expiredNodeSnap)}; location.hash = '#machines'; render();`);
+  const expiredMenuButtons = h.element("main").querySelector(".menu").querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(!expiredMenuButtons.some((t) => /key expiry/i.test(t)), "row menu hides key expiry for expired device");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section for expired device");
+  h.element("drawer").close();
+
+  // Blocked workflow hides key expiry controls.
+  const blockedSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: { ...workflowFixture, writes: true, blocked: "reconciliation required" },
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(blockedSnap)}; location.hash = '#machines'; render();`);
+  assert.ok(!h.element("main").querySelector(".menu").querySelectorAll("button").some((b) => /key expiry/i.test(b.textContent)), "row menu hides key expiry when workflow is blocked");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section when workflow is blocked");
+  h.element("drawer").close();
+
+  // Paused workflow writes hides key expiry controls.
+  const pausedSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: { ...workflowFixture, writes: true, writes_paused: true },
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(pausedSnap)}; location.hash = '#machines'; render();`);
+  assert.ok(!h.element("main").querySelector(".menu").querySelectorAll("button").some((b) => /key expiry/i.test(b.textContent)), "row menu hides key expiry when workflow writes are paused");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section when workflow writes are paused");
+  h.element("drawer").close();
+
+  // Workload receipt with no Headscale expiry hides "Enable key expiry…", while finite expiry still allows "Disable key expiry…".
+  const workloadSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      devices: [
+        { id: "1", approved: true, device_class: "workload" },
+        { id: "2", approved: true, device_class: "workload" },
+      ],
+    },
+    nodes: [
+      { id: "1", givenName: "workload-no-expiry", name: "workload-no-expiry", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: "" },
+      { id: "2", givenName: "workload-finite", name: "workload-finite", ipAddresses: ["100.64.0.11"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: soonIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(workloadSnap)}; location.hash = '#machines'; render();`);
+  const wfRows = h.element("main").querySelectorAll("tbody tr");
+  const wfRowByName = (name) => wfRows.find((r) => r.textContent.includes(name));
+  assert.ok(!wfRowByName("workload-no-expiry").querySelector(".menu").querySelectorAll("button").some((b) => /key expiry/i.test(b.textContent)), "row menu hides Enable key expiry for workload with no expiry");
+  assert.ok(wfRowByName("workload-finite").querySelector(".menu").querySelectorAll("button").some((b) => b.textContent === "Disable key expiry…"), "row menu still allows Disable key expiry for workload with finite expiry");
+  await wfRowByName("workload-no-expiry").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section for workload with no expiry");
+  h.element("drawer").close();
+  await wfRowByName("workload-finite").querySelector(".device-link").dispatch("click");
+  assert.ok(h.element("drawer").querySelector(".drawer-key-expiry-section"), "drawer shows Key expiry section for workload with finite expiry");
+});
+
+test("Workflow approval_expiry drives Expiring soon badges and filters while keeping Headscale Key expiry accurate", async () => {
+  const now = Date.now();
+  const isoInDays = (days) => new Date(now + days * 86400000).toISOString();
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      devices: [
+        { id: "1", approved: true, device_class: "personal", approval_expiry: isoInDays(10), expiry_disabled: false },
+        { id: "2", approved: true, device_class: "personal", approval_expiry: isoInDays(10), expiry_disabled: true },
+        { id: "3", approved: true, device_class: "personal", approval_expiry: isoInDays(8), expiry_disabled: false },
+        { id: "4", approved: true, device_class: "personal", approval_expiry: isoInDays(60), expiry_disabled: false },
+      ],
+    },
+    nodes: [
+      { id: "1", givenName: "tagged-human", name: "tagged-human", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: "" },
+      { id: "2", givenName: "approval-exempt", name: "approval-exempt", ipAddresses: ["100.64.0.3"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: "" },
+      { id: "3", givenName: "both-expiries", name: "both-expiries", ipAddresses: ["100.64.0.4"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: isoInDays(20) },
+      { id: "4", givenName: "healthy-human", name: "healthy-human", ipAddresses: ["100.64.0.5"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "iOS", expiry: "" },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+  const rows = () => h.element("main").querySelectorAll("tbody tr");
+  const rowByName = (name) => rows().find((r) => r.textContent.includes(name));
+
+  // Approved tagged device with cleared Headscale expiry keeps No expiry badge AND shows Expires in 10d from approval_expiry.
+  assert.match(rowByName("tagged-human").textContent, /No expiry/);
+  assert.match(rowByName("tagged-human").textContent, /Expires in 10d/);
+  // Approval-expiry disabled device does not show Expires in badge.
+  assert.match(rowByName("approval-exempt").textContent, /No expiry/);
+  assert.doesNotMatch(rowByName("approval-exempt").textContent, /Expires in/);
+  // Device with both Headscale (20d) and approval_expiry (8d) shows earlier 8d badge.
+  assert.match(rowByName("both-expiries").textContent, /Expires in 8d/);
+  // Device with >30d approval_expiry does not show Expires in badge.
+  assert.doesNotMatch(rowByName("healthy-human").textContent, /Expires in/);
+
+  // Expiring soon dropdown includes tagged-human and both-expiries only.
+  const statusSelect = h.element("main").querySelector("select");
+  statusSelect.value = "expiring-soon";
+  await statusSelect.dispatch("change");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["both-expiries", "tagged-human"]);
+
+  // status:expiring-soon and property:expiring-soon qualifiers match the same devices.
+  statusSelect.value = "all";
+  await statusSelect.dispatch("change");
+  const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
+  search.value = "status:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["both-expiries", "tagged-human"]);
+
+  search.value = "property:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["both-expiries", "tagged-human"]);
+
+  // Drawer for tagged-human keeps Headscale Key expiry section tied strictly to Headscale n.expiry (No expiry -> Enable key expiry…).
+  search.value = "";
+  await search.dispatch("input");
+  const openTagged = h.element("main").querySelectorAll(".device-link").find((b) => b.textContent === "tagged-human");
+  await openTagged.dispatch("click");
+  const drawerText = h.element("drawer").textContent;
+  assert.match(drawerText, /Expires in 10d/);
+  assert.match(drawerText, /\(in 10 days\)/);
+  assert.ok(h.element("drawer").querySelectorAll("button").some((b) => b.textContent === "Enable key expiry…"));
 });
