@@ -273,6 +273,10 @@ func (w *workflow) effectiveUserAccessWithServices(nodes []approvalNode, service
 	return result
 }
 func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []approvalNode, w *workflow) accessPlan {
+	return compileUserServicesWithServices(plan, access, w.state.Services, nodes, w)
+}
+
+func compileUserServicesWithServices(plan accessPlan, access []userServiceAccess, services []serviceDefinition, nodes []approvalNode, w *workflow) accessPlan {
 	result := accessPlan{Devices: append([]string{}, plan.Devices...), Teams: []accessTeam{}, Grants: []accessGrant{}, Transport: plan.Transport}
 	teamDevices := make(map[string][]string, len(plan.Teams))
 	for _, team := range plan.Teams {
@@ -347,7 +351,7 @@ func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []ap
 				delete(endpoints[key], device)
 			}
 		}
-		if isPrivilegedService(w.state.Services, entry.Destination, entry.Port) {
+		if isPrivilegedService(services, entry.Destination, entry.Port) {
 			continue
 		}
 		for _, id := range entry.Users {
@@ -383,6 +387,174 @@ func compileUserServices(plan accessPlan, access []userServiceAccess, nodes []ap
 	slices.SortFunc(result.Teams, func(a, b accessTeam) int { return strings.Compare(a.Name, b.Name) })
 	sortGrantsByDigest(result.Grants)
 	return result
+}
+
+func planHasTeamGrant(plan accessPlan, destination, port string) bool {
+	for _, g := range plan.Grants {
+		if slices.Contains(g.Destinations, destination) && slices.Contains(g.Ports, port) {
+			return true
+		}
+	}
+	return false
+}
+
+func planHasServiceGrant(plan accessPlan, destination, port string) bool {
+	if planHasTeamGrant(plan, destination, port) {
+		return true
+	}
+	for _, dg := range plan.DeviceGrants {
+		if dg.Destination == destination && dg.Port == port && len(dg.Devices) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func migratePlanServiceGrants(plan accessPlan, oldDst, oldPort, newDst, newPort string) accessPlan {
+	out := clonePlan(plan)
+	if oldDst == newDst && oldPort == newPort {
+		return out
+	}
+	var nextGrants []accessGrant
+	for _, g := range out.Grants {
+		hasDst := slices.Contains(g.Destinations, oldDst)
+		hasPort := slices.Contains(g.Ports, oldPort)
+		if !hasDst || !hasPort {
+			nextGrants = append(nextGrants, g)
+			continue
+		}
+		otherDsts := slices.DeleteFunc(append([]string{}, g.Destinations...), func(d string) bool { return d == oldDst })
+		otherPorts := slices.DeleteFunc(append([]string{}, g.Ports...), func(p string) bool { return p == oldPort })
+		if len(otherDsts) > 0 {
+			nextGrants = append(nextGrants, accessGrant{
+				Team:         g.Team,
+				Destinations: otherDsts,
+				Ports:        append([]string{}, g.Ports...),
+			})
+		}
+		if len(otherPorts) > 0 {
+			nextGrants = append(nextGrants, accessGrant{
+				Team:         g.Team,
+				Destinations: []string{oldDst},
+				Ports:        otherPorts,
+			})
+		}
+		nextGrants = append(nextGrants, accessGrant{
+			Team:         g.Team,
+			Destinations: []string{newDst},
+			Ports:        []string{newPort},
+		})
+	}
+	if nextGrants == nil {
+		nextGrants = []accessGrant{}
+	}
+	out.Grants = nextGrants
+	for i := range out.DeviceGrants {
+		if out.DeviceGrants[i].Destination == oldDst && out.DeviceGrants[i].Port == oldPort {
+			out.DeviceGrants[i].Destination = newDst
+			out.DeviceGrants[i].Port = newPort
+		}
+	}
+	canonicalizeDeviceGrants(out.DeviceGrants)
+	return out
+}
+
+func stripPlanServiceGrants(plan accessPlan, destination, port string) accessPlan {
+	out := clonePlan(plan)
+	var nextGrants []accessGrant
+	usedTeams := map[string]bool{}
+	for _, g := range out.Grants {
+		hasDst := slices.Contains(g.Destinations, destination)
+		hasPort := slices.Contains(g.Ports, port)
+		if !hasDst || !hasPort {
+			nextGrants = append(nextGrants, g)
+			usedTeams[g.Team] = true
+			continue
+		}
+		otherDsts := slices.DeleteFunc(append([]string{}, g.Destinations...), func(d string) bool { return d == destination })
+		otherPorts := slices.DeleteFunc(append([]string{}, g.Ports...), func(p string) bool { return p == port })
+		if len(otherDsts) > 0 {
+			nextGrants = append(nextGrants, accessGrant{
+				Team:         g.Team,
+				Destinations: otherDsts,
+				Ports:        append([]string{}, g.Ports...),
+			})
+			usedTeams[g.Team] = true
+		}
+		if len(otherPorts) > 0 {
+			nextGrants = append(nextGrants, accessGrant{
+				Team:         g.Team,
+				Destinations: []string{destination},
+				Ports:        otherPorts,
+			})
+			usedTeams[g.Team] = true
+		}
+	}
+	if nextGrants == nil {
+		nextGrants = []accessGrant{}
+	}
+	out.Grants = nextGrants
+	var nextTeams []accessTeam
+	for _, t := range out.Teams {
+		if usedTeams[t.Name] {
+			nextTeams = append(nextTeams, t)
+		}
+	}
+	if nextTeams == nil {
+		nextTeams = []accessTeam{}
+	}
+	out.Teams = nextTeams
+	out.DeviceGrants = slices.DeleteFunc(cloneDeviceGrants(out.DeviceGrants), func(dg deviceServiceGrant) bool {
+		return dg.Destination == destination && dg.Port == port
+	})
+	if len(out.DeviceGrants) == 0 {
+		out.DeviceGrants = nil
+	}
+	return out
+}
+
+func migrateUserAccessEntry(access []userServiceAccess, oldDst, oldPort, newDst, newPort string) ([]userServiceAccess, error) {
+	oldKey := oldDst + "/" + oldPort
+	newKey := newDst + "/" + newPort
+	if oldKey == newKey {
+		return append([]userServiceAccess{}, access...), nil
+	}
+	out := make([]userServiceAccess, 0, len(access))
+	for _, entry := range access {
+		key := entry.Destination + "/" + entry.Port
+		if key == newKey {
+			return nil, errors.New("a service already exists for that destination and port")
+		}
+		if key == oldKey {
+			out = append(out, userServiceAccess{
+				Destination: newDst,
+				Port:        newPort,
+				Users:       append([]string{}, entry.Users...),
+			})
+		} else {
+			out = append(out, userServiceAccess{
+				Destination: entry.Destination,
+				Port:        entry.Port,
+				Users:       append([]string{}, entry.Users...),
+			})
+		}
+	}
+	return out, nil
+}
+
+func removeUserAccessEntry(access []userServiceAccess, destination, port string) []userServiceAccess {
+	out := make([]userServiceAccess, 0, len(access))
+	for _, entry := range access {
+		if entry.Destination == destination && entry.Port == port {
+			continue
+		}
+		out = append(out, userServiceAccess{
+			Destination: entry.Destination,
+			Port:        entry.Port,
+			Users:       append([]string{}, entry.Users...),
+		})
+	}
+	return out
 }
 func validateUserAccess(access []userServiceAccess) error {
 	if len(access) > 128 {
