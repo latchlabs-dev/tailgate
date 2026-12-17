@@ -200,6 +200,43 @@ type workflowView struct {
 	SSHRules      []sshRuleView                `json:"ssh_rules,omitempty"`
 	ProposalSSH   map[string][]sshAccessStatus `json:"proposal_ssh_access"`
 	ProposalEdges map[string]planEdgeDiff      `json:"proposal_edges,omitempty"`
+	ProposalDiffs map[string]planDiff          `json:"proposal_diffs,omitempty"`
+}
+
+type teamDiff struct {
+	Name           string   `json:"name"`
+	AddedDevices   []string `json:"added_devices"`
+	RemovedDevices []string `json:"removed_devices"`
+}
+
+type transportDiff struct {
+	Kind           string   `json:"kind"`
+	Destination    string   `json:"destination_id"`
+	AddedSources   []string `json:"added_sources"`
+	RemovedSources []string `json:"removed_sources"`
+}
+
+type deviceGrantDiff struct {
+	Destination    string   `json:"destination_id"`
+	Port           string   `json:"port"`
+	AddedDevices   []string `json:"added_devices"`
+	RemovedDevices []string `json:"removed_devices"`
+}
+
+type planDiff struct {
+	AddedDevices        []string             `json:"added_devices"`
+	RemovedDevices      []string             `json:"removed_devices"`
+	AddedTeams          []accessTeam         `json:"added_teams"`
+	RemovedTeams        []accessTeam         `json:"removed_teams"`
+	UpdatedTeams        []teamDiff           `json:"updated_teams"`
+	AddedGrants         []accessGrant        `json:"added_grants"`
+	RemovedGrants       []accessGrant        `json:"removed_grants"`
+	AddedDeviceGrants   []deviceServiceGrant `json:"added_device_grants"`
+	RemovedDeviceGrants []deviceServiceGrant `json:"removed_device_grants"`
+	UpdatedDeviceGrants []deviceGrantDiff    `json:"updated_device_grants"`
+	AddedTransport      []transportGrant     `json:"added_transport"`
+	RemovedTransport    []transportGrant     `json:"removed_transport"`
+	UpdatedTransport    []transportDiff      `json:"updated_transport"`
 }
 type compiledGrant struct {
 	Src []string         `json:"src"`
@@ -756,6 +793,242 @@ func sortGrantsByDigest(grants []accessGrant) {
 		grants[i] = item.grant
 	}
 }
+
+func diffStringSets(before, after []string) (added, removed []string) {
+	bSet := make(map[string]bool, len(before))
+	for _, s := range before {
+		bSet[s] = true
+	}
+	aSet := make(map[string]bool, len(after))
+	for _, s := range after {
+		aSet[s] = true
+	}
+	added = []string{}
+	removed = []string{}
+	for s := range aSet {
+		if !bSet[s] {
+			added = append(added, s)
+		}
+	}
+	for s := range bSet {
+		if !aSet[s] {
+			removed = append(removed, s)
+		}
+	}
+	slices.Sort(added)
+	slices.Sort(removed)
+	return added, removed
+}
+
+func canonicalGrantKey(g accessGrant) (accessGrant, string) {
+	cg := accessGrant{
+		Team:         g.Team,
+		Destinations: append([]string{}, g.Destinations...),
+		Ports:        append([]string{}, g.Ports...),
+	}
+	slices.Sort(cg.Destinations)
+	slices.Sort(cg.Ports)
+	return cg, cg.Team + "\x00" + strings.Join(cg.Destinations, ",") + "\x00" + strings.Join(cg.Ports, ",")
+}
+
+func compareGrants(a, b accessGrant) int {
+	if c := strings.Compare(a.Team, b.Team); c != 0 {
+		return c
+	}
+	if c := strings.Compare(strings.Join(a.Destinations, ","), strings.Join(b.Destinations, ",")); c != 0 {
+		return c
+	}
+	return strings.Compare(strings.Join(a.Ports, ","), strings.Join(b.Ports, ","))
+}
+
+func diffPlans(before, after accessPlan) planDiff {
+	addedDevices, removedDevices := diffStringSets(before.Devices, after.Devices)
+	out := planDiff{
+		AddedDevices:        addedDevices,
+		RemovedDevices:      removedDevices,
+		AddedTeams:          []accessTeam{},
+		RemovedTeams:        []accessTeam{},
+		UpdatedTeams:        []teamDiff{},
+		AddedGrants:         []accessGrant{},
+		RemovedGrants:       []accessGrant{},
+		AddedDeviceGrants:   []deviceServiceGrant{},
+		RemovedDeviceGrants: []deviceServiceGrant{},
+		UpdatedDeviceGrants: []deviceGrantDiff{},
+		AddedTransport:      []transportGrant{},
+		RemovedTransport:    []transportGrant{},
+		UpdatedTransport:    []transportDiff{},
+	}
+
+	beforeTeams := make(map[string][]string, len(before.Teams))
+	for _, t := range before.Teams {
+		devs := append([]string{}, t.Devices...)
+		slices.Sort(devs)
+		beforeTeams[t.Name] = devs
+	}
+	afterTeams := make(map[string][]string, len(after.Teams))
+	for _, t := range after.Teams {
+		devs := append([]string{}, t.Devices...)
+		slices.Sort(devs)
+		afterTeams[t.Name] = devs
+	}
+	for name, aDevs := range afterTeams {
+		bDevs, exists := beforeTeams[name]
+		if !exists {
+			out.AddedTeams = append(out.AddedTeams, accessTeam{Name: name, Devices: aDevs})
+			continue
+		}
+		added, removed := diffStringSets(bDevs, aDevs)
+		if len(added) > 0 || len(removed) > 0 {
+			out.UpdatedTeams = append(out.UpdatedTeams, teamDiff{
+				Name:           name,
+				AddedDevices:   added,
+				RemovedDevices: removed,
+			})
+		}
+	}
+	for name, bDevs := range beforeTeams {
+		if _, exists := afterTeams[name]; !exists {
+			out.RemovedTeams = append(out.RemovedTeams, accessTeam{Name: name, Devices: bDevs})
+		}
+	}
+	slices.SortFunc(out.AddedTeams, func(a, b accessTeam) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(out.RemovedTeams, func(a, b accessTeam) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(out.UpdatedTeams, func(a, b teamDiff) int { return strings.Compare(a.Name, b.Name) })
+
+	beforeGrants := make(map[string]accessGrant, len(before.Grants))
+	for _, g := range before.Grants {
+		cg, key := canonicalGrantKey(g)
+		beforeGrants[key] = cg
+	}
+	afterGrants := make(map[string]accessGrant, len(after.Grants))
+	for _, g := range after.Grants {
+		cg, key := canonicalGrantKey(g)
+		afterGrants[key] = cg
+	}
+	for key, g := range afterGrants {
+		if _, exists := beforeGrants[key]; !exists {
+			out.AddedGrants = append(out.AddedGrants, g)
+		}
+	}
+	for key, g := range beforeGrants {
+		if _, exists := afterGrants[key]; !exists {
+			out.RemovedGrants = append(out.RemovedGrants, g)
+		}
+	}
+	slices.SortFunc(out.AddedGrants, compareGrants)
+	slices.SortFunc(out.RemovedGrants, compareGrants)
+
+	type deviceGrantKey struct {
+		dst  string
+		port string
+	}
+	beforeDeviceGrants := make(map[deviceGrantKey]deviceServiceGrant, len(before.DeviceGrants))
+	for _, dg := range before.DeviceGrants {
+		devs := append([]string{}, dg.Devices...)
+		slices.Sort(devs)
+		beforeDeviceGrants[deviceGrantKey{dst: dg.Destination, port: dg.Port}] = deviceServiceGrant{
+			Destination: dg.Destination,
+			Port:        dg.Port,
+			Devices:     devs,
+		}
+	}
+	afterDeviceGrants := make(map[deviceGrantKey]deviceServiceGrant, len(after.DeviceGrants))
+	for _, dg := range after.DeviceGrants {
+		devs := append([]string{}, dg.Devices...)
+		slices.Sort(devs)
+		afterDeviceGrants[deviceGrantKey{dst: dg.Destination, port: dg.Port}] = deviceServiceGrant{
+			Destination: dg.Destination,
+			Port:        dg.Port,
+			Devices:     devs,
+		}
+	}
+	for key, aDg := range afterDeviceGrants {
+		bDg, exists := beforeDeviceGrants[key]
+		if !exists {
+			out.AddedDeviceGrants = append(out.AddedDeviceGrants, aDg)
+			continue
+		}
+		added, removed := diffStringSets(bDg.Devices, aDg.Devices)
+		if len(added) > 0 || len(removed) > 0 {
+			out.UpdatedDeviceGrants = append(out.UpdatedDeviceGrants, deviceGrantDiff{
+				Destination:    key.dst,
+				Port:           key.port,
+				AddedDevices:   added,
+				RemovedDevices: removed,
+			})
+		}
+	}
+	for key, bDg := range beforeDeviceGrants {
+		if _, exists := afterDeviceGrants[key]; !exists {
+			out.RemovedDeviceGrants = append(out.RemovedDeviceGrants, bDg)
+		}
+	}
+	slices.SortFunc(out.AddedDeviceGrants, func(a, b deviceServiceGrant) int {
+		return strings.Compare(a.Destination+"/"+a.Port, b.Destination+"/"+b.Port)
+	})
+	slices.SortFunc(out.RemovedDeviceGrants, func(a, b deviceServiceGrant) int {
+		return strings.Compare(a.Destination+"/"+a.Port, b.Destination+"/"+b.Port)
+	})
+	slices.SortFunc(out.UpdatedDeviceGrants, func(a, b deviceGrantDiff) int {
+		return strings.Compare(a.Destination+"/"+a.Port, b.Destination+"/"+b.Port)
+	})
+
+	type transportKey struct {
+		kind string
+		dst  string
+	}
+	beforeTransport := make(map[transportKey]transportGrant, len(before.Transport))
+	for _, tg := range before.Transport {
+		sources := append([]string{}, tg.Sources...)
+		slices.Sort(sources)
+		beforeTransport[transportKey{kind: tg.Kind, dst: tg.Destination}] = transportGrant{
+			Kind:        tg.Kind,
+			Sources:     sources,
+			Destination: tg.Destination,
+		}
+	}
+	afterTransport := make(map[transportKey]transportGrant, len(after.Transport))
+	for _, tg := range after.Transport {
+		sources := append([]string{}, tg.Sources...)
+		slices.Sort(sources)
+		afterTransport[transportKey{kind: tg.Kind, dst: tg.Destination}] = transportGrant{
+			Kind:        tg.Kind,
+			Sources:     sources,
+			Destination: tg.Destination,
+		}
+	}
+	for key, aTg := range afterTransport {
+		bTg, exists := beforeTransport[key]
+		if !exists {
+			out.AddedTransport = append(out.AddedTransport, aTg)
+			continue
+		}
+		added, removed := diffStringSets(bTg.Sources, aTg.Sources)
+		if len(added) > 0 || len(removed) > 0 {
+			out.UpdatedTransport = append(out.UpdatedTransport, transportDiff{
+				Kind:           key.kind,
+				Destination:    key.dst,
+				AddedSources:   added,
+				RemovedSources: removed,
+			})
+		}
+	}
+	for key, bTg := range beforeTransport {
+		if _, exists := afterTransport[key]; !exists {
+			out.RemovedTransport = append(out.RemovedTransport, bTg)
+		}
+	}
+	slices.SortFunc(out.AddedTransport, func(a, b transportGrant) int {
+		return strings.Compare(a.Kind+"/"+a.Destination, b.Kind+"/"+b.Destination)
+	})
+	slices.SortFunc(out.RemovedTransport, func(a, b transportGrant) int {
+		return strings.Compare(a.Kind+"/"+a.Destination, b.Kind+"/"+b.Destination)
+	})
+	slices.SortFunc(out.UpdatedTransport, func(a, b transportDiff) int {
+		return strings.Compare(a.Kind+"/"+a.Destination, b.Kind+"/"+b.Destination)
+	})
+	return out
+}
 func compileAccess(p accessPlan, receipts map[string]deviceReceipt) (string, error) {
 	v := compiledPolicy{TagOwners: map[string][]string{}, Grants: []compiledGrant{}}
 	for _, r := range receipts {
@@ -935,11 +1208,13 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 	}
 	v.ProposalSSH = map[string][]sshAccessStatus{}
 	v.ProposalEdges = map[string]planEdgeDiff{}
+	v.ProposalDiffs = map[string]planDiff{}
 	for _, p := range w.state.Proposals {
 		if p.Status == "pending" {
 			v.ProposalSSH[p.ID] = w.sshAccessProjectedFor(p.Plan, nodes, p.SSHAccess, p.SSHIdentityAccess)
 			added, removed := diffPlanEdges(w.state.Plan, p.Plan)
 			v.ProposalEdges[p.ID] = planEdgeDiff{Added: added, Removed: removed}
+			v.ProposalDiffs[p.ID] = diffPlans(w.state.Plan, p.Plan)
 		}
 	}
 	// HTTP encoding happens after this lock is released. Never expose mutable
@@ -1586,6 +1861,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			break
 		}
 		id := randomToken()
+		planDiffResult := diffPlans(w.state.Plan, in.Plan)
 		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, in.Plan)
 		projectedSSH := w.sshAccessProjectedFor(in.Plan, nodes, sshAccess, sshIdentityAccess)
 		candidate.Proposals = append(proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, SSHAccess: sshAccess, SSHIdentityAccess: sshIdentityAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
@@ -1612,9 +1888,143 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		}
 		w.mu.Unlock()
 		response["proposal_id"] = id
+		response["diff"] = planDiffResult
 		response["added_edges"] = addedEdges
 		response["removed_edges"] = removedEdges
 		response["projected_ssh"] = projectedSSH
+	case "/api/workflow/device-approve":
+		if !idPattern.MatchString(in.ID) {
+			err = errors.New("invalid device")
+			break
+		}
+		if len(in.Comment) > 512 {
+			err = errors.New("comment exceeds 512 characters")
+			break
+		}
+		w.mu.RLock()
+		blocked := w.state.Blocked != ""
+		paused := w.state.WritesPaused
+		w.mu.RUnlock()
+		if blocked {
+			err = errors.New("workflow is blocked; reconcile first")
+			break
+		}
+		if paused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			break
+		}
+		var nodes []approvalNode
+		nodes, err = a.approvalInventory(ctx)
+		if err != nil {
+			break
+		}
+		w.mu.Lock()
+		if w.state.Blocked != "" {
+			err = errors.New("workflow is blocked; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if w.state.WritesPaused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if in.Revision != w.state.Revision || in.Inventory != inventoryDigest(nodes) {
+			err = errors.New("inventory or revision changed; refresh before proposing")
+			w.mu.Unlock()
+			break
+		}
+		var target approvalNode
+		foundNode := false
+		for _, n := range nodes {
+			if n.ID == in.ID {
+				target = n
+				foundNode = true
+				break
+			}
+		}
+		if !foundNode {
+			err = errors.New("device not found")
+			w.mu.Unlock()
+			break
+		}
+		if slices.Contains(w.state.Plan.Devices, in.ID) {
+			err = errors.New("device is already approved")
+			w.mu.Unlock()
+			break
+		}
+		if ok, reason := w.eligible(target); !ok {
+			err = fmt.Errorf("device %s: %s", target.ID, reason)
+			w.mu.Unlock()
+			break
+		}
+		candidatePlan := clonePlan(w.state.Plan)
+		candidatePlan.Devices = append(candidatePlan.Devices, in.ID)
+		if len(w.state.UserAccess) > 0 {
+			candidatePlan = compileUserServices(candidatePlan, w.state.UserAccess, nodes, w)
+		}
+		if len(w.state.Quarantined) > 0 {
+			if err = canonicalizePlan(&candidatePlan); err != nil {
+				w.mu.Unlock()
+				break
+			}
+			effectiveCandidate := copyPlan(candidatePlan)
+			for qid := range w.state.Quarantined {
+				effectiveCandidate = withoutDevice(effectiveCandidate, qid)
+			}
+			if err = validatePlan(&effectiveCandidate, nodes, w); err != nil {
+				w.mu.Unlock()
+				break
+			}
+		} else if err = validatePlan(&candidatePlan, nodes, w); err != nil {
+			w.mu.Unlock()
+			break
+		}
+		proposals := slices.Clone(w.state.Proposals)
+		if len(proposals) >= 128 {
+			pruned := make([]accessProposal, 0, len(proposals))
+			for _, p := range proposals {
+				if p.Status == "pending" {
+					pruned = append(pruned, p)
+				}
+			}
+			proposals = pruned
+		}
+		if len(proposals) >= 128 {
+			err = errors.New("pending proposal limit reached")
+			w.mu.Unlock()
+			break
+		}
+		displayName := target.GivenName
+		if displayName == "" {
+			displayName = target.Name
+		}
+		comment := strings.TrimSpace(in.Comment)
+		if comment == "" {
+			comment = fmt.Sprintf("Approve device %s (#%s)", displayName, target.ID)
+		}
+		id := randomToken()
+		planDiffResult := diffPlans(w.state.Plan, candidatePlan)
+		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, candidatePlan)
+		sshProjected := w.sshAccessProjected(candidatePlan, nodes)
+		proposals = append(proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: candidatePlan, Comment: comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
+		audit := append(slices.Clone(w.state.Audit), workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: actor(s), Action: "proposed", Proposal: id, Revision: w.state.Revision})
+		if len(audit) > 512 {
+			audit = audit[len(audit)-512:]
+		}
+		candidate := w.state
+		candidate.Proposals = proposals
+		candidate.Audit = audit
+		err = w.store.write(candidate)
+		if err == nil {
+			w.state = candidate
+		}
+		w.mu.Unlock()
+		response["proposal_id"] = id
+		response["diff"] = planDiffResult
+		response["added_edges"] = addedEdges
+		response["removed_edges"] = removedEdges
+		response["ssh_access"] = sshProjected
 	case "/api/workflow/inventory-propose":
 		if w.inventoryAccess == nil {
 			err = errors.New("inventory access is not configured")
