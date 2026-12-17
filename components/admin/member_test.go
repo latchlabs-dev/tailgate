@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -381,6 +382,153 @@ func TestMemberReadProjectionLiveServicesAndTelemetry(t *testing.T) {
 	}
 	if d1.ID != "3" || d1.Name != "alice-iphone" || d1.Status != "waiting" || d1.Online || len(d1.IPs) != 1 || d1.IPs[0] != "100.64.0.51" || d1.OS != "iOS" || d1.OSVersion != "18.0" || d1.Version != "1.102.5" || d1.LastSeen == "" {
 		t.Fatalf("unexpected telemetry for device 3: %+v", d1)
+	}
+}
+
+func TestMemberDeviceReturnsQuarantinedWhenReceiptExpiredOrTagStripped(t *testing.T) {
+	f, _, _, admin, adminCSRF := memberFixture(t)
+	f.cookie, f.csrf = admin, adminCSRF
+	now := time.Now().UTC()
+	id := f.propose(t, fixturePlan())
+	if w := f.request("approve", map[string]string{"id": id}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+	f.a.workflow.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Initial onboarding",
+			Status:     "approved",
+			CreatedAt:  now.Format(time.RFC3339),
+			ReviewedAt: now.Format(time.RFC3339),
+			Reviewer:   "admin@example.com [admin-subject]",
+		},
+	}
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+
+	// 1. Receipt expired while Headscale node expiry is disabled (0001-01-01...).
+	f.nodes[0].Expiry = "0001-01-01T00:00:00Z"
+	receipt := f.a.workflow.state.Receipts["1"]
+	receipt.Expiry = now.Add(-time.Hour).Format(time.RFC3339)
+	f.a.workflow.state.Receipts["1"] = receipt
+
+	w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member (expired receipt): %d %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Devices []memberDevice `json:"devices"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Devices) != 1 || resp.Devices[0].Status != "quarantined" {
+		t.Fatalf("expected quarantined status for expired receipt, got %+v", resp.Devices)
+	}
+
+	// 2. Approval tag stripped (needing tag recovery) while Headscale key expiry is >30 days out.
+	receipt.Expiry = now.Add(90 * 24 * time.Hour).Format(time.RFC3339)
+	f.a.workflow.state.Receipts["1"] = receipt
+	f.nodes[0].Expiry = now.Add(90 * 24 * time.Hour).Format(time.RFC3339)
+	f.nodes[0].Tags = nil
+
+	w = call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member (stripped tag): %d %s", w.Code, w.Body.String())
+	}
+	resp.Devices = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Devices) != 1 || resp.Devices[0].Status != "quarantined" {
+		t.Fatalf("expected quarantined status for stripped tag, got %+v", resp.Devices)
+	}
+}
+
+func TestMemberDeviceUsesEffectiveReceiptExpiry(t *testing.T) {
+	f, _, _, admin, adminCSRF := memberFixture(t)
+	f.cookie, f.csrf = admin, adminCSRF
+	now := time.Now().UTC().Truncate(time.Second)
+	id := f.propose(t, fixturePlan())
+	if w := f.request("approve", map[string]string{"id": id}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+	f.a.workflow.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Initial onboarding",
+			Status:     "approved",
+			CreatedAt:  now.Format(time.RFC3339),
+			ReviewedAt: now.Format(time.RFC3339),
+			Reviewer:   "admin@example.com [admin-subject]",
+		},
+	}
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+
+	fetchExpiry := func(label string) string {
+		t.Helper()
+		w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("GET /api/member (%s): %d %s", label, w.Code, w.Body.String())
+		}
+		var resp struct {
+			Devices []memberDevice `json:"devices"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response (%s): %v", label, err)
+		}
+		if len(resp.Devices) != 1 {
+			t.Fatalf("expected 1 device (%s), got %+v", label, resp.Devices)
+		}
+		return resp.Devices[0].Expiry
+	}
+
+	// 1. Empty n.Expiry with receipt.Expiry 10 days from now -> returns receipt.Expiry.
+	tenDays := now.Add(10 * 24 * time.Hour).Format(time.RFC3339)
+	f.nodes[0].Expiry = ""
+	receipt := f.a.workflow.state.Receipts["1"]
+	receipt.Expiry = tenDays
+	receipt.ExpiryDisabled = false
+	f.a.workflow.state.Receipts["1"] = receipt
+
+	if got := fetchExpiry("empty node expiry"); got != tenDays {
+		t.Fatalf("expected receipt expiry %q when node expiry is empty, got %q", tenDays, got)
+	}
+
+	// 2. Zero n.Expiry (0001-01-01...) with receipt.Expiry 10 days from now -> returns receipt.Expiry.
+	f.nodes[0].Expiry = "0001-01-01T00:00:00Z"
+	if got := fetchExpiry("zero node expiry"); got != tenDays {
+		t.Fatalf("expected receipt expiry %q when node expiry is zero, got %q", tenDays, got)
+	}
+
+	// 3. Earlier n.Expiry (5 days) beats 10-day receipt.Expiry.
+	fiveDays := now.Add(5 * 24 * time.Hour).Format(time.RFC3339)
+	f.nodes[0].Expiry = fiveDays
+	if got := fetchExpiry("earlier node expiry"); got != fiveDays {
+		t.Fatalf("expected earlier node expiry %q, got %q", fiveDays, got)
+	}
+
+	// 4. Later n.Expiry (30 days) loses to earlier 10-day receipt.Expiry.
+	f.nodes[0].Expiry = now.Add(30 * 24 * time.Hour).Format(time.RFC3339)
+	if got := fetchExpiry("later node expiry"); got != tenDays {
+		t.Fatalf("expected earlier receipt expiry %q, got %q", tenDays, got)
+	}
+
+	// 5. receipt.ExpiryDisabled = true with empty n.Expiry -> returns "".
+	f.nodes[0].Expiry = ""
+	receipt.ExpiryDisabled = true
+	f.a.workflow.state.Receipts["1"] = receipt
+	if got := fetchExpiry("expiry disabled + empty node expiry"); got != "" {
+		t.Fatalf("expected empty expiry when receipt.ExpiryDisabled is true and node expiry is empty, got %q", got)
+	}
+
+	// 6. receipt.ExpiryDisabled = true with zero n.Expiry -> returns "".
+	f.nodes[0].Expiry = "0001-01-01T00:00:00Z"
+	if got := fetchExpiry("expiry disabled + zero node expiry"); got != "" {
+		t.Fatalf("expected empty expiry when receipt.ExpiryDisabled is true and node expiry is zero, got %q", got)
 	}
 }
 
@@ -901,4 +1049,963 @@ func TestMemberGoogleErrorPreservesMemberFlowAndRecoveryCopy(t *testing.T) {
 	rec := httptest.NewRecorder()
 	f.a.handler().ServeHTTP(rec, req)
 	assertMemberErrorRedirect(rec, "not-accepted")
+}
+
+func TestMemberServicesDeriveHostPrecedenceURLAndSSH(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	f.cookie, f.csrf = memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+
+	// Configure three destination nodes plus one ungranted secret node:
+	// Node 2: has DNS A record -> DNS record wins over MagicDNS and IP.
+	// Node 3: no DNS record, MagicDNS enabled -> <givenName>.<deviceDomain>.
+	// Node 4: offline node with IP only when MagicDNS disabled (tested below) or MagicDNS hostname.
+	// Node 5: ungranted node whose hostname and IP must never leak.
+	f.nodes[0].GivenName = "alice-macbook"
+	f.nodes[0].Online = true
+	f.nodes[1].GivenName = "app-node"
+	f.nodes[1].Online = true
+	node3 := approvalNode{
+		node: node{
+			ID:        "3",
+			Name:      "grafana",
+			GivenName: "grafana",
+			IPs:       []string{"100.64.0.3"},
+			Online:    true,
+			Expiry:    time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		},
+		MachineKey: "mkey:test-key-3",
+	}
+	node3.UserIdentity.user = user{ID: "2", Email: "bob@example.com", Provider: "oidc"}
+	node3.UserIdentity.ProviderID = "https://accounts.google.com/subject-2"
+	node4 := approvalNode{
+		node: node{
+			ID:        "4",
+			Name:      "bastion",
+			GivenName: "bastion",
+			IPs:       []string{"100.64.0.4"},
+			Online:    false,
+			Expiry:    time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		},
+		MachineKey: "mkey:test-key-4",
+	}
+	node4.UserIdentity.user = user{ID: "2", Email: "bob@example.com", Provider: "oidc"}
+	node4.UserIdentity.ProviderID = "https://accounts.google.com/subject-2"
+	secretNode := approvalNode{
+		node: node{
+			ID:        "5",
+			Name:      "ungranted-secret",
+			GivenName: "ungranted-secret",
+			IPs:       []string{"100.64.0.99"},
+			Online:    true,
+			Expiry:    time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		},
+		MachineKey: "mkey:test-key-5",
+	}
+	secretNode.UserIdentity.user = user{ID: "2", Email: "bob@example.com", Provider: "oidc"}
+	secretNode.UserIdentity.ProviderID = "https://accounts.google.com/subject-2"
+	f.nodes = append(f.nodes, node3, node4, secretNode)
+
+	extraRecords := credential(t, "extra-records.json", `[
+		{"name":"dashboard.apps.example.com.","type":"A","value":"100.64.0.2"},
+		{"name":"secret.apps.example.com","type":"A","value":"100.64.0.99"}
+	]`)
+	headscaleCfg, _ := json.Marshal(map[string]any{
+		"server_url": "https://hs.example.com",
+		"policy":     map[string]any{"mode": "database"},
+		"dns": map[string]any{
+			"magic_dns":          true,
+			"base_domain":        "mesh.example.com",
+			"extra_records_path": extraRecords,
+		},
+	})
+	f.a.o.configFile = credential(t, "headscale-dns.json", string(headscaleCfg))
+
+	plan := accessPlan{
+		Devices: []string{"1", "2", "3", "4", "5"},
+		Teams:   []accessTeam{{Name: "eng", Devices: []string{"1"}}},
+		Grants: []accessGrant{
+			{Team: "eng", Destinations: []string{"2"}, Ports: []string{"tcp:443", "tcp:8443", "tcp:80"}},
+			{Team: "eng", Destinations: []string{"3"}, Ports: []string{"tcp:3000"}},
+			{Team: "eng", Destinations: []string{"4"}, Ports: []string{"tcp:22"}},
+		},
+	}
+	propID := f.propose(t, plan)
+	if w := f.request("approve", map[string]string{"id": propID}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+
+	uid := permissionIdentity("accounts.google.com/subject-1")
+	f.a.workflow.state.Services = []serviceDefinition{
+		{Name: "Internal dashboard", Destination: "2", Port: "tcp:443"},
+		{Name: "Admin console", Destination: "2", Port: "tcp:8443"},
+		{Name: "Legacy HTTP", Destination: "2", Port: "tcp:80"},
+		{Name: "Grafana", Destination: "3", Port: "tcp:3000"},
+		{Name: "Production SSH", Destination: "4", Port: "tcp:22"},
+		{Name: "Secret DB", Destination: "5", Port: "tcp:5432"},
+	}
+	f.a.workflow.state.UserAccess = []userServiceAccess{
+		{Destination: "2", Port: "tcp:443", Users: []string{uid}},
+		{Destination: "2", Port: "tcp:8443", Users: []string{uid}},
+		{Destination: "2", Port: "tcp:80", Users: []string{uid}},
+		{Destination: "3", Port: "tcp:3000", Users: []string{uid}},
+		{Destination: "4", Port: "tcp:22", Users: []string{uid}},
+		{Destination: "5", Port: "tcp:5432", Users: []string{}},
+	}
+	f.a.workflow.sshAccess = []sshAccessPin{
+		{
+			Source:                 "1",
+			Destination:            "4",
+			SourceFingerprint:      nodeFingerprint(f.nodes[0]),
+			DestinationFingerprint: nodeFingerprint(node4),
+			User:                   "deploy",
+			Action:                 "check",
+			CheckPeriod:            "6h",
+		},
+	}
+
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+	w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member: %d %s", w.Code, w.Body.String())
+	}
+	raw := w.Body.String()
+	for _, forbidden := range []string{"destination_id", "ungranted-secret", "secret.apps.example.com", "100.64.0.99", "admin@example.com"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("member payload leaked forbidden data %q: %s", forbidden, raw)
+		}
+	}
+
+	var resp struct {
+		Approved bool            `json:"approved"`
+		Services []memberService `json:"services"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.Approved {
+		t.Fatalf("expected direct UserAccess grant to unlock member portal")
+	}
+	byName := map[string]memberService{}
+	for _, svc := range resp.Services {
+		byName[svc.Name] = svc
+	}
+	if len(byName) != 5 {
+		t.Fatalf("expected 5 granted services, got %+v", resp.Services)
+	}
+	if dash := byName["Internal dashboard"]; dash.Host != "dashboard.apps.example.com" || dash.IP != "100.64.0.2" || dash.URL != "https://dashboard.apps.example.com" || dash.Online == nil || !*dash.Online {
+		t.Fatalf("unexpected Internal dashboard service: %+v", dash)
+	}
+	if adminSvc := byName["Admin console"]; adminSvc.Host != "dashboard.apps.example.com" || adminSvc.URL != "https://dashboard.apps.example.com:8443" {
+		t.Fatalf("unexpected Admin console service: %+v", adminSvc)
+	}
+	if httpSvc := byName["Legacy HTTP"]; httpSvc.Host != "dashboard.apps.example.com" || httpSvc.URL != "http://dashboard.apps.example.com" {
+		t.Fatalf("unexpected Legacy HTTP service: %+v", httpSvc)
+	}
+	if graf := byName["Grafana"]; graf.Host != "grafana.mesh.example.com" || graf.IP != "100.64.0.3" || graf.URL != "" || graf.Online == nil || !*graf.Online {
+		t.Fatalf("unexpected Grafana service: %+v", graf)
+	}
+	if sshSvc := byName["Production SSH"]; sshSvc.Host != "bastion.mesh.example.com" || sshSvc.IP != "100.64.0.4" || sshSvc.URL != "" || sshSvc.Online == nil || *sshSvc.Online || sshSvc.SSH == nil || sshSvc.SSH.User != "deploy" || sshSvc.SSH.Command != "ssh deploy@bastion.mesh.example.com" || sshSvc.SSH.CheckPeriod != "6h" {
+		t.Fatalf("unexpected Production SSH service: %+v", sshSvc)
+	}
+
+	// Disable MagicDNS and clear DNS records -> host must fall back to primary IP.
+	noDNSCfg, _ := json.Marshal(map[string]any{
+		"server_url": "https://hs.example.com",
+		"policy":     map[string]any{"mode": "database"},
+		"dns":        map[string]any{"magic_dns": false},
+	})
+	f.a.o.configFile = credential(t, "headscale-nodns.json", string(noDNSCfg))
+	w = call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member without DNS: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response without DNS: %v", err)
+	}
+	byName = map[string]memberService{}
+	for _, svc := range resp.Services {
+		byName[svc.Name] = svc
+	}
+	if dash := byName["Internal dashboard"]; dash.Host != "100.64.0.2" || dash.URL != "https://100.64.0.2" {
+		t.Fatalf("expected IP fallback for Internal dashboard, got %+v", dash)
+	}
+	if sshSvc := byName["Production SSH"]; sshSvc.Host != "100.64.0.4" || sshSvc.SSH == nil || sshSvc.SSH.Command != "ssh deploy@100.64.0.4" {
+		t.Fatalf("expected IP fallback for Production SSH, got %+v", sshSvc)
+	}
+}
+
+func TestMemberPortalUnlocksForSSHIdentityRuleWithoutCompanyRequest(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	f.cookie, f.csrf = memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+	f.nodes[0].GivenName = "alice-laptop"
+	f.nodes[0].Online = true
+	f.nodes[1].GivenName = "bastion"
+	f.nodes[1].Online = true
+
+	headscaleCfg, _ := json.Marshal(map[string]any{
+		"server_url": "https://hs.example.com",
+		"policy":     map[string]any{"mode": "database"},
+		"dns": map[string]any{
+			"magic_dns":   true,
+			"base_domain": "mesh.example.com",
+		},
+	})
+	f.a.o.configFile = credential(t, "headscale-ssh-id.json", string(headscaleCfg))
+
+	propID := f.propose(t, accessPlan{Devices: []string{"2"}})
+	if w := f.request("approve", map[string]string{"id": propID}); w.Code != 200 {
+		t.Fatalf("approve destination: %d %s", w.Code, w.Body.String())
+	}
+
+	uid := permissionIdentity("accounts.google.com/subject-1")
+	f.a.workflow.state.Services = []serviceDefinition{
+		{Name: "Production SSH", Destination: "2", Port: "tcp:22"},
+	}
+	f.a.workflow.state.UserAccess = []userServiceAccess{
+		{Destination: "2", Port: "tcp:22", Users: []string{uid}},
+	}
+	f.a.workflow.sshIdentityAccess = []sshIdentityAccess{
+		{
+			Subject:                "subject-1",
+			Email:                  "alice@example.com",
+			Destination:            "2",
+			DestinationFingerprint: nodeFingerprint(f.nodes[1]),
+			User:                   "deploy",
+		},
+	}
+
+	// No companyRequest exists for Alice, yet SSH identity + tcp:22 unlocks /api/member.
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+	w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member for SSH-identity user: %d %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Approved         bool            `json:"approved"`
+		DevicesAvailable bool            `json:"devicesAvailable"`
+		Services         []memberService `json:"services"`
+		Devices          []memberDevice  `json:"devices"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.Approved || !resp.DevicesAvailable || len(resp.Devices) != 1 || len(resp.Services) != 1 {
+		t.Fatalf("expected unlocked portal with 1 device and 1 SSH service, got %+v", resp)
+	}
+	svc := resp.Services[0]
+	if svc.Name != "Production SSH" || svc.Port != "tcp:22" || svc.Host != "bastion.mesh.example.com" || svc.SSH == nil || svc.SSH.User != "deploy" || svc.SSH.Command != "ssh deploy@bastion.mesh.example.com" {
+		t.Fatalf("unexpected SSH identity service: %+v", svc)
+	}
+
+	// Unrelated member without companyRequest, UserAccess, or sshIdentityAccess remains unapproved.
+	charlie, _ := memberSession(t, f.a, "charlie@example.com", "charlie-subject", true)
+	w = call(f.a, "GET", "/api/member", "", charlie, "", "", "127.0.0.1:18100")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"approved":false`) {
+		t.Fatalf("expected charlie to remain unapproved: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestMemberServicesDegradeGracefullyWhenInventoryUnavailable(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	uid := permissionIdentity("accounts.google.com/subject-1")
+	f.a.workflow.state.Plan.Devices = []string{"2"}
+	f.a.workflow.state.Services = []serviceDefinition{
+		{Name: "Internal dashboard", Destination: "2", Port: "tcp:443"},
+	}
+	f.a.workflow.state.UserAccess = []userServiceAccess{
+		{Destination: "2", Port: "tcp:443", Users: []string{uid}},
+	}
+	// Point upstream to a closed/failing server so approvalInventory fails.
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "upstream down", http.StatusBadGateway)
+	}))
+	t.Cleanup(failing.Close)
+	f.a.o.upstream = failing.URL
+
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+	w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("expected 200 even when approvalInventory fails, got %d %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Approved         bool            `json:"approved"`
+		DevicesAvailable bool            `json:"devicesAvailable"`
+		Services         []memberService `json:"services"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.Approved || resp.DevicesAvailable || len(resp.Services) != 1 {
+		t.Fatalf("unexpected fallback response: %+v", resp)
+	}
+	svc := resp.Services[0]
+	if svc.Name != "Internal dashboard" || svc.Port != "tcp:443" || svc.Host != "" || svc.IP != "" || svc.URL != "" || svc.Online != nil || svc.SSH != nil {
+		t.Fatalf("expected degraded service with name and port only, got %+v", svc)
+	}
+}
+
+func TestMemberSSHIdentityPreconditionsGatePortalApproval(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	f.cookie, f.csrf = memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+	f.nodes[1].GivenName = "bastion"
+	f.nodes[1].Online = true
+
+	propID := f.propose(t, accessPlan{Devices: []string{"2"}})
+	if w := f.request("approve", map[string]string{"id": propID}); w.Code != 200 {
+		t.Fatalf("approve destination: %d %s", w.Code, w.Body.String())
+	}
+
+	wf := f.a.workflow
+	uid := permissionIdentity("accounts.google.com/subject-1")
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+
+	getApproved := func() (bool, []memberService) {
+		t.Helper()
+		w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("GET /api/member: %d %s", w.Code, w.Body.String())
+		}
+		var resp struct {
+			Approved bool            `json:"approved"`
+			Services []memberService `json:"services"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return resp.Approved, resp.Services
+	}
+
+	wf.sshIdentityAccess = []sshIdentityAccess{
+		{
+			Subject:                "subject-1",
+			Email:                  "alice@example.com",
+			Destination:            "2",
+			DestinationFingerprint: nodeFingerprint(f.nodes[1]),
+			User:                   "deploy",
+		},
+	}
+	wf.state.Services = []serviceDefinition{
+		{Name: "Production SSH", Destination: "2", Port: "tcp:22"},
+	}
+
+	// 1. Dormant sshIdentityAccess rule without tcp:22 UserAccess grant must NOT unlock /start.
+	wf.state.UserAccess = nil
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when sshIdentityAccess rule has no saved tcp:22 UserAccess grant")
+	}
+
+	// 2. Grant tcp:22 UserAccess -> now unlocks /start.
+	wf.state.UserAccess = []userServiceAccess{
+		{Destination: "2", Port: "tcp:22", Users: []string{uid}},
+	}
+	if approved, svcs := getApproved(); !approved || len(svcs) != 1 || svcs[0].SSH == nil {
+		t.Fatalf("expected approved=true with SSH command, got approved=%v svcs=%+v", approved, svcs)
+	}
+
+	// 3. Privileged tcp:22 service must NOT unlock /start or project SSH via sshIdentityAccess.
+	wf.state.Services[0].Privileged = true
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when tcp:22 service is marked privileged")
+	}
+	wf.mu.RLock()
+	if wf.hasSSHIdentityRuleLocked("subject-1", "alice@example.com", uid) {
+		wf.mu.RUnlock()
+		t.Fatal("hasSSHIdentityRuleLocked returned true for privileged tcp:22 service")
+	}
+	if ssh := wf.resolveMemberSSHLocked("subject-1", "alice@example.com", "2", "100.64.0.2", map[string]bool{"2": true}, nil, nil); ssh != nil {
+		wf.mu.RUnlock()
+		t.Fatalf("resolveMemberSSHLocked returned %+v for privileged tcp:22 service", ssh)
+	}
+	wf.mu.RUnlock()
+	wf.state.Services[0].Privileged = false
+
+	// 4. Quarantined destination must NOT unlock /start.
+	wf.state.Quarantined = map[string]quarantinedDevice{
+		"2": {Reason: "key expired", Since: time.Now().UTC().Format(time.RFC3339)},
+	}
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when destination is quarantined")
+	}
+	wf.state.Quarantined = nil
+
+	// 5. Destination removed from Plan.Devices must NOT unlock /start.
+	savedDevices := append([]string{}, wf.state.Plan.Devices...)
+	wf.state.Plan.Devices = nil
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when destination is not in Plan.Devices")
+	}
+	wf.state.Plan.Devices = savedDevices
+
+	// 6. Expired destination receipt fails hasSSHIdentityRuleLocked and omits SSH command.
+	savedReceipt := wf.state.Receipts["2"]
+	expiredReceipt := savedReceipt
+	expiredReceipt.Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	wf.state.Receipts["2"] = expiredReceipt
+	wf.mu.RLock()
+	if wf.hasSSHIdentityRuleLocked("subject-1", "alice@example.com", uid) {
+		wf.mu.RUnlock()
+		t.Fatal("hasSSHIdentityRuleLocked returned true for expired destination receipt")
+	}
+	wf.mu.RUnlock()
+	if _, svcs := getApproved(); len(svcs) != 1 || svcs[0].SSH != nil {
+		t.Fatalf("expected SSH to be omitted when destination receipt expired, got %+v", svcs)
+	}
+	wf.state.Receipts["2"] = savedReceipt
+
+	// 7. Revoked company request must NOT be treated as approved even with a dormant sshIdentityAccess rule.
+	wf.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Need access",
+			Status:     "revoked",
+			CreatedAt:  time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339),
+			ReviewedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	if approved, _ := getApproved(); approved {
+		t.Fatal("expected approved=false when user's company request is revoked")
+	}
+}
+
+func TestMemberServicesOmitDetailsForUnapprovedQuarantinedAndExcludedDevices(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	f.cookie, f.csrf = memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+
+	f.nodes[0].GivenName = "alice-laptop"
+	f.nodes[0].Online = true
+	f.nodes[1].GivenName = "quarantined-app"
+	f.nodes[1].Online = true
+
+	node3 := approvalNode{
+		node: node{
+			ID:        "3",
+			Name:      "removed-app",
+			GivenName: "removed-app",
+			IPs:       []string{"100.64.0.3"},
+			Online:    true,
+			Expiry:    time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		},
+		MachineKey: "mkey:test-key-3",
+	}
+	node3.UserIdentity.user = user{ID: "2", Email: "bob@example.com", Provider: "oidc"}
+	node3.UserIdentity.ProviderID = "https://accounts.google.com/subject-2"
+
+	node4 := approvalNode{
+		node: node{
+			ID:        "4",
+			Name:      "bastion",
+			GivenName: "bastion",
+			IPs:       []string{"100.64.0.4"},
+			Online:    true,
+			Expiry:    time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339),
+		},
+		MachineKey: "mkey:test-key-4",
+	}
+	node4.UserIdentity.user = user{ID: "2", Email: "bob@example.com", Provider: "oidc"}
+	node4.UserIdentity.ProviderID = "https://accounts.google.com/subject-2"
+	f.nodes = append(f.nodes, node3, node4)
+
+	headscaleCfg, _ := json.Marshal(map[string]any{
+		"server_url": "https://hs.example.com",
+		"policy":     map[string]any{"mode": "database"},
+		"dns": map[string]any{
+			"magic_dns":   true,
+			"base_domain": "mesh.example.com",
+		},
+	})
+	f.a.o.configFile = credential(t, "headscale-quarantine.json", string(headscaleCfg))
+
+	// Approve devices 1, 2, and 4 (device 3 is intentionally NOT in Plan.Devices).
+	plan := accessPlan{
+		Devices: []string{"1", "2", "4"},
+		Teams:   []accessTeam{{Name: "eng", Devices: []string{"1"}}},
+		Grants: []accessGrant{
+			{Team: "eng", Destinations: []string{"2"}, Ports: []string{"tcp:443"}},
+			{Team: "eng", Destinations: []string{"4"}, Ports: []string{"tcp:22"}},
+		},
+	}
+	propID := f.propose(t, plan)
+	if w := f.request("approve", map[string]string{"id": propID}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+
+	wf := f.a.workflow
+	uid := permissionIdentity("accounts.google.com/subject-1")
+	wf.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Engineering access",
+			Status:     "approved",
+			CreatedAt:  time.Now().Add(-2 * time.Hour).UTC().Format(time.RFC3339),
+			ReviewedAt: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	wf.state.Services = []serviceDefinition{
+		{Name: "Quarantined App", Destination: "2", Port: "tcp:443"},
+		{Name: "Removed App", Destination: "3", Port: "tcp:80"},
+		{Name: "Production SSH", Destination: "4", Port: "tcp:22"},
+	}
+	wf.state.UserAccess = []userServiceAccess{
+		{Destination: "2", Port: "tcp:443", Users: []string{uid}},
+		{Destination: "3", Port: "tcp:80", Users: []string{uid}},
+		{Destination: "4", Port: "tcp:22", Users: []string{uid}},
+	}
+	wf.sshAccess = []sshAccessPin{
+		{
+			Source:                 "1",
+			Destination:            "4",
+			SourceFingerprint:      nodeFingerprint(f.nodes[0]),
+			DestinationFingerprint: nodeFingerprint(node4),
+			User:                   "deploy",
+		},
+	}
+	// Quarantine destination 2.
+	wf.state.Quarantined = map[string]quarantinedDevice{
+		"2": {Reason: "tag drift", Since: time.Now().UTC().Format(time.RFC3339)},
+	}
+
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+	fetch := func() (string, []memberService, []memberDevice) {
+		t.Helper()
+		w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("GET /api/member: %d %s", w.Code, w.Body.String())
+		}
+		var resp struct {
+			Approved bool            `json:"approved"`
+			Services []memberService `json:"services"`
+			Devices  []memberDevice  `json:"devices"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if !resp.Approved {
+			t.Fatal("expected approved=true")
+		}
+		return w.Body.String(), resp.Services, resp.Devices
+	}
+
+	raw, svcs, _ := fetch()
+	for _, forbidden := range []string{"quarantined-app", "100.64.0.2", "removed-app", "100.64.0.3"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("member payload leaked quarantined/unapproved destination detail %q: %s", forbidden, raw)
+		}
+	}
+	byName := map[string]memberService{}
+	for _, svc := range svcs {
+		byName[svc.Name] = svc
+	}
+	if q := byName["Quarantined App"]; q.Host != "" || q.IP != "" || q.URL != "" || q.Online != nil || q.SSH != nil {
+		t.Fatalf("expected quarantined destination to omit host/ip/url/online/ssh, got %+v", q)
+	}
+	if rm := byName["Removed App"]; rm.Host != "" || rm.IP != "" || rm.URL != "" || rm.Online != nil || rm.SSH != nil {
+		t.Fatalf("expected unapproved destination to omit host/ip/url/online/ssh, got %+v", rm)
+	}
+	if sshSvc := byName["Production SSH"]; sshSvc.Host != "bastion.mesh.example.com" || sshSvc.SSH == nil || sshSvc.SSH.Command != "ssh deploy@bastion.mesh.example.com" {
+		t.Fatalf("expected active SSH service to project command, got %+v", sshSvc)
+	}
+
+	// Marking source device 1 as shared (excludesUserGrants) must suppress the sshAccess pin projection.
+	r1 := wf.state.Receipts["1"]
+	r1.DeviceClass = "shared"
+	wf.state.Receipts["1"] = r1
+	_, svcs, _ = fetch()
+	for _, svc := range svcs {
+		if svc.Name == "Production SSH" && svc.SSH != nil {
+			t.Fatalf("expected shared/excluded source device to suppress sshAccess command, got %+v", svc.SSH)
+		}
+	}
+	r1.DeviceClass = ""
+	wf.state.Receipts["1"] = r1
+
+	// Quarantining source device 1 must also suppress the sshAccess pin projection and report status="quarantined".
+	f.nodes[0].Expiry = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	r1.Expiry = f.nodes[0].Expiry
+	wf.state.Receipts["1"] = r1
+	wf.state.Quarantined["1"] = quarantinedDevice{Reason: "expired", Since: time.Now().UTC().Format(time.RFC3339)}
+	_, svcs, devs := fetch()
+	for _, svc := range svcs {
+		if svc.Name == "Production SSH" && svc.SSH != nil {
+			t.Fatalf("expected quarantined source device to suppress sshAccess command, got %+v", svc.SSH)
+		}
+	}
+	foundQuarantinedDev := false
+	for _, d := range devs {
+		if d.ID == "1" && d.Status == "quarantined" {
+			foundQuarantinedDev = true
+		}
+	}
+	if !foundQuarantinedDev {
+		t.Fatalf("expected device 1 to report status=quarantined, got %+v", devs)
+	}
+}
+
+func TestValidServiceHostAndMultiVhostResolution(t *testing.T) {
+	for _, valid := range []string{
+		"100.64.0.2",
+		"fd7a:115c:a1e0::1",
+		"grafana.example.internal",
+		"app-01.prod.internal",
+		"localhost",
+	} {
+		if !validServiceHost(valid) {
+			t.Fatalf("expected valid host %q", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"-leading.example.com",
+		"trailing-.example.com",
+		"evil$(id).example.com",
+		"evil`id`.example.com",
+		"host;rm",
+		"host|cat",
+		"host&id",
+		"host'quote",
+		`host"quote`,
+		"host name",
+		"host/path",
+		"fe80::1%eth0",
+	} {
+		if validServiceHost(invalid) {
+			t.Fatalf("expected invalid host %q to be rejected", invalid)
+		}
+	}
+
+	dst := approvalNode{
+		node: node{
+			ID:        "2",
+			Name:      "reverse-proxy",
+			GivenName: "reverse-proxy",
+			IPs:       []string{"100.64.0.10", "fd7a:115c:a1e0::10"},
+		},
+	}
+
+	// Single hostname across both A and AAAA records resolves unambiguously.
+	sameHostCfg := settings{
+		MagicDNS:     true,
+		DeviceDomain: "tailnet.internal",
+		Records: []record{
+			{Name: "grafana.example.internal", Type: "A", Value: "100.64.0.10"},
+			{Name: "grafana.example.internal", Type: "AAAA", Value: "fd7a:115c:a1e0::10"},
+		},
+	}
+	if host, _ := resolveServiceHost(dst, sameHostCfg, true); host != "grafana.example.internal" {
+		t.Fatalf("expected single A+AAAA hostname, got %q", host)
+	}
+
+	// Multiple distinct hostnames sharing the same IP are ambiguous -> fall back to MagicDNS.
+	multiVhostCfg := settings{
+		MagicDNS:     true,
+		DeviceDomain: "tailnet.internal",
+		Records: []record{
+			{Name: "app1.example.internal", Type: "A", Value: "100.64.0.10"},
+			{Name: "app2.example.internal", Type: "A", Value: "100.64.0.10"},
+		},
+	}
+	if host, _ := resolveServiceHost(dst, multiVhostCfg, true); host != "reverse-proxy.tailnet.internal" {
+		t.Fatalf("expected multi-vhost node to fall back to MagicDNS, got %q", host)
+	}
+
+	// Without MagicDNS, multi-vhost falls back to node IP.
+	multiVhostCfg.MagicDNS = false
+	if host, _ := resolveServiceHost(dst, multiVhostCfg, true); host != "100.64.0.10" {
+		t.Fatalf("expected multi-vhost node without MagicDNS to fall back to IP, got %q", host)
+	}
+
+	// Shell-metacharacter DNS record is ignored, allowing valid sibling record to win.
+	maliciousRecordCfg := settings{
+		MagicDNS:     true,
+		DeviceDomain: "tailnet.internal",
+		Records: []record{
+			{Name: "$(id).example.internal", Type: "A", Value: "100.64.0.10"},
+			{Name: "clean.example.internal", Type: "A", Value: "100.64.0.10"},
+		},
+	}
+	if host, _ := resolveServiceHost(dst, maliciousRecordCfg, true); host != "clean.example.internal" {
+		t.Fatalf("expected malicious DNS record to be ignored in favor of clean.example.internal, got %q", host)
+	}
+}
+
+func TestUserRoleProjectionFromGoogleAdminsAndDemo(t *testing.T) {
+	demo := demoData()
+	if len(demo.Users) < 2 || demo.Users[0].Role != "admin" || demo.Users[1].Role != "member" {
+		t.Fatalf("unexpected demo user roles: %+v", demo.Users)
+	}
+	f, _, _, admin, _ := memberFixture(t)
+	f.a.workflow.state.Requests = []companyRequest{
+		approvedCompanyRequest("admin@example.com", "admin-subject", nil),
+		approvedCompanyRequest("alice@example.com", "alice-subject", nil),
+	}
+	w := call(f.a, http.MethodGet, "/api/snapshot", "", admin, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("snapshot: %d %s", w.Code, w.Body.String())
+	}
+	var snap snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if snap.Workflow == nil {
+		t.Fatal("missing workflow in snapshot")
+	}
+	roles := map[string]string{}
+	for _, u := range snap.Workflow.Users {
+		roles[u.Email] = u.Role
+	}
+	if roles["admin@example.com"] != "admin" || roles["alice@example.com"] != "member" {
+		t.Fatalf("unexpected workflow user roles: %+v", roles)
+	}
+}
+
+func TestCompanyInviteLifecycleAndSubjectBoundRedemption(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.workflow.state.Services = []serviceDefinition{
+		{Name: "Satellite", Destination: "2", Port: "tcp:8443"},
+		{Name: "RootSSH", Destination: "2", Port: "tcp:22", Privileged: true},
+	}
+
+	// Token-auth mode (a.google == nil) rejects invite creation with 403.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"maya@example.com"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("invite allowed without Google auth: %d %s", w.Code, w.Body.String())
+	}
+
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	admin, adminCSRF := memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+	member, memberCSRF := memberSession(t, f.a, "alice@example.com", "alice-subject", true)
+
+	// Member cannot invite or cancel.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"maya@example.com"}`, member, memberCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("member invited user: %d", w.Code)
+	}
+	// Non-company domain rejected.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"outsider@other.invalid"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 400 {
+		t.Fatalf("non-company domain accepted: %d %s", w.Code, w.Body.String())
+	}
+	// Privileged service rejected.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"maya@example.com","auto_access":{"service":"RootSSH","destination_id":"2","port":"tcp:22"}}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("privileged service accepted for invite: %d", w.Code)
+	}
+
+	// Valid invite with catalog service succeeds.
+	w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"Maya@Example.COM","note":"Welcome aboard","auto_access":{"service":"Satellite","destination_id":"2","port":"tcp:8443"}}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("invite create: %d %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID        string `json:"id"`
+		Email     string `json:"email"`
+		ExpiresAt string `json:"expires_at"`
+		StartURL  string `json:"start_url"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode invite response: %v", err)
+	}
+	if created.Email != "maya@example.com" || !strings.HasSuffix(created.StartURL, "/start") || created.ID == "" {
+		t.Fatalf("unexpected invite response: %+v", created)
+	}
+
+	// Duplicate active invite rejected.
+	if dup := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"maya@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); dup.Code != 409 {
+		t.Fatalf("duplicate invite accepted: %d", dup.Code)
+	}
+
+	// Unredeemed invite appears in workflow view as invited, but never auto-admits by email alone.
+	view, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundInvited := false
+	for _, u := range view.Users {
+		if u.Email == "maya@example.com" && u.Status == "invited" && u.InviteID == created.ID && len(u.Services) == 1 {
+			foundInvited = true
+		}
+	}
+	if !foundInvited {
+		t.Fatalf("invited user not projected in workflow view: %+v", view.Users)
+	}
+	f.nodes = append(f.nodes, enrolledCompanyNode("3", "maya@example.com", "maya-subject"))
+	runAutomaticAdmission(t, f)
+	if len(f.a.workflow.state.Plan.Devices) != 2 {
+		t.Fatalf("unredeemed invite admitted device by email alone: %+v", f.a.workflow.state.Plan.Devices)
+	}
+
+	// Cancel invite works and records audit event.
+	if cancel := call(f.a, http.MethodPost, "/api/requests/invite/cancel", `{"id":"`+created.ID+`"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); cancel.Code != 200 {
+		t.Fatalf("cancel invite: %d %s", cancel.Code, cancel.Body.String())
+	}
+	if len(f.a.workflow.state.Invites) != 0 {
+		t.Fatalf("cancelled invite remained: %+v", f.a.workflow.state.Invites)
+	}
+
+	// Expired invite is excluded and cannot be redeemed.
+	expiredAt := time.Now().UTC().Add(-time.Hour)
+	f.a.workflow.state.Invites = []companyInvite{{
+		ID:        randomToken(),
+		Email:     "maya@example.com",
+		InvitedBy: "admin@example.com",
+		CreatedAt: expiredAt.Add(-inviteTTL).Format(time.RFC3339),
+		ExpiresAt: expiredAt.Format(time.RFC3339),
+	}}
+	if redeemed, err := f.a.redeemCompanyInvite("maya@example.com", "maya-subject"); redeemed || err != nil {
+		t.Fatalf("expired invite was redeemed or errored: redeemed=%v err=%v", redeemed, err)
+	}
+
+	// Re-invite and redeem through verified Google sign-in at /start.
+	gf := newGoogleFixture(t)
+	gf.a.workflow = f.a.workflow
+	gf.a.google.memberDomains = map[string]bool{"example.com": true}
+	gf.mode = "unapproved-email"
+	w = call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"mallory@example.com","auto_access":{"service":"Satellite","destination_id":"2","port":"tcp:8443"}}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("re-invite: %d %s", w.Code, w.Body.String())
+	}
+	startResp := call(gf.a, "GET", "/auth/google/member/start", "", "", "", "", "admin.example.com")
+	u, _ := url.Parse(startResp.Header().Get("Location"))
+	flow := gf.a.google.flows[u.Query().Get("state")]
+	gf.nonce, gf.verifier = flow.nonce, flow.verifier
+	c := startResp.Result().Cookies()[0]
+	cb := gf.callback(u.Query().Get("state"), c.Name+"="+c.Value)
+	if cb.Code != 303 || cb.Header().Get("Location") != "/start" {
+		t.Fatalf("member google callback: %d %s", cb.Code, cb.Header().Get("Location"))
+	}
+	if len(f.a.workflow.state.Invites) != 0 {
+		t.Fatalf("redeemed invite was not removed: %+v", f.a.workflow.state.Invites)
+	}
+	var redeemed *companyRequest
+	for i := range f.a.workflow.state.Requests {
+		if f.a.workflow.state.Requests[i].Email == "mallory@example.com" && f.a.workflow.state.Requests[i].Status == "approved" {
+			redeemed = &f.a.workflow.state.Requests[i]
+		}
+	}
+	if redeemed == nil || redeemed.Subject == "" || redeemed.AutoAccess == nil || redeemed.AutoAccess.Service != "Satellite" {
+		t.Fatalf("invite was not converted into subject-bound approved request: %+v", f.a.workflow.state.Requests)
+	}
+	lastAudit := f.a.workflow.state.Audit[len(f.a.workflow.state.Audit)-1]
+	if lastAudit.Action != "company-invite-redeemed" {
+		t.Fatalf("expected company-invite-redeemed audit, got %+v", lastAudit)
+	}
+
+	// Only a device with the redeemed Google subject is auto-admitted; an impostor subject with the same email is rejected.
+	f.nodes = append(f.nodes,
+		enrolledCompanyNode("4", "mallory@example.com", redeemed.Subject),
+		enrolledCompanyNode("5", "mallory@example.com", "impostor-subject"),
+	)
+	runAutomaticAdmission(t, f)
+	if !strings.Contains(strings.Join(f.a.workflow.state.Plan.Devices, ","), "4") || strings.Contains(strings.Join(f.a.workflow.state.Plan.Devices, ","), "5") {
+		t.Fatalf("subject pinning violated after invite redemption: %+v", f.a.workflow.state.Plan.Devices)
+	}
+}
+
+func TestCompanyInviteRejectsPendingRevokedAndRequestCap(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	admin, adminCSRF := memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+
+	pendingReq := approvedCompanyRequest("pending@example.com", "pending-subject", nil)
+	pendingReq.Status = "pending"
+	pendingReq.ReviewedAt = ""
+	pendingReq.Reviewer = ""
+	revokedReq := approvedCompanyRequest("revoked@example.com", "revoked-subject", nil)
+	revokedReq.Status = "revoked"
+	f.a.workflow.state.Requests = []companyRequest{pendingReq, revokedReq}
+
+	// Reject inviting an email with an existing pending request.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"pending@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("invite allowed for pending request: %d %s", w.Code, w.Body.String())
+	}
+	// Reject inviting an email with an existing revoked request (must use Re-approve).
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"revoked@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("invite allowed for revoked request: %d %s", w.Code, w.Body.String())
+	}
+
+	// Create an invite while under the 512-request cap, then fill Requests to 512.
+	w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"capped@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("invite before cap: %d %s", w.Code, w.Body.String())
+	}
+	for len(f.a.workflow.state.Requests) < 512 {
+		n := len(f.a.workflow.state.Requests)
+		f.a.workflow.state.Requests = append(f.a.workflow.state.Requests, approvedCompanyRequest(fmt.Sprintf("user%d@example.com", n), fmt.Sprintf("sub-%d", n), nil))
+	}
+
+	// Creating a new invite at the 512-request cap must fail with 429.
+	if capped := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"another@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); capped.Code != 429 {
+		t.Fatalf("invite allowed at 512-request cap: %d %s", capped.Code, capped.Body.String())
+	}
+
+	// Redeeming the existing invite via GET /api/member at the 512-request cap must surface a 429 error and record an audit entry.
+	memberCookie, _ := memberSession(t, f.a, "capped@example.com", "capped-subject", true)
+	resp := call(f.a, http.MethodGet, "/api/member", "", memberCookie, "", "", "127.0.0.1:18100")
+	if resp.Code != 429 || !strings.Contains(resp.Body.String(), "request limit") {
+		t.Fatalf("expected 429 user-visible error on invite redemption at 512-request cap, got %d %s", resp.Code, resp.Body.String())
+	}
+	if len(f.a.workflow.state.Invites) != 1 {
+		t.Fatalf("invite should remain unconsumed when redemption fails at cap: %+v", f.a.workflow.state.Invites)
+	}
+	lastAudit := f.a.workflow.state.Audit[len(f.a.workflow.state.Audit)-1]
+	if lastAudit.Action != "company-invite-redemption-failed" {
+		t.Fatalf("expected company-invite-redemption-failed audit entry, got %+v", lastAudit)
+	}
+}
+
+func TestCompanyInviteRejectedWhileWorkflowPending(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	admin, adminCSRF := memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+
+	// Create an active invite before marking a policy transaction pending.
+	created := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"pending-check@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if created.Code != 201 {
+		t.Fatalf("create invite before pending: %d %s", created.Code, created.Body.String())
+	}
+	var createdBody struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &createdBody); err != nil || createdBody.ID == "" {
+		t.Fatalf("decode created invite: %v %s", err, created.Body.String())
+	}
+
+	// Simulate an in-flight Headscale policy transaction.
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Pending = "prop-in-flight"
+	f.a.workflow.mu.Unlock()
+
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"other@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 for inviteUser while Pending is set, got %d %s", w.Code, w.Body.String())
+	}
+	if w := call(f.a, http.MethodPost, "/api/requests/invite/cancel", fmt.Sprintf(`{"id":%q}`, createdBody.ID), admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 for cancelInvite while Pending is set, got %d %s", w.Code, w.Body.String())
+	}
+	redeemed, err := f.a.redeemCompanyInvite("pending-check@example.com", "pending-check-sub")
+	if err != nil || redeemed {
+		t.Fatalf("expected redeemCompanyInvite to defer (false, nil) while Pending is set, got (%v, %v)", redeemed, err)
+	}
+	if len(f.a.workflow.state.Invites) != 1 {
+		t.Fatalf("invite should remain intact while Pending is set: %+v", f.a.workflow.state.Invites)
+	}
+
+	// Once the in-flight transition finishes, redemption succeeds cleanly on retry.
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Pending = ""
+	f.a.workflow.mu.Unlock()
+
+	redeemed, err = f.a.redeemCompanyInvite("pending-check@example.com", "pending-check-sub")
+	if err != nil || !redeemed {
+		t.Fatalf("expected redeemCompanyInvite to succeed after Pending clears, got (%v, %v)", redeemed, err)
+	}
+	if len(f.a.workflow.state.Invites) != 0 {
+		t.Fatalf("expected invite to be consumed after Pending clears, got %+v", f.a.workflow.state.Invites)
+	}
 }

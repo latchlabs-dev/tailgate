@@ -605,4 +605,103 @@ func TestAuditCollectsMemberAuditEvents(t *testing.T) {
 	}
 }
 
+func TestRouteAuditPersistsInWorkflowLedgerWithoutDeviceAuditFile(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.o.writes = true
+	f.a.o.accessWrites = true
+	f.a.workflow.state.Plan.Devices = []string{"1"}
+	f.nodes[0].AvailableRoutes = []string{"10.20.0.0/16", "10.30.0.0/16"}
+	f.nodes[0].Routes = []string{"10.20.0.0/16"}
+	// Ensure no --device-audit-file is configured (matches default workflow deployment).
+	if f.a.deviceAudit.store != nil {
+		t.Fatalf("expected in-memory deviceAudit in default fixture")
+	}
 
+	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["10.30.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("route update failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Verify persisted durably in approvals.json and surfaced once under category=device.
+	var persisted workflowState
+	raw, err := os.ReadFile(f.ledgerPath)
+	if err != nil || json.Unmarshal(raw, &persisted) != nil {
+		t.Fatalf("failed reading workflow ledger: %v", err)
+	}
+	if len(persisted.Audit) != 1 || persisted.Audit[0].Action != "device-routes-updated" || !strings.Contains(persisted.Audit[0].Detail, "+10.30.0.0/16, -10.20.0.0/16") {
+		t.Fatalf("expected durable route audit in workflow ledger, got %+v", persisted.Audit)
+	}
+	w := call(f.a, "GET", "/api/audit?category=device&action=device-routes-updated", "", f.cookie, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/audit failed: %d %s", w.Code, w.Body.String())
+	}
+	var resp auditResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Total != 1 || len(resp.Events) != 1 || resp.Events[0].Category != "device" || resp.Events[0].DeviceID != "1" {
+		t.Fatalf("expected 1 non-duplicated device route event, got %+v", resp)
+	}
+}
+
+func TestDeviceKeyExpiryAuditEvents(t *testing.T) {
+	u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			_, _ = io.WriteString(w, `{"node":{"id":"9","givenName":"exit-london"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer u.Close()
+
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(dir, "device-audit.json")
+	opts := options{
+		listen:          "127.0.0.1:18100",
+		origin:          "http://127.0.0.1:18100",
+		upstream:        u.URL,
+		keyFile:         credential(t, "api", testKey),
+		loginFile:       credential(t, "login", testLogin),
+		deviceAuditFile: auditPath,
+		writes:          true,
+	}
+	a, err := newApp(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie, csrf := authorized(t, a)
+	if w := call(a, "POST", "/api/machines/9/expiry", `{"mode":"disable","confirmation":"exit-london"}`, cookie, csrf, a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("disable expiry failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "POST", "/api/machines/9/expiry", `{"mode":"enable","confirmation":"exit-london"}`, cookie, csrf, a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("enable expiry failed: %d %s", w.Code, w.Body.String())
+	}
+	a.deviceAudit.close()
+
+	restarted, err := newApp(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.deviceAudit.close()
+	cookie2, _ := authorized(t, restarted)
+
+	w := call(restarted, "GET", "/api/audit?category=device", "", cookie2, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/audit failed: %d %s", w.Code, w.Body.String())
+	}
+	var resp auditResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Total != 2 || len(resp.Events) != 2 {
+		t.Fatalf("expected 2 device expiry events, got %d", resp.Total)
+	}
+	if resp.Events[0].Action != "device-expiry-enabled" || resp.Events[0].Details != "Enabled key expiry for exit-london (#9)" {
+		t.Fatalf("unexpected enabled event: %+v", resp.Events[0])
+	}
+	if resp.Events[1].Action != "device-expiry-disabled" || resp.Events[1].Details != "Disabled key expiry for exit-london (#9)" {
+		t.Fatalf("unexpected disabled event: %+v", resp.Events[1])
+	}
+}

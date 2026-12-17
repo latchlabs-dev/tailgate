@@ -253,6 +253,10 @@ func formatDeviceDetails(e deviceAudit) string {
 		return fmt.Sprintf("%s renamed to %s (#%s)", name, e.NewName, e.DeviceID)
 	case "device-expired":
 		return fmt.Sprintf("Expired key for %s (#%s)", name, e.DeviceID)
+	case "device-expiry-disabled":
+		return fmt.Sprintf("Disabled key expiry for %s (#%s)", name, e.DeviceID)
+	case "device-expiry-enabled":
+		return fmt.Sprintf("Enabled key expiry for %s (#%s)", name, e.DeviceID)
 	case "device-deleted":
 		return fmt.Sprintf("Deleted %s (#%s)", name, e.DeviceID)
 	case "device-routes-updated":
@@ -312,17 +316,28 @@ func (a *app) collectAuditEvents() []auditEvent {
 		a.workflow.mu.RUnlock()
 		for i, e := range wfAudit {
 			seq++
+			category := "access"
+			details := formatWorkflowDetails(e)
+			deviceID := ""
+			if e.Action == "device-routes-updated" {
+				category = "device"
+				deviceID = e.Proposal
+				if e.Detail != "" {
+					details = e.Detail
+				}
+			}
 			items = append(items, sortableAuditEvent{
 				event: auditEvent{
 					ID:       fmt.Sprintf("access-%d-%d", e.Revision, i),
 					At:       e.At,
-					Category: "access",
+					Category: category,
 					Action:   e.Action,
 					Actor:    e.Actor,
 					Target:   e.Proposal,
-					Details:  formatWorkflowDetails(e),
+					Details:  details,
 					Revision: e.Revision,
 					Proposal: e.Proposal,
+					DeviceID: deviceID,
 				},
 				ts:  parseAuditTime(e.At),
 				seq: seq,

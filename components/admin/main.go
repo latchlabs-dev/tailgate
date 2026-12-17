@@ -57,6 +57,7 @@ type user struct {
 	Name        string `json:"name"`
 	DisplayName string `json:"displayName"`
 	Email       string `json:"email"`
+	Role        string `json:"role,omitempty"`
 	Provider    string `json:"provider"`
 	CreatedAt   string `json:"createdAt"`
 }
@@ -434,6 +435,14 @@ func (a *app) handler() http.Handler {
 				a.reviewRequest(w, r, s)
 				return
 			}
+			if r.URL.Path == "/api/requests/invite" {
+				a.inviteUser(w, r, s)
+				return
+			}
+			if r.URL.Path == "/api/requests/invite/cancel" {
+				a.cancelInvite(w, r, s)
+				return
+			}
 			if r.URL.Path == "/api/snapshot" && r.Method == "GET" {
 				a.getSnapshot(w, r)
 				return
@@ -686,6 +695,55 @@ func (a *app) config() (settings, string, bool) {
 	}
 	return s, policy, true
 }
+func snapshotETag(s snapshot) string {
+	s.UpdatedAt = ""
+	b, err := json.Marshal(s)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return fmt.Sprintf(`"%x"`, sum)
+}
+
+func stripWeakETag(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if strings.HasPrefix(tag, "W/") {
+		return strings.TrimSpace(tag[2:])
+	}
+	return tag
+}
+
+func etagMatches(values []string, etag string) bool {
+	if etag == "" {
+		return false
+	}
+	target := stripWeakETag(etag)
+	for _, header := range values {
+		for _, part := range strings.Split(header, ",") {
+			candidate := strings.TrimSpace(part)
+			if candidate == "" {
+				continue
+			}
+			if candidate == "*" || stripWeakETag(candidate) == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func respondSnapshot(w http.ResponseWriter, r *http.Request, data snapshot) {
+	etag := snapshotETag(data)
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+		if etagMatches(r.Header.Values("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	respond(w, 200, data)
+}
+
 func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	if a.o.demo {
 		a.mu.Lock()
@@ -693,7 +751,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		data := a.demo
 		data.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		data.Bridge = a.bridgeSnapshot()
-		respond(w, 200, data)
+		respondSnapshot(w, r, data)
 		return
 	}
 	s, p, ok := a.config()
@@ -737,21 +795,20 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	var (
-		policyErr     error
-		policyFetched bool
-	)
+	var policyPrefetch *prefetchedPolicy
 	if s.PolicyMode == "database" {
-		policyFetched = true
+		policyPrefetch = &prefetchedPolicy{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			var v struct {
 				Policy string `json:"policy"`
 			}
-			policyErr = a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v)
-			if policyErr == nil {
+			if err := a.upstreamContext(ctx, "GET", "/api/v1/policy", nil, &v); err == nil {
 				p = v.Policy
+				policyPrefetch.raw = v.Policy
+			} else {
+				policyPrefetch.err = err
 			}
 		}()
 	}
@@ -770,7 +827,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	var workflowData *workflowView
 	if a.workflow != nil {
 		var err error
-		workflowData, err = a.workflowSnapshotFromNodesWithPolicy(r.Context(), approvalNodes, p, policyErr, policyFetched)
+		workflowData, err = a.workflowSnapshotFromNodes(r.Context(), approvalNodes, policyPrefetch)
 		if err != nil {
 			fail(w, 502, err.Error())
 			return
@@ -791,12 +848,45 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	if users.Users == nil {
 		users.Users = []user{}
 	}
-	respond(w, 200, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
+	for i := range users.Users {
+		users.Users[i].Role = a.userRole(users.Users[i].Email)
+	}
+	respondSnapshot(w, r, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
 }
 
 var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 var publicSiteDomain = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
 var namePattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func validateKeyExpiryChange(currentExpiry, mode string) string {
+	if expiredAt(currentExpiry) {
+		return "Cannot change key expiry for an expired device; re-authenticate or re-enroll the device instead"
+	}
+	if mode == "enable" && currentExpiry != "" && !strings.HasPrefix(currentExpiry, "0001-") {
+		return "Key expiry is already enabled; re-authenticate the device instead of extending its expiry"
+	}
+	return ""
+}
+
+func (w *workflow) keyExpiryChangeAllowed(id, mode string) (string, int) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.state.Blocked != "" || w.state.WritesPaused {
+		return "Access changes are temporarily paused while an administrator reconciles the workflow", 409
+	}
+	if mode == "enable" {
+		_, isWorkload := w.workloads[id]
+		if !isWorkload {
+			if r, ok := w.state.Receipts[id]; ok && r.Workload {
+				isWorkload = true
+			}
+		}
+		if isWorkload {
+			return "Cannot enable key expiry for a pinned workload; workload lifetime is governed by workflow.json pins", 409
+		}
+	}
+	return "", 0
+}
 
 func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	if !a.o.demo && !a.o.writes {
@@ -813,13 +903,18 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 		a.machineRoutes(w, r, s, id)
 		return
 	}
-	if action != "rename" && action != "expire" && action != "delete" {
+	if action != "rename" && action != "expire" && action != "expiry" && action != "delete" {
 		fail(w, 404, "Unknown action")
+		return
+	}
+	if !a.o.demo && a.workflow != nil && action == "expiry" && !a.o.accessWrites {
+		fail(w, 403, "Access changes are disabled")
 		return
 	}
 	var in struct {
 		Name         string `json:"name"`
 		Confirmation string `json:"confirmation"`
+		Mode         string `json:"mode"`
 	}
 	if !body(w, r, &in) {
 		return
@@ -827,6 +922,16 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	if action == "rename" && !namePattern.MatchString(in.Name) {
 		fail(w, 400, "Use a lowercase device name with letters, numbers and hyphens (up to 63 characters)")
 		return
+	}
+	if action == "expiry" && in.Mode != "disable" && in.Mode != "enable" {
+		fail(w, 400, "Use mode \"disable\" or \"enable\"")
+		return
+	}
+	if !a.o.demo && a.workflow != nil && action == "expiry" {
+		if msg, code := a.workflow.keyExpiryChangeAllowed(id, in.Mode); msg != "" {
+			fail(w, code, msg)
+			return
+		}
 	}
 	var n node
 	var prevName string
@@ -860,6 +965,17 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 		case "expire":
 			a.demo.Nodes[index].Online = false
 			a.demo.Nodes[index].Expiry = time.Now().UTC().Format(time.RFC3339)
+		case "expiry":
+			if msg := validateKeyExpiryChange(n.Expiry, in.Mode); msg != "" {
+				a.mu.Unlock()
+				fail(w, 409, msg)
+				return
+			}
+			if in.Mode == "disable" {
+				a.demo.Nodes[index].Expiry = ""
+			} else {
+				a.demo.Nodes[index].Expiry = time.Now().UTC().Add(humanReceiptTTL).Format(time.RFC3339)
+			}
 		case "delete":
 			a.demo.Nodes = append(a.demo.Nodes[:index], a.demo.Nodes[index+1:]...)
 		}
@@ -882,9 +998,15 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 			fail(w, 409, "Device name confirmation does not match")
 			return
 		}
+		if action == "expiry" {
+			if msg := validateKeyExpiryChange(n.Expiry, in.Mode); msg != "" {
+				fail(w, 409, msg)
+				return
+			}
+		}
 		// Confirm the current device name before withdrawing access. Grants must
 		// be removed and read back before any managed expiry or deletion.
-		if a.workflow != nil && action != "rename" {
+		if a.workflow != nil && (action == "expire" || action == "delete") {
 			if !a.o.accessWrites {
 				fail(w, 403, "Access changes are disabled")
 				return
@@ -901,6 +1023,13 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 			path += "/rename/" + url.PathEscape(in.Name)
 		case "expire":
 			path += "/expire"
+		case "expiry":
+			if in.Mode == "disable" {
+				path += "/expire?disableExpiry=true"
+			} else {
+				expiry := time.Now().UTC().Add(humanReceiptTTL).Format(time.RFC3339)
+				path += "/expire?expiry=" + url.QueryEscape(expiry)
+			}
 		case "delete":
 			method = "DELETE"
 		}
@@ -915,6 +1044,13 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 		"expire": "device-expired",
 		"delete": "device-deleted",
 	}[action]
+	if action == "expiry" {
+		if in.Mode == "disable" {
+			auditAction = "device-expiry-disabled"
+		} else {
+			auditAction = "device-expiry-enabled"
+		}
+	}
 	entry := deviceAudit{
 		At:       time.Now().UTC().Format(time.RFC3339),
 		Actor:    actorLabel,
@@ -1311,16 +1447,46 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 		AddedRoutes:   added,
 		RemovedRoutes: removed,
 	}
-	if err := a.deviceAudit.record(entry); err != nil {
+	if a.workflow != nil && !a.o.demo && (a.deviceAudit == nil || a.deviceAudit.store == nil) {
+		// Preserve durable persistence across restarts when workflow mode runs
+		// without a dedicated --device-audit-file.
+		a.workflow.mu.Lock()
+		prevAudit := append([]workflowAudit{}, a.workflow.state.Audit...)
+		a.workflow.state.Audit = append(a.workflow.state.Audit, workflowAudit{
+			At:       entry.At,
+			Actor:    actorLabel,
+			Action:   "device-routes-updated",
+			Proposal: id,
+			Revision: a.workflow.state.Revision,
+			Detail:   formatDeviceDetails(entry),
+		})
+		if len(a.workflow.state.Audit) > 512 {
+			a.workflow.state.Audit = a.workflow.state.Audit[len(a.workflow.state.Audit)-512:]
+		}
+		if a.workflow.store != nil {
+			if err := a.workflow.store.write(a.workflow.state); err != nil {
+				a.workflow.state.Audit = prevAudit
+				log.Printf("device_audit_error action=routes id=%s actor=%q err=%v", id, actorLabel, err)
+			}
+		}
+		a.workflow.mu.Unlock()
+	} else if err := a.deviceAudit.record(entry); err != nil {
 		log.Printf("device_audit_error action=routes id=%s actor=%q err=%v", id, actorLabel, err)
 	}
 	log.Printf("device_action action=routes id=%s routes=%d result=success demo=%t", id, len(clean), a.o.demo)
 	respond(w, 200, map[string]bool{"ok": true})
 }
+func (a *app) userRole(email string) string {
+	if a == nil || a.google == nil {
+		return "member"
+	}
+	return roleForEmail(a.google.admins, email)
+}
+
 func demoData() snapshot {
 	now := time.Now().UTC()
-	alice := user{ID: "1", Name: "alice", DisplayName: "Alice Chen", Email: "alice@example.com", Provider: "oidc", CreatedAt: now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)}
-	bob := user{ID: "2", Name: "bob", DisplayName: "Bob Rivera", Email: "bob@example.com", Provider: "oidc", CreatedAt: alice.CreatedAt}
+	alice := user{ID: "1", Name: "alice", DisplayName: "Alice Chen", Email: "alice@example.com", Role: "admin", Provider: "oidc", CreatedAt: now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)}
+	bob := user{ID: "2", Name: "bob", DisplayName: "Bob Rivera", Email: "bob@example.com", Role: "member", Provider: "oidc", CreatedAt: alice.CreatedAt}
 	nodes := []node{
 		{ID: "1", GivenName: "alice-macbook", Name: "Alice’s MacBook", IPs: []string{"100.64.0.2"}, User: alice, Online: true, OS: "macOS", Version: "1.102.5"},
 		{ID: "2", GivenName: "build-01", Name: "build-01", IPs: []string{"100.64.0.10"}, User: alice, Online: true, OS: "Linux", Version: "1.102.5", Tags: []string{"tag:build"}, Routes: []string{}, AvailableRoutes: []string{"0.0.0.0/0", "::/0", "10.40.0.0/16"}},
@@ -1332,7 +1498,14 @@ func demoData() snapshot {
 	for i := range nodes {
 		nodes[i].CreatedAt = alice.CreatedAt
 		if len(nodes[i].Tags) == 0 {
-			nodes[i].Expiry = now.Add(60 * 24 * time.Hour).Format(time.RFC3339)
+			switch nodes[i].ID {
+			case "1":
+				nodes[i].Expiry = now.Add(14 * 24 * time.Hour).Format(time.RFC3339)
+			case "3":
+				nodes[i].Expiry = now.Add(6 * 24 * time.Hour).Format(time.RFC3339)
+			default:
+				nodes[i].Expiry = now.Add(60 * 24 * time.Hour).Format(time.RFC3339)
+			}
 		}
 	}
 	return snapshot{Demo: true, Writes: true, ConfigAvailable: true, Nodes: nodes, Users: []user{alice, bob}, Policy: "{\n  \"grants\": []\n}\n", Settings: settings{ControlURL: "https://control.example.com", DeviceDomain: "mesh.example.com", MagicDNS: true, PolicyMode: "file", OwnRelaysOnly: true, Records: []record{{Name: "dashboard.apps.example.com", Type: "A", Value: "100.64.0.10"}}}}
