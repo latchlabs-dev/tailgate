@@ -589,7 +589,14 @@ func (a *app) proposeTaxonomyChanges(ctx context.Context, rawChanges []taxonomyC
 	}
 
 	id := randomToken()
-	addedEdges, removedEdges := diffPlanEdges(w.state.Plan, nextPlan)
+	dynPol := w.activeDynamicPolicy()
+	beforeDyn := w.compileDynamicPolicy(w.effectiveBaselinePlan(), w.state.Receipts, dynPol)
+	afterEffective := copyPlan(nextPlan)
+	for qid := range w.state.Quarantined {
+		afterEffective = withoutDevice(afterEffective, qid)
+	}
+	afterDyn := sim.compileDynamicPolicy(afterEffective, nextReceipts, dynPol)
+	addedEdges, removedEdges := diffAllEdges(w.state.Plan, beforeDyn.Edges, nextPlan, afterDyn.Edges)
 	projectedSSH := sim.sshAccessProjected(nextPlan, nodes)
 	taxDiffs := w.taxonomyProposalDiffs(resolved)
 

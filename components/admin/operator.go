@@ -31,6 +31,7 @@ type operatorRequest struct {
 	DeviceClass            *operatorDeviceClass `json:"device_class,omitempty"`
 	TaxonomyChanges        []taxonomyChange     `json:"taxonomy_changes,omitempty"`
 	PrivilegedOnly         bool                 `json:"privileged_only,omitempty"`
+	DynamicPolicy          *dynamicPolicy       `json:"dynamic_policy,omitempty"`
 	Actor                  string               `json:"actor"`
 	Revision               uint64               `json:"revision"`
 	Inventory              string               `json:"inventory"`
@@ -103,7 +104,7 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
 	if request.Transfer != nil {
-		if request.DeviceClass != nil || len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
+		if request.DeviceClass != nil || len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly || request.DynamicPolicy != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
 			return nil, errors.New("review shared login transfer separately")
 		}
 		result, err := a.transferShared(ctx, *request.Transfer, request.Revision, request.Inventory, request.Actor, apply)
@@ -115,6 +116,71 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if request.DynamicPolicy != nil {
+		if len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly || request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
+			return nil, errors.New("dynamic policy changes must be reviewed separately")
+		}
+		w.mu.RLock()
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			w.mu.RUnlock()
+			return nil, errors.New("restore workflow before changing dynamic policy")
+		}
+		if w.state.WritesPaused || w.state.Degraded != "" {
+			w.mu.RUnlock()
+			return nil, errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+		}
+		normalized := normalizeDynamicPolicy(*request.DynamicPolicy)
+		if err = w.validateDynamicPolicyContext(normalized, nodes, false); err != nil {
+			w.mu.RUnlock()
+			return nil, err
+		}
+		current := normalizeDynamicPolicy(w.activeDynamicPolicy())
+		if digest(current) == digest(normalized) {
+			w.mu.RUnlock()
+			return nil, errors.New("no dynamic policy changes detected")
+		}
+		revision := w.state.Revision
+		blocked := w.state.Blocked
+		effective := w.effectiveBaselinePlan()
+		beforeDyn := w.compileDynamicPolicy(effective, w.state.Receipts, current)
+		afterDyn := w.compileDynamicPolicy(effective, w.state.Receipts, normalized)
+		addedEdges, removedEdges := diffAllEdges(w.state.Plan, beforeDyn.Edges, w.state.Plan, afterDyn.Edges)
+		dynDiff := diffDynamicPolicies(current, normalized)
+		w.mu.RUnlock()
+		inventory := inventoryDigest(nodes)
+		if !apply {
+			return map[string]any{
+				"revision":      revision,
+				"inventory":     inventory,
+				"dynamic_diff":  dynDiff,
+				"added_edges":   addedEdges,
+				"removed_edges": removedEdges,
+				"blocked":       blocked,
+				"apply":         false,
+			}, nil
+		}
+		if request.Revision != revision || request.Inventory != inventory {
+			return nil, errors.New("operator request inventory or revision changed; review again")
+		}
+		res, err := a.proposeDynamicPolicy(ctx, &normalized, request.Revision, request.Inventory, request.Comment, request.Actor)
+		if err != nil {
+			return nil, err
+		}
+		if err := a.applyProposal(ctx, res.ProposalID, request.Actor); err != nil {
+			return nil, err
+		}
+		w.mu.RLock()
+		finalRevision := w.state.Revision
+		finalPolicy := cloneDynamicPolicy(w.activeDynamicPolicy())
+		w.mu.RUnlock()
+		return map[string]any{
+			"revision":       finalRevision,
+			"proposal":       res.ProposalID,
+			"status":         "approved",
+			"dynamic_diff":   res.DynamicDiff,
+			"dynamic_policy": finalPolicy,
+		}, nil
 	}
 	if len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly {
 		if len(request.TaxonomyChanges) == 0 {

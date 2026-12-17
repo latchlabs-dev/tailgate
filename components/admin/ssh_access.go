@@ -613,20 +613,37 @@ func (w *workflow) compileAccess(plan accessPlan) (string, error) {
 }
 
 func (w *workflow) compileAccessWithSSH(plan accessPlan, devicePins []sshAccessPin, identityRules []sshIdentityAccess) (string, error) {
-	return w.compileAccessWithSSHAndServices(plan, devicePins, identityRules, w.state.Services)
+	return w.compileAccessWithDynamicAndServices(plan, devicePins, identityRules, nil, w.state.Services)
 }
 
 func (w *workflow) compileAccessWithSSHAndServices(plan accessPlan, devicePins []sshAccessPin, identityRules []sshIdentityAccess, services []serviceDefinition) (string, error) {
+	return w.compileAccessWithDynamicAndServices(plan, devicePins, identityRules, nil, services)
+}
+
+func (w *workflow) compileAccessWithDynamic(plan accessPlan, devicePins []sshAccessPin, identityRules []sshIdentityAccess, dynOverride *dynamicPolicy) (string, error) {
+	return w.compileAccessWithDynamicAndServices(plan, devicePins, identityRules, dynOverride, w.state.Services)
+}
+
+func (w *workflow) compileAccessWithDynamicAndServices(plan accessPlan, devicePins []sshAccessPin, identityRules []sshIdentityAccess, dynOverride *dynamicPolicy, services []serviceDefinition) (string, error) {
 	raw, err := compileAccess(plan, w.state.Receipts)
-	pins := w.sshPinsForWithServices(plan, w.state.Receipts, devicePins, identityRules, services)
-	if err != nil || (len(pins) == 0 && len(w.state.InventoryGrants) == 0) {
+	if err != nil {
 		return raw, err
+	}
+	pins := w.sshPinsForWithServices(plan, w.state.Receipts, devicePins, identityRules, services)
+	dynPol := w.activeDynamicPolicy()
+	if dynOverride != nil {
+		dynPol = *dynOverride
+	}
+	dynGrants := w.compileDynamicPolicy(plan, w.state.Receipts, dynPol).Grants
+	if len(pins) == 0 && len(w.state.InventoryGrants) == 0 && len(dynGrants) == 0 {
+		return raw, nil
 	}
 	var policy compiledPolicy
 	if err = json.Unmarshal([]byte(raw), &policy); err != nil {
 		return "", err
 	}
 	policy.Grants = append(policy.Grants, w.activeInventoryGrants(plan)...)
+	policy.Grants = append(policy.Grants, dynGrants...)
 	for i, s := range sshAccessStatusFor(plan, w.state.Receipts, pins) {
 		if !s.Active {
 			continue

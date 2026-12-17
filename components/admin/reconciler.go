@@ -130,7 +130,8 @@ func (w *workflow) compileDesiredPolicy(effective accessPlan, invGrants []compil
 	}
 	pins := w.sshPins(effective, w.state.Receipts)
 	activeInv := w.activeInventoryGrantsFor(effective, invGrants, invExpires, guardOK, now)
-	if len(pins) == 0 && len(activeInv) == 0 {
+	dynGrants := w.compileDynamicPolicy(effective, w.state.Receipts, w.activeDynamicPolicy()).Grants
+	if len(pins) == 0 && len(activeInv) == 0 && len(dynGrants) == 0 {
 		return raw, nil
 	}
 	var policy compiledPolicy
@@ -138,6 +139,7 @@ func (w *workflow) compileDesiredPolicy(effective accessPlan, invGrants []compil
 		return "", err
 	}
 	policy.Grants = append(policy.Grants, activeInv...)
+	policy.Grants = append(policy.Grants, dynGrants...)
 	for i, s := range sshAccessStatusFor(effective, w.state.Receipts, pins) {
 		if !s.Active {
 			continue
@@ -398,7 +400,8 @@ func (a *app) convergePolicy(ctx context.Context, nodes []approvalNode, restoreF
 		invLastErr = invSnapErr
 	}
 	desiredPolicy, compileErr := w.compileDesiredPolicy(effectivePlan, nextInv.grants, nextInv.expires, guardOK, now)
-	bootstrapEmpty := w.state.PolicyHash == "" && !planHasAccess(effectivePlan) && len(nextInv.grants) == 0 && len(w.state.Receipts) == 0
+	dynActive := w.compileDynamicPolicy(effectivePlan, w.state.Receipts, w.activeDynamicPolicy())
+	bootstrapEmpty := w.state.PolicyHash == "" && !planHasAccess(effectivePlan) && len(nextInv.grants) == 0 && len(dynActive.Grants) == 0 && len(w.state.Receipts) == 0
 	prevInvGrantsDigest := digest(w.state.InventoryGrants)
 	prevInvOriginsDigest := digest(w.state.InventoryOrigins)
 	qChanged := !quarantineEqual(w.state.Quarantined, nextQuarantined)

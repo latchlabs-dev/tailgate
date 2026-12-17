@@ -6701,3 +6701,110 @@ test("Ledger taxonomy badges, env/project filters, drift indicator, and classifi
   assert.match(accessText, /Separate privileged review/);
   assert.match(accessText, /Privileged access: Standard → Authorized/);
 });
+
+test("Dynamic groups & rules UI supports group: filter, tab switching, my-devices preset, port profiles, and proposal diff", async () => {
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      revision: 20,
+      inventory: "inv-digest-20",
+      users: [{ id: "a".repeat(64), email: "alice@example.com", name: "Alice", status: "approved", device_ids: ["1"] }],
+      devices: [
+        { id: "1", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true, device_class: "personal" },
+        { id: "2", name: "mashreq-uat-1", email: "", approved: true, eligible: true, device_class: "workload", dynamic_groups: ["mashreq-uat-servers"] },
+      ],
+      dynamic_policy: {
+        identity_groups: [{ name: "new-stack-dev", description: "Devs", user_ids: ["a".repeat(64)] }],
+        dynamic_groups: [{
+          name: "mashreq-uat-servers",
+          description: "Mashreq UAT in DE",
+          match: { asset_types: ["server"], countries: ["germany"], environments: ["uat"], projects: ["mashreq"] },
+        }],
+        port_profiles: [{ name: "mashreq-uat", description: "App ports", ports: ["tcp:8443", "tcp:19267-19269"] }],
+        rules: [{
+          id: "dev-to-uat",
+          kind: "app",
+          name: "Devs to Mashreq UAT",
+          source: { kind: "identity_group", name: "new-stack-dev" },
+          destination: { kind: "dynamic_group", name: "mashreq-uat-servers" },
+          port_profiles: ["mashreq-uat"],
+          enabled: true,
+        }],
+      },
+      identity_group_members: [{ name: "new-stack-dev", user_ids: ["a".repeat(64)], device_ids: ["1"] }],
+      dynamic_group_members: [{ name: "mashreq-uat-servers", device_ids: ["2"], excluded_count: 1 }],
+      dynamic_rule_matches: [{ rule_id: "dev-to-uat", compiled_grants: 1, source_devices: 1, destination_devices: 1 }],
+      proposals: [{
+        id: "prop-dyn-1",
+        revision: 20,
+        status: "pending",
+        actor: "admin@example.com",
+        created_at: "2026-12-17T11:00:00Z",
+        comment: "Add my-devices rule",
+        dynamic_policy: { identity_groups: [], dynamic_groups: [], port_profiles: [], rules: [] },
+        plan: { device_ids: ["1", "2"], teams: [], grants: [] },
+      }],
+      proposal_dynamic_diffs: {
+        "prop-dyn-1": { added_rules: ["my-devices"], added_port_profiles: ["web-apps"] },
+      },
+      proposal_diffs: {},
+      proposal_edges: { "prop-dyn-1": { added_edges: [], removed_edges: [] } },
+      proposal_ssh_access: {},
+    },
+    nodes: [
+      { id: "1", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+      { id: "2", givenName: "mashreq-uat-1", name: "mashreq-uat-1", ipAddresses: ["100.64.0.20"], user: { id: "2", name: "srv", email: "" }, online: true },
+    ],
+  };
+
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+  const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
+  search.value = "group:mashreq-uat-servers";
+  await search.dispatch("input");
+  const rows = () => h.element("main").querySelectorAll("tbody tr");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent), ["mashreq-uat-1"]);
+
+  // Open device drawer and verify Dynamic groups row.
+  await rows()[0].querySelector(".device-link").dispatch("click");
+  assert.match(h.element("drawer").textContent, /Dynamic groups/);
+  assert.match(h.element("drawer").textContent, /mashreq-uat-servers/);
+  h.element("drawer").close();
+
+  // Switch to #access and inspect Dynamic groups & rules card + proposal diff.
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
+  const mainText = h.element("main").textContent;
+  assert.match(mainText, /Dynamic groups & rules/);
+  assert.match(mainText, /Devs to Mashreq UAT/);
+  assert.match(mainText, /Dynamic groups & rules changes/);
+  assert.match(mainText, /Added dynamic rules: my-devices/);
+
+  // Switch tabs to Dynamic groups and Port profiles.
+  const tabById = (id) => h.element("main").querySelectorAll("button[role='tab']").find((b) => b.dataset.tab === id);
+  await tabById("groups").dispatch("click");
+  assert.match(h.element("main").textContent, /1 matching/);
+  assert.match(h.element("main").textContent, /Country = Germany/);
+  await tabById("profiles").dispatch("click");
+  assert.match(h.element("main").textContent, /all-non-ssh/);
+  assert.match(h.element("main").textContent, /tcp:19267-19269/);
+
+  // Enable my-devices via one-click preset and verify dynamic-propose payload.
+  const enableMyBtn = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Enable my-devices");
+  assert.ok(enableMyBtn, "expected Enable my-devices button");
+  await enableMyBtn.dispatch("click");
+  const confirmMyBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose my-devices rule");
+  await confirmMyBtn.dispatch("click");
+  const req = h.take("/api/workflow/dynamic-propose");
+  const body = JSON.parse(req.options.body);
+  const myRule = body.dynamic_policy.rules.find((r) => r.id === "my-devices");
+  assert.ok(myRule, "expected my-devices rule in proposed dynamic_policy");
+  assert.equal(myRule.source.kind, "builtin_my_devices");
+  assert.deepEqual(myRule.port_profiles, ["all-non-ssh"]);
+  req.reply({ ok: true, proposal_id: "p-my" });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await settle();
+});

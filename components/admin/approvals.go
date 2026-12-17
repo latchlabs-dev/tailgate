@@ -87,6 +87,7 @@ type accessProposal struct {
 	SSHIdentityAccess *[]sshIdentityAccess   `json:"ssh_identity_access,omitempty"`
 	TaxonomyChanges   []taxonomyChange       `json:"taxonomy_changes,omitempty"`
 	PrivilegedOnly    bool                   `json:"privileged_only,omitempty"`
+	DynamicPolicy     *dynamicPolicy         `json:"dynamic_policy,omitempty"`
 	ID                string                 `json:"id"`
 	Revision          uint64                 `json:"revision"`
 	Inventory         string                 `json:"inventory"`
@@ -115,6 +116,10 @@ type workflowState struct {
 	Services               []serviceDefinition          `json:"services,omitempty"`
 	SSHAccess              []sshAccessPin               `json:"ssh_access,omitempty"`
 	SSHIdentityAccess      []sshIdentityAccess          `json:"ssh_identity_access,omitempty"`
+	IdentityGroups         []identityGroup              `json:"identity_groups,omitempty"`
+	DynamicGroups          []dynamicGroup               `json:"dynamic_groups,omitempty"`
+	PortProfiles           []portProfile                `json:"port_profiles,omitempty"`
+	DynamicRules           []dynamicAccessRule          `json:"dynamic_rules,omitempty"`
 	Version                int                          `json:"version"`
 	Revision               uint64                       `json:"revision"`
 	Plan                   accessPlan                   `json:"plan"`
@@ -166,6 +171,7 @@ type pendingDevice struct {
 	PrivilegedApproved   bool             `json:"privileged_approved,omitempty"`
 	CanEditTaxonomy      bool             `json:"can_edit_taxonomy,omitempty"`
 	CanSetPrivileged     bool             `json:"can_set_privileged,omitempty"`
+	DynamicGroups        []string         `json:"dynamic_groups,omitempty"`
 	ID                   string           `json:"id"`
 	Name                 string           `json:"name"`
 	Email                string           `json:"email"`
@@ -215,10 +221,15 @@ type workflowView struct {
 	// would activate, so reviewers see host-account access before approving.
 	SSHAccess     []sshAccessStatus            `json:"ssh_access"`
 	SSHRules      []sshRuleView                `json:"ssh_rules,omitempty"`
-	ProposalSSH      map[string][]sshAccessStatus   `json:"proposal_ssh_access"`
-	ProposalEdges    map[string]planEdgeDiff        `json:"proposal_edges,omitempty"`
-	ProposalDiffs    map[string]planDiff            `json:"proposal_diffs,omitempty"`
-	ProposalTaxonomy map[string][]taxonomyDiffEntry `json:"proposal_taxonomy,omitempty"`
+	ProposalSSH          map[string][]sshAccessStatus   `json:"proposal_ssh_access"`
+	ProposalEdges        map[string]planEdgeDiff        `json:"proposal_edges,omitempty"`
+	ProposalDiffs        map[string]planDiff            `json:"proposal_diffs,omitempty"`
+	ProposalTaxonomy     map[string][]taxonomyDiffEntry `json:"proposal_taxonomy,omitempty"`
+	DynamicPolicy        dynamicPolicy                  `json:"dynamic_policy"`
+	IdentityGroupMembers []identityGroupMembershipView  `json:"identity_group_members,omitempty"`
+	DynamicGroupMembers  []dynamicGroupMembershipView   `json:"dynamic_group_members,omitempty"`
+	DynamicRuleMatches   []dynamicRuleMatchView         `json:"dynamic_rule_matches,omitempty"`
+	ProposalDynamicDiffs map[string]dynamicPolicyDiff   `json:"proposal_dynamic_diffs,omitempty"`
 }
 
 type teamDiff struct {
@@ -442,6 +453,16 @@ func loadWorkflow(path string) (*workflow, error) {
 			w.store.close()
 			return nil, err
 		}
+		if prop.DynamicPolicy != nil {
+			if err := prop.DynamicPolicy.validateStructure(); err != nil {
+				w.store.close()
+				return nil, err
+			}
+		}
+	}
+	if err := w.activeDynamicPolicy().validateStructure(); err != nil {
+		w.store.close()
+		return nil, err
 	}
 	if w.state.PolicyHash != "" && !sha256Hex.MatchString(w.state.PolicyHash) {
 		w.store.close()
@@ -1216,7 +1237,15 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	v.SSHAccess = w.sshAccessUnder(effectivePlan)
 	v.SSHRules = w.sshRuleViews(effectivePlan, w.state.Receipts)
 	activeInvGrants := w.activeInventoryGrantsFor(effectivePlan, w.state.InventoryGrants, w.state.InventoryExpires, guardOK, now)
-	grantCounts := activeGrantCounts(effectivePlan, activeInvGrants, v.SSHAccess, w.state.Receipts)
+	dynPolicy := w.activeDynamicPolicy()
+	v.DynamicPolicy = cloneDynamicPolicy(dynPolicy)
+	var deviceDynGroups map[string][]string
+	v.IdentityGroupMembers, v.DynamicGroupMembers, v.DynamicRuleMatches, deviceDynGroups = w.buildDynamicViews(effectivePlan)
+	activeDyn := w.compileDynamicPolicy(effectivePlan, w.state.Receipts, dynPolicy)
+	combinedExtraGrants := make([]compiledGrant, 0, len(activeInvGrants)+len(activeDyn.Grants))
+	combinedExtraGrants = append(combinedExtraGrants, activeInvGrants...)
+	combinedExtraGrants = append(combinedExtraGrants, activeDyn.Grants...)
+	grantCounts := activeGrantCounts(effectivePlan, combinedExtraGrants, v.SSHAccess, w.state.Receipts)
 	dupHostnames := duplicateHostnamesByNode(nodes)
 	for _, n := range nodes {
 		ok, reason := w.eligible(n)
@@ -1244,6 +1273,9 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			pd.CanSetDeviceClass = ok && receipt.TransferApproval == "" && !receipt.Workload && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
 			pd.CanEditTaxonomy = ok && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
 			pd.CanSetPrivileged = ok && !receipt.Workload && !receipt.excludesUserGrants() && receipt.Taxonomy != nil && receipt.Taxonomy.AssetType == "personal-device" && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
+			if groups := deviceDynGroups[n.ID]; len(groups) > 0 {
+				pd.DynamicGroups = groups
+			}
 		}
 		q, isQ := w.state.Quarantined[n.ID]
 		if isQ {
@@ -1274,6 +1306,7 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	v.ProposalEdges = map[string]planEdgeDiff{}
 	v.ProposalDiffs = map[string]planDiff{}
 	v.ProposalTaxonomy = map[string][]taxonomyDiffEntry{}
+	v.ProposalDynamicDiffs = map[string]dynamicPolicyDiff{}
 	for _, p := range w.state.Proposals {
 		if p.Status == "pending" {
 			pServices := w.state.Services
@@ -1281,16 +1314,28 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 				pServices = p.Services
 			}
 			sshProjW := w
+			evalReceipts := w.state.Receipts
 			if len(p.TaxonomyChanges) > 0 {
 				v.ProposalTaxonomy[p.ID] = w.taxonomyProposalDiffs(p.TaxonomyChanges)
 				if _, nextReceipts, simErr := w.simulateTaxonomyChanges(p.TaxonomyChanges, p.Plan, nodes, "", ""); simErr == nil {
 					sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess, inventoryAccess: w.inventoryAccess, guardHeartbeat: w.guardHeartbeat}
 					sim.state.Receipts = nextReceipts
 					sshProjW = sim
+					evalReceipts = nextReceipts
 				}
 			}
 			v.ProposalSSH[p.ID] = sshProjW.sshAccessProjectedWithServices(p.Plan, nodes, p.SSHAccess, p.SSHIdentityAccess, pServices)
-			added, removed := diffPlanEdges(w.state.Plan, p.Plan)
+			afterDynPol := dynPolicy
+			if p.DynamicPolicy != nil {
+				afterDynPol = *p.DynamicPolicy
+				v.ProposalDynamicDiffs[p.ID] = diffDynamicPolicies(normalizeDynamicPolicy(dynPolicy), normalizeDynamicPolicy(*p.DynamicPolicy))
+			}
+			afterEff := copyPlan(p.Plan)
+			for qid := range w.state.Quarantined {
+				afterEff = withoutDevice(afterEff, qid)
+			}
+			afterDyn := sshProjW.compileDynamicPolicy(afterEff, evalReceipts, afterDynPol)
+			added, removed := diffAllEdges(w.state.Plan, activeDyn.Edges, p.Plan, afterDyn.Edges)
 			v.ProposalEdges[p.ID] = planEdgeDiff{Added: added, Removed: removed}
 			v.ProposalDiffs[p.ID] = diffPlans(w.state.Plan, p.Plan)
 		}
@@ -1454,6 +1499,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if len(p.TaxonomyChanges) > 0 {
 		p.TaxonomyChanges = cloneTaxonomyChanges(p.TaxonomyChanges)
 	}
+	if p.DynamicPolicy != nil {
+		cp := cloneDynamicPolicy(*p.DynamicPolicy)
+		p.DynamicPolicy = &cp
+	}
 	revision := w.state.Revision
 	services := append([]serviceDefinition{}, w.state.Services...)
 	if p.Services != nil || p.ClearServices {
@@ -1480,6 +1529,13 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	if err := validateTaxonomyChanges(p.TaxonomyChanges, p.PrivilegedOnly); err != nil {
 		return err
+	}
+	if p.DynamicPolicy != nil {
+		normalized := normalizeDynamicPolicy(*p.DynamicPolicy)
+		if err := normalized.validateStructure(); err != nil {
+			return err
+		}
+		p.DynamicPolicy = &normalized
 	}
 	if p.Revision != revision {
 		return errors.New("proposal revision is stale")
@@ -1581,6 +1637,12 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
 		sim.state.Receipts = nextTaxonomyReceipts
 		evalW = sim
+	}
+	if p.DynamicPolicy != nil {
+		if err := evalW.validateDynamicPolicyContext(*p.DynamicPolicy, nodes, false); err != nil {
+			w.mu.RUnlock()
+			return err
+		}
 	}
 	if p.UserAccess == nil && !p.ClearUserAccess && len(w.state.UserAccess) > 0 {
 		p.Plan = compileUserServicesWithServices(p.Plan, w.state.UserAccess, services, nodes, evalW)
@@ -1790,7 +1852,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			err = validatePlan(&effectivePlan, nodes, compileW)
 		}
 		if err == nil {
-			final, err = compileW.compileAccessWithSSHAndServices(effectivePlan, w.allSSHAccess(p.SSHAccess), w.allSSHIdentityAccess(p.SSHIdentityAccess), services)
+			final, err = compileW.compileAccessWithDynamicAndServices(effectivePlan, w.allSSHAccess(p.SSHAccess), w.allSSHIdentityAccess(p.SSHIdentityAccess), p.DynamicPolicy, services)
 		}
 		w.mu.RUnlock()
 	}
@@ -1870,12 +1932,20 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			}
 		}
 	}
+	if p.DynamicPolicy != nil {
+		w.state.IdentityGroups = p.DynamicPolicy.IdentityGroups
+		w.state.DynamicGroups = p.DynamicPolicy.DynamicGroups
+		w.state.PortProfiles = p.DynamicPolicy.PortProfiles
+		w.state.DynamicRules = p.DynamicPolicy.Rules
+	}
 	w.state.PolicyHash, _ = canonicalPolicy(final)
 	w.state.Pending = ""
 	w.state.DenialVerified = false
 	w.state.Proposals[index].Status = "approved"
 	w.state.Revision++
-	if len(p.TaxonomyChanges) > 0 {
+	if p.DynamicPolicy != nil {
+		w.record(who, "dynamic policy approved", p.ID)
+	} else if len(p.TaxonomyChanges) > 0 {
 		action := "taxonomy approved"
 		if p.PrivilegedOnly {
 			action = "privileged access approved"
@@ -1925,6 +1995,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		SSHTarget           *sshRuleRequest   `json:"ssh_target"`
 		InventoryPolicy     *inventoryPolicy  `json:"inventory_policy"`
 		TaxonomyChanges     []taxonomyChange  `json:"taxonomy_changes"`
+		DynamicPolicy       *dynamicPolicy    `json:"dynamic_policy"`
 		Revision            uint64            `json:"revision"`
 		Inventory           string            `json:"inventory"`
 		Plan                accessPlan        `json:"plan"`
@@ -1956,6 +2027,15 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			if err == nil {
 				err = a.reconcileWorkflow(ctx, false, actor(s))
 			}
+		}
+	case "/api/workflow/dynamic-propose":
+		var res dynamicProposalResult
+		res, err = a.proposeDynamicPolicy(ctx, in.DynamicPolicy, in.Revision, in.Inventory, in.Comment, actor(s))
+		if err == nil {
+			response["proposal_id"] = res.ProposalID
+			response["dynamic_diff"] = res.DynamicDiff
+			response["added_edges"] = res.AddedEdges
+			response["removed_edges"] = res.RemovedEdges
 		}
 	case "/api/workflow/taxonomy-propose":
 		var res taxonomyProposalResult
