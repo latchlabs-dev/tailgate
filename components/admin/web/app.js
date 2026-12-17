@@ -183,14 +183,30 @@ const deviceName = (n) => n.givenName || n.name || "Unnamed device";
 const devicePlatform = (n) => [n.model, [n.os, n.osVersion].filter(Boolean).join(" ")].filter(Boolean).join(" · ") || "Device details not reported";
 const noExpiry = (n) => !n.expiry || n.expiry.startsWith("0001-");
 const expired = (n) => !noExpiry(n) && new Date(n.expiry) < new Date();
-const expiryDaysRemaining = (n) => {
-  if (noExpiry(n)) return null;
-  const ts = Date.parse(n.expiry);
+const daysUntil = (value) => {
+  if (!value || value.startsWith("0001-")) return null;
+  const ts = Date.parse(value);
   if (!Number.isFinite(ts)) return null;
   return Math.ceil((ts - Date.now()) / 86400000);
 };
-const expiringSoon = (n) => {
-  const days = expiryDaysRemaining(n);
+const expiryDaysRemaining = (n) => (noExpiry(n) ? null : daysUntil(n.expiry));
+const workflowDeviceFor = (n, approvalById) => {
+  if (!data?.workflow) return null;
+  if (approvalById instanceof Map) return approvalById.get(n.id) || null;
+  return (data.workflow.devices || []).find((d) => d.id === n.id) || null;
+};
+const effectiveExpiryDays = (n, wfDevice) => {
+  const candidates = [];
+  const headscaleDays = expiryDaysRemaining(n);
+  if (headscaleDays !== null && headscaleDays > 0) candidates.push(headscaleDays);
+  if (wfDevice?.approval_expiry && !wfDevice.expiry_disabled) {
+    const approvalDays = daysUntil(wfDevice.approval_expiry);
+    if (approvalDays !== null && approvalDays > 0) candidates.push(approvalDays);
+  }
+  return candidates.length ? Math.min(...candidates) : null;
+};
+const expiringSoon = (n, wfDevice) => {
+  const days = effectiveExpiryDays(n, wfDevice);
   return days !== null && days > 0 && days <= 30;
 };
 const isDefaultRoute = (r) => r === "0.0.0.0/0" || r === "::/0";
@@ -584,7 +600,13 @@ function parseMachineQuery(raw) {
   }
   return { qualifiers, terms };
 }
-function matchesMachineQualifier(n, { key, value }, approval, isExpired = expired(n)) {
+function matchesMachineQualifier(
+  n,
+  { key, value },
+  approval,
+  isExpired = expired(n),
+  wfDevice = workflowDeviceFor(n),
+) {
   switch (key) {
     case "os":
       return [n.os, n.osVersion]
@@ -625,7 +647,7 @@ function matchesMachineQualifier(n, { key, value }, approval, isExpired = expire
         value === "expiringsoon" ||
         value === "expiring"
       )
-        return !isExpired && expiringSoon(n);
+        return !isExpired && expiringSoon(n, wfDevice);
       return false;
     case "property": {
       const prop = value.replace(/\s+/g, "-");
@@ -650,7 +672,7 @@ function matchesMachineQualifier(n, { key, value }, approval, isExpired = expire
         prop === "expiringsoon" ||
         prop === "expiring"
       )
-        return !isExpired && expiringSoon(n);
+        return !isExpired && expiringSoon(n, wfDevice);
       if (prop === "tagged" || prop === "tag")
         return (n.tags || []).length > 0;
       return false;
@@ -694,9 +716,17 @@ function machineHaystack(n, approval) {
     .join(" ")
     .toLowerCase();
 }
-function matchesMachineQuery(n, parsed, approval, haystack, isExpired = expired(n)) {
+function matchesMachineQuery(
+  n,
+  parsed,
+  approval,
+  haystack,
+  isExpired = expired(n),
+  wfDevice = workflowDeviceFor(n),
+) {
   for (const q of parsed.qualifiers) {
-    if (!matchesMachineQualifier(n, q, approval, isExpired)) return false;
+    if (!matchesMachineQualifier(n, q, approval, isExpired, wfDevice))
+      return false;
   }
   if (!parsed.terms.length) return true;
   const text = haystack ?? machineHaystack(n, approval);
@@ -796,10 +826,11 @@ function badges(n, approvalById, isExpired = expired(n)) {
         approval.label,
       ),
     );
+  const wfDevice = workflowDeviceFor(n, approvalById);
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
   else if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
-  else if (expiringSoon(n)) {
-    const days = expiryDaysRemaining(n);
+  if (!isExpired && expiringSoon(n, wfDevice)) {
+    const days = effectiveExpiryDays(n, wfDevice);
     values.push(el("span", { class: "badge amber" }, `Expires in ${days}d`));
   }
   if (hasPendingRoutes(n))
@@ -1093,9 +1124,15 @@ function canEditRoutes() {
   return Boolean(data?.writes && (!data.workflow || data.workflow.writes));
 }
 function canEditKeyExpiry() {
-  return Boolean(data?.writes && (!data.workflow || data.workflow.writes));
+  return Boolean(
+    data?.writes &&
+      (!data.workflow ||
+        (data.workflow.writes &&
+          !data.workflow.blocked &&
+          !data.workflow.writes_paused)),
+  );
 }
-function actions(n) {
+function actions(n, wfDevice) {
   const summary = el(
     "summary",
     {
@@ -1133,7 +1170,9 @@ function actions(n) {
   }
   if (data.writes) {
     const items = [["Rename…", "rename"]];
-    if (canEditKeyExpiry() && !expired(n)) {
+    const receipt = wfDevice ?? workflowDeviceFor(n);
+    const isWorkload = receipt?.device_class === "workload";
+    if (canEditKeyExpiry() && !expired(n) && !(noExpiry(n) && isWorkload)) {
       items.push(
         noExpiry(n)
           ? ["Enable key expiry…", "enable-expiry"]
@@ -1265,8 +1304,23 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     ["Key expires", keyExpiresValue],
   ];
   if (receipt?.approval_expiry) {
-    detailRows.push(["Approval expires", receipt.expiry_disabled
-      ? "Disabled" : humanDate(receipt.approval_expiry)]);
+    const approvalDays = receipt.expiry_disabled
+      ? null
+      : daysUntil(receipt.approval_expiry);
+    const approvalExpiresValue = receipt.expiry_disabled
+      ? "Disabled"
+      : approvalDays !== null && approvalDays > 0 && approvalDays <= 30
+        ? [
+            humanDate(receipt.approval_expiry),
+            " ",
+            el(
+              "span",
+              { class: "expiry-soon-text" },
+              `(in ${approvalDays} ${approvalDays === 1 ? "day" : "days"})`,
+            ),
+          ]
+        : humanDate(receipt.approval_expiry);
+    detailRows.push(["Approval expires", approvalExpiresValue]);
   }
   if (receipt?.device_class && receipt.device_class !== "workload") {
     detailRows.push(["Device class", receipt.exclude_user_grants
@@ -1470,8 +1524,9 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     );
   }
 
+  const isWorkload = receipt?.device_class === "workload";
   const keyExpirySection =
-    canEditKeyExpiry() && !expired(n)
+    canEditKeyExpiry() && !expired(n) && !(noExpiry(n) && isWorkload)
       ? el(
         "section",
         { class: "drawer-key-expiry-section" },
@@ -1958,12 +2013,12 @@ function machines() {
   let connectedCount = 0;
   const items = data.nodes.map((n) => {
     const isExpired = expired(n);
-    const isExpiringSoon = !isExpired && expiringSoon(n);
     const isOnline = Boolean(n.online);
     const pendingRoutes = hasPendingRoutes(n);
     if (isOnline && !isExpired) connectedCount++;
     const approval = deviceApproval(n, approvalById);
     const wfDevice = approvalById ? approvalById.get(n.id) : null;
+    const isExpiringSoon = !isExpired && expiringSoon(n, wfDevice);
     const haystack = machineHaystack(n, approval);
     let cb = null;
     let selectCell = null;
@@ -2049,7 +2104,7 @@ function machines() {
         ),
       ),
       el("td", {}, status(n, isExpired)),
-      el("td", {}, actions(n)),
+      el("td", {}, actions(n, wfDevice)),
     );
     return {
       node: n,
@@ -2065,6 +2120,7 @@ function machines() {
       expiringSoon: isExpiringSoon,
       pendingRoutes,
       approval,
+      wfDevice,
       haystack,
       row,
       checkbox: cb,
@@ -2148,6 +2204,7 @@ function machines() {
           item.approval,
           item.haystack,
           item.expired,
+          item.wfDevice,
         ) &&
         (owner === "all" || item.ownerId === owner) &&
         (osFilter === "all" || item.os === osFilter) &&

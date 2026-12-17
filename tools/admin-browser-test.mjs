@@ -3331,5 +3331,132 @@ test("Machine key expiry toggle is hidden when workflow.writes is false or node 
   assert.ok(!expiredMenuButtons.some((t) => /key expiry/i.test(t)), "row menu hides key expiry for expired device");
   await h.element("main").querySelector(".device-link").dispatch("click");
   assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section for expired device");
+  h.element("drawer").close();
+
+  // Blocked workflow hides key expiry controls.
+  const blockedSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: { ...workflowFixture, writes: true, blocked: "reconciliation required" },
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(blockedSnap)}; location.hash = '#machines'; render();`);
+  assert.ok(!h.element("main").querySelector(".menu").querySelectorAll("button").some((b) => /key expiry/i.test(b.textContent)), "row menu hides key expiry when workflow is blocked");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section when workflow is blocked");
+  h.element("drawer").close();
+
+  // Paused workflow writes hides key expiry controls.
+  const pausedSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: { ...workflowFixture, writes: true, writes_paused: true },
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(pausedSnap)}; location.hash = '#machines'; render();`);
+  assert.ok(!h.element("main").querySelector(".menu").querySelectorAll("button").some((b) => /key expiry/i.test(b.textContent)), "row menu hides key expiry when workflow writes are paused");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section when workflow writes are paused");
+  h.element("drawer").close();
+
+  // Workload receipt with no Headscale expiry hides "Enable key expiry…", while finite expiry still allows "Disable key expiry…".
+  const workloadSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      devices: [
+        { id: "1", approved: true, device_class: "workload" },
+        { id: "2", approved: true, device_class: "workload" },
+      ],
+    },
+    nodes: [
+      { id: "1", givenName: "workload-no-expiry", name: "workload-no-expiry", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: "" },
+      { id: "2", givenName: "workload-finite", name: "workload-finite", ipAddresses: ["100.64.0.11"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: soonIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(workloadSnap)}; location.hash = '#machines'; render();`);
+  const wfRows = h.element("main").querySelectorAll("tbody tr");
+  const wfRowByName = (name) => wfRows.find((r) => r.textContent.includes(name));
+  assert.ok(!wfRowByName("workload-no-expiry").querySelector(".menu").querySelectorAll("button").some((b) => /key expiry/i.test(b.textContent)), "row menu hides Enable key expiry for workload with no expiry");
+  assert.ok(wfRowByName("workload-finite").querySelector(".menu").querySelectorAll("button").some((b) => b.textContent === "Disable key expiry…"), "row menu still allows Disable key expiry for workload with finite expiry");
+  await wfRowByName("workload-no-expiry").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section for workload with no expiry");
+  h.element("drawer").close();
+  await wfRowByName("workload-finite").querySelector(".device-link").dispatch("click");
+  assert.ok(h.element("drawer").querySelector(".drawer-key-expiry-section"), "drawer shows Key expiry section for workload with finite expiry");
+});
+
+test("Workflow approval_expiry drives Expiring soon badges and filters while keeping Headscale Key expiry accurate", async () => {
+  const now = Date.now();
+  const isoInDays = (days) => new Date(now + days * 86400000).toISOString();
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      devices: [
+        { id: "1", approved: true, device_class: "personal", approval_expiry: isoInDays(10), expiry_disabled: false },
+        { id: "2", approved: true, device_class: "personal", approval_expiry: isoInDays(10), expiry_disabled: true },
+        { id: "3", approved: true, device_class: "personal", approval_expiry: isoInDays(8), expiry_disabled: false },
+        { id: "4", approved: true, device_class: "personal", approval_expiry: isoInDays(60), expiry_disabled: false },
+      ],
+    },
+    nodes: [
+      { id: "1", givenName: "tagged-human", name: "tagged-human", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: "" },
+      { id: "2", givenName: "approval-exempt", name: "approval-exempt", ipAddresses: ["100.64.0.3"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: "" },
+      { id: "3", givenName: "both-expiries", name: "both-expiries", ipAddresses: ["100.64.0.4"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: isoInDays(20) },
+      { id: "4", givenName: "healthy-human", name: "healthy-human", ipAddresses: ["100.64.0.5"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "iOS", expiry: "" },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+  const rows = () => h.element("main").querySelectorAll("tbody tr");
+  const rowByName = (name) => rows().find((r) => r.textContent.includes(name));
+
+  // Approved tagged device with cleared Headscale expiry keeps No expiry badge AND shows Expires in 10d from approval_expiry.
+  assert.match(rowByName("tagged-human").textContent, /No expiry/);
+  assert.match(rowByName("tagged-human").textContent, /Expires in 10d/);
+  // Approval-expiry disabled device does not show Expires in badge.
+  assert.match(rowByName("approval-exempt").textContent, /No expiry/);
+  assert.doesNotMatch(rowByName("approval-exempt").textContent, /Expires in/);
+  // Device with both Headscale (20d) and approval_expiry (8d) shows earlier 8d badge.
+  assert.match(rowByName("both-expiries").textContent, /Expires in 8d/);
+  // Device with >30d approval_expiry does not show Expires in badge.
+  assert.doesNotMatch(rowByName("healthy-human").textContent, /Expires in/);
+
+  // Expiring soon dropdown includes tagged-human and both-expiries only.
+  const statusSelect = h.element("main").querySelector("select");
+  statusSelect.value = "expiring-soon";
+  await statusSelect.dispatch("change");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["both-expiries", "tagged-human"]);
+
+  // status:expiring-soon and property:expiring-soon qualifiers match the same devices.
+  statusSelect.value = "all";
+  await statusSelect.dispatch("change");
+  const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
+  search.value = "status:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["both-expiries", "tagged-human"]);
+
+  search.value = "property:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["both-expiries", "tagged-human"]);
+
+  // Drawer for tagged-human keeps Headscale Key expiry section tied strictly to Headscale n.expiry (No expiry -> Enable key expiry…).
+  search.value = "";
+  await search.dispatch("input");
+  const openTagged = h.element("main").querySelectorAll(".device-link").find((b) => b.textContent === "tagged-human");
+  await openTagged.dispatch("click");
+  const drawerText = h.element("drawer").textContent;
+  assert.match(drawerText, /Expires in 10d/);
+  assert.match(drawerText, /\(in 10 days\)/);
+  assert.ok(h.element("drawer").querySelectorAll("button").some((b) => b.textContent === "Enable key expiry…"));
 });
 

@@ -808,6 +808,26 @@ func validateKeyExpiryChange(currentExpiry, mode string) string {
 	return ""
 }
 
+func (w *workflow) keyExpiryChangeAllowed(id, mode string) (string, int) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if w.state.Blocked != "" || w.state.WritesPaused {
+		return "Access changes are temporarily paused while an administrator reconciles the workflow", 409
+	}
+	if mode == "enable" {
+		_, isWorkload := w.workloads[id]
+		if !isWorkload {
+			if r, ok := w.state.Receipts[id]; ok && r.Workload {
+				isWorkload = true
+			}
+		}
+		if isWorkload {
+			return "Cannot enable key expiry for a pinned workload; workload lifetime is governed by workflow.json pins", 409
+		}
+	}
+	return "", 0
+}
+
 func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	if !a.o.demo && !a.o.writes {
 		fail(w, 403, "Device changes are disabled")
@@ -846,6 +866,12 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 	if action == "expiry" && in.Mode != "disable" && in.Mode != "enable" {
 		fail(w, 400, "Use mode \"disable\" or \"enable\"")
 		return
+	}
+	if !a.o.demo && a.workflow != nil && action == "expiry" {
+		if msg, code := a.workflow.keyExpiryChangeAllowed(id, in.Mode); msg != "" {
+			fail(w, code, msg)
+			return
+		}
 	}
 	var n node
 	var prevName string

@@ -863,6 +863,55 @@ func TestMachineKeyExpiryWorkflowAccessWrites(t *testing.T) {
 	}
 }
 
+func TestMachineKeyExpiryWorkflowBlockedPausedAndWorkload(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.o.writes = true
+	f.a.o.accessWrites = true
+	f.mutations = nil
+
+	// Blocked workflow must reject key expiry changes with 409.
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Blocked = "reconciliation required"
+	f.a.workflow.mu.Unlock()
+	if w := call(f.a, "POST", "/api/machines/1/expiry", `{"mode":"disable","confirmation":"device-1"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("blocked workflow expiry toggle: status %d, want 409 (body: %s)", w.Code, w.Body.String())
+	}
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Blocked = ""
+	f.a.workflow.state.WritesPaused = true
+	f.a.workflow.mu.Unlock()
+
+	// Paused workflow writes must reject key expiry changes with 409.
+	if w := call(f.a, "POST", "/api/machines/1/expiry", `{"mode":"disable","confirmation":"device-1"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("paused workflow expiry toggle: status %d, want 409 (body: %s)", w.Code, w.Body.String())
+	}
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.WritesPaused = false
+	f.a.workflow.workloads = map[string]workloadPin{"1": {ID: "1"}}
+	f.a.workflow.mu.Unlock()
+
+	// Pinned workload (via workloads map) must reject mode="enable" with 409.
+	f.nodes[0].Expiry = ""
+	if w := call(f.a, "POST", "/api/machines/1/expiry", `{"mode":"enable","confirmation":"device-1"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("pinned workload enable expiry: status %d, want 409 (body: %s)", w.Code, w.Body.String())
+	}
+
+	// Workload receipt (via state.Receipts[id].Workload) must also reject mode="enable" with 409.
+	f.a.workflow.mu.Lock()
+	f.a.workflow.workloads = map[string]workloadPin{}
+	r := f.a.workflow.state.Receipts["1"]
+	r.Workload = true
+	f.a.workflow.state.Receipts["1"] = r
+	f.a.workflow.mu.Unlock()
+	if w := call(f.a, "POST", "/api/machines/1/expiry", `{"mode":"enable","confirmation":"device-1"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("workload receipt enable expiry: status %d, want 409 (body: %s)", w.Code, w.Body.String())
+	}
+	if len(f.mutations) != 0 {
+		t.Fatalf("rejected workflow expiry toggles mutated upstream: %v", f.mutations)
+	}
+}
+
 func TestDemoModeKeyExpiryToggle(t *testing.T) {
 	a, err := newApp(options{listen: "127.0.0.1:18100", origin: "http://127.0.0.1:18100", demo: true})
 	if err != nil {
