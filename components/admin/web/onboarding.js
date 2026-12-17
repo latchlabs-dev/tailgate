@@ -1,6 +1,7 @@
 "use strict";
 (() => {
   const PLATFORMS = ["macOS", "Windows", "Linux", "iOS", "Android"];
+  const LINUX_SERVER_PLATFORM = "Linux server";
   let panelCounter = 0;
 
   const el = (tag, attrs = {}, ...children) => {
@@ -170,6 +171,16 @@
           copiedName: "Linux command",
           mobile: false,
         };
+      case "Linux server":
+        return {
+          guidance:
+            "Enroll an unattended Linux server using a scoped pre-auth key from Settings.",
+          command: `sudo tailscale up --login-server=${controlURL} --auth-key=<pre-auth-key>`,
+          copyLabel: "Copy command",
+          copiedName: "Linux server command",
+          mobile: false,
+          headless: true,
+        };
       case "iOS":
         return {
           guidance: "Set the company server URL in the Tailscale app on your iPhone or iPad:",
@@ -217,8 +228,16 @@
       onPlatformChange = null,
       userAgent,
       initialPlatform,
+      includeLinuxServer = false,
+      workflowActive = false,
+      keyWrites = true,
+      onNavigateSettings = null,
     } = options;
     const panelMode = mode === "reauth" ? "reauth" : "setup";
+    const availablePlatforms =
+      includeLinuxServer && panelMode !== "reauth"
+        ? [...PLATFORMS, LINUX_SERVER_PLATFORM]
+        : PLATFORMS;
     const prefix = `onboarding-${++panelCounter}`;
     const panelId = `${prefix}-panel`;
 
@@ -301,6 +320,48 @@
       el("div", { class: "onboarding-command-actions" }, copyCommandButton),
     );
 
+    const settingsLink = el(
+      "a",
+      {
+        href: "#settings",
+        class: "onboarding-settings-link",
+        onclick: (event) => {
+          if (typeof onNavigateSettings === "function") {
+            event.preventDefault();
+            onNavigateSettings();
+          }
+        },
+      },
+      keyWrites
+        ? "Generate a pre-auth key in Settings"
+        : "View scoped pre-auth keys in Settings",
+    );
+    const serverNoteEl = el(
+      "div",
+      { class: "onboarding-server-note", hidden: true },
+      el(
+        "p",
+        {},
+        keyWrites
+          ? "Need a scoped enrollment key? "
+          : "Pre-auth key generation is read-only here. ",
+        settingsLink,
+        ".",
+      ),
+      el(
+        "p",
+        {},
+        "On shared hosts, store the key in a 0600 file and pass --auth-key=file:/path/to/key instead of exposing it in shell history or process lists.",
+      ),
+      workflowActive
+        ? el(
+            "p",
+            { class: "onboarding-workflow-note" },
+            "Approval workflow is active: pre-tagged servers also require a workload pin before they can be reviewed and granted access.",
+          )
+        : null,
+    );
+
     const tabpanel = el(
       "div",
       {
@@ -311,16 +372,17 @@
       guidanceEl,
       mobileStepsEl,
       commandBox,
+      serverNoteEl,
     );
 
     const tabButtons = [];
     let activePlatform =
-      initialPlatform && PLATFORMS.includes(initialPlatform)
+      initialPlatform && availablePlatforms.includes(initialPlatform)
         ? initialPlatform
         : detectPlatform(userAgent);
 
     const selectPlatform = (platform, { focus = false, notify = false } = {}) => {
-      activePlatform = PLATFORMS.includes(platform) ? platform : "macOS";
+      activePlatform = availablePlatforms.includes(platform) ? platform : "macOS";
       activeSpec = platformSpec(activePlatform, controlURL, panelMode);
       let activeTabId = "";
       for (const item of tabButtons) {
@@ -343,6 +405,7 @@
         mobileStepsEl.hidden = true;
         mobileStepsEl.replaceChildren();
       }
+      serverNoteEl.hidden = !activeSpec.headless;
       commandCode.textContent = activeSpec.command;
       copyCommandButton.textContent = activeSpec.copyLabel;
       if (notify && typeof onPlatformChange === "function") {
@@ -350,8 +413,8 @@
       }
     };
 
-    PLATFORMS.forEach((platform, index) => {
-      const tabId = `${prefix}-tab-${platform.toLowerCase()}`;
+    availablePlatforms.forEach((platform, index) => {
+      const tabId = `${prefix}-tab-${platform.toLowerCase().replace(/\s+/g, "-")}`;
       const tabButton = el(
         "button",
         {
@@ -366,14 +429,21 @@
           onclick: () => selectPlatform(platform, { notify: true }),
           onkeydown: (event) => {
             let nextIndex = null;
-            if (event.key === "ArrowRight") nextIndex = (index + 1) % PLATFORMS.length;
+            if (event.key === "ArrowRight")
+              nextIndex = (index + 1) % availablePlatforms.length;
             else if (event.key === "ArrowLeft")
-              nextIndex = (index - 1 + PLATFORMS.length) % PLATFORMS.length;
+              nextIndex =
+                (index - 1 + availablePlatforms.length) %
+                availablePlatforms.length;
             else if (event.key === "Home") nextIndex = 0;
-            else if (event.key === "End") nextIndex = PLATFORMS.length - 1;
+            else if (event.key === "End")
+              nextIndex = availablePlatforms.length - 1;
             if (nextIndex !== null) {
               event.preventDefault();
-              selectPlatform(PLATFORMS[nextIndex], { focus: true, notify: true });
+              selectPlatform(availablePlatforms[nextIndex], {
+                focus: true,
+                notify: true,
+              });
             }
           },
         },

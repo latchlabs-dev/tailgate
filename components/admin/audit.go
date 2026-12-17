@@ -26,6 +26,7 @@ type deviceAudit struct {
 	DeviceID      string   `json:"device_id"`
 	Device        string   `json:"device"`
 	NewName       string   `json:"new_name,omitempty"`
+	Detail        string   `json:"detail,omitempty"`
 	AddedRoutes   []string `json:"added_routes,omitempty"`
 	RemovedRoutes []string `json:"removed_routes,omitempty"`
 }
@@ -271,6 +272,20 @@ func formatDeviceDetails(e deviceAudit) string {
 			return fmt.Sprintf("Updated routes for %s (#%s) · %s", name, e.DeviceID, strings.Join(diffs, ", "))
 		}
 		return fmt.Sprintf("Updated routes for %s (#%s) · no changes", name, e.DeviceID)
+	case "preauth-key-created":
+		base := fmt.Sprintf("Created pre-auth key %s (#%s)", name, e.DeviceID)
+		if e.Device == "" {
+			base = fmt.Sprintf("Created pre-auth key #%s", e.DeviceID)
+		}
+		if e.Detail != "" {
+			return base + " · " + e.Detail
+		}
+		return base
+	case "preauth-key-expired":
+		if e.Device == "" {
+			return fmt.Sprintf("Revoked pre-auth key #%s", e.DeviceID)
+		}
+		return fmt.Sprintf("Revoked pre-auth key %s (#%s)", name, e.DeviceID)
 	default:
 		return fmt.Sprintf("%s %s (#%s)", e.Action, name, e.DeviceID)
 	}

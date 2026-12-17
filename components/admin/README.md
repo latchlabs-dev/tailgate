@@ -33,7 +33,7 @@ Supply a separately generated administrator login token of at least 32 character
   --config-file /private/path/headscale.json
 ```
 
-Defaults to read-only connected mode. Add `--allow-device-changes` only when intentionally enabling rename, expire and remove. The UI requires the current device name as confirmation before expiring/removing. Headscale remains authoritative and can reject an operation. The adapter is qualified against **Headscale 0.29.7**; do not assume other API versions are interchangeable.
+Defaults to read-only connected mode. Add `--allow-device-changes` only when intentionally enabling rename, expire and remove. Add `--allow-key-changes` only when intentionally enabling scoped pre-auth key creation and revocation in Settings. The UI requires the current device name as confirmation before expiring/removing. Headscale remains authoritative and can reject an operation. The adapter is qualified against **Headscale 0.29.7**; do not assume other API versions are interchangeable.
 
 The config reader supports the renderer's **JSON** configuration, not arbitrary YAML. It projects only DNS, control URL, relay-map source and file-backed policy information. The config and its policy/record files must be readable by the process. Missing configuration is shown as unavailable. Config changes are displayed on refresh; this UI does not apply or reload them. REST does not expose client hardware or OS/version in this pinned node representation. Configure the optional device metadata collector below to display these fields for live devices.
 
