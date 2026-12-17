@@ -277,8 +277,19 @@ func (a *app) setDeviceClass(ctx context.Context, id string, shared bool, revisi
 	r.ExcludeUserGrants = shared
 	if shared {
 		r.DeviceClass = "shared"
+		r.PrivilegedApproved = false
+		if r.Taxonomy != nil && r.Taxonomy.AssetType == "personal-device" {
+			nextTax := cloneTaxonomy(r.Taxonomy)
+			nextTax.AssetType = "shared-device"
+			r.Taxonomy = nextTax
+		}
 	} else {
 		r.DeviceClass = ""
+		if r.Taxonomy != nil && r.Taxonomy.AssetType == "shared-device" {
+			nextTax := cloneTaxonomy(r.Taxonomy)
+			nextTax.AssetType = "personal-device"
+			r.Taxonomy = nextTax
+		}
 	}
 	w.state.Receipts[id] = r
 	if len(w.state.UserAccess) > 0 {

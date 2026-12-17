@@ -29,6 +29,8 @@ type operatorRequest struct {
 	MigrateUserServices    bool                 `json:"migrate_user_services"`
 	UserService            *userServiceAccess   `json:"user_service,omitempty"`
 	DeviceClass            *operatorDeviceClass `json:"device_class,omitempty"`
+	TaxonomyChanges        []taxonomyChange     `json:"taxonomy_changes,omitempty"`
+	PrivilegedOnly         bool                 `json:"privileged_only,omitempty"`
 	Actor                  string               `json:"actor"`
 	Revision               uint64               `json:"revision"`
 	Inventory              string               `json:"inventory"`
@@ -101,7 +103,7 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
 	if request.Transfer != nil {
-		if request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
+		if request.DeviceClass != nil || len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
 			return nil, errors.New("review shared login transfer separately")
 		}
 		result, err := a.transferShared(ctx, *request.Transfer, request.Revision, request.Inventory, request.Actor, apply)
@@ -113,6 +115,104 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly {
+		if len(request.TaxonomyChanges) == 0 {
+			return nil, errors.New("privileged_only requires taxonomy_changes")
+		}
+		if request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
+			return nil, errors.New("taxonomy or privileged access changes must be reviewed separately")
+		}
+		w.mu.RLock()
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			w.mu.RUnlock()
+			return nil, errors.New("restore workflow before changing taxonomy")
+		}
+		if w.state.WritesPaused || w.state.Degraded != "" {
+			w.mu.RUnlock()
+			return nil, errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+		}
+		revision := w.state.Revision
+		blocked := w.state.Blocked
+		currentPlan := copyPlan(w.state.Plan)
+		resolved := make([]taxonomyChange, len(request.TaxonomyChanges))
+		for i, c := range request.TaxonomyChanges {
+			r, ok := w.state.Receipts[c.DeviceID]
+			if !ok {
+				w.mu.RUnlock()
+				return nil, errors.New("taxonomy change references a device without an approval receipt")
+			}
+			fp := c.Fingerprint
+			if fp == "" {
+				fp = r.Fingerprint
+			} else if fp != r.Fingerprint {
+				w.mu.RUnlock()
+				return nil, errors.New("taxonomy change fingerprint does not match receipt")
+			}
+			resolved[i] = taxonomyChange{DeviceID: c.DeviceID, Fingerprint: fp}
+			if c.Taxonomy != nil {
+				norm := normalizeTaxonomy(*c.Taxonomy)
+				norm.VerifiedAt = ""
+				norm.VerifiedBy = ""
+				resolved[i].Taxonomy = &norm
+			}
+			if c.PrivilegedApproved != nil {
+				v := *c.PrivilegedApproved
+				resolved[i].PrivilegedApproved = &v
+			}
+		}
+		if err = validateTaxonomyChanges(resolved, request.PrivilegedOnly); err != nil {
+			w.mu.RUnlock()
+			return nil, err
+		}
+		projectedPlan, nextReceipts, err := w.simulateTaxonomyChanges(resolved, currentPlan, nodes, request.Actor, time.Now().UTC().Format(time.RFC3339))
+		if err != nil {
+			w.mu.RUnlock()
+			return nil, err
+		}
+		sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
+		sim.state.Receipts = nextReceipts
+		taxDiffs := w.taxonomyProposalDiffs(resolved)
+		projectedSSH := sim.sshAccessProjected(projectedPlan, nodes)
+		w.mu.RUnlock()
+		inventory := inventoryDigest(nodes)
+		if !apply {
+			addedEdges, removedEdges := diffPlanEdges(currentPlan, projectedPlan)
+			return map[string]any{
+				"revision":        revision,
+				"inventory":       inventory,
+				"taxonomy_diffs":  taxDiffs,
+				"privileged_only": request.PrivilegedOnly,
+				"plan":            projectedPlan,
+				"added_edges":     addedEdges,
+				"removed_edges":   removedEdges,
+				"projected_ssh":   projectedSSH,
+				"blocked":         blocked,
+				"apply":           false,
+			}, nil
+		}
+		if request.Revision != revision || request.Inventory != inventory {
+			return nil, errors.New("operator request inventory or revision changed; review again")
+		}
+		res, err := a.proposeTaxonomyChanges(ctx, resolved, request.PrivilegedOnly, request.Revision, request.Inventory, request.Comment, request.Actor)
+		if err != nil {
+			return nil, err
+		}
+		if err := a.applyProposal(ctx, res.ProposalID, request.Actor); err != nil {
+			return nil, err
+		}
+		w.mu.RLock()
+		finalRevision := w.state.Revision
+		finalPlan := copyPlan(w.state.Plan)
+		w.mu.RUnlock()
+		return map[string]any{
+			"revision":        finalRevision,
+			"proposal":        res.ProposalID,
+			"status":          "approved",
+			"privileged_only": request.PrivilegedOnly,
+			"taxonomy_diffs":  res.TaxonomyDiffs,
+			"plan":            finalPlan,
+		}, nil
 	}
 	var userAccess []userServiceAccess
 	if request.DeviceClass != nil {

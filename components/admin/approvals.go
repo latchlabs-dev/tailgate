@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
@@ -62,8 +63,10 @@ type deviceReceipt struct {
 	ApprovedAt        string `json:"approved_at"`
 	Workload          bool   `json:"workload,omitempty"`
 	EnrollmentTag     string `json:"enrollment_tag,omitempty"`
-	DeviceClass       string `json:"device_class,omitempty"`
-	ExcludeUserGrants bool   `json:"exclude_user_grants,omitempty"`
+	DeviceClass        string          `json:"device_class,omitempty"`
+	ExcludeUserGrants  bool            `json:"exclude_user_grants,omitempty"`
+	Taxonomy           *deviceTaxonomy `json:"taxonomy,omitempty"`
+	PrivilegedApproved bool            `json:"privileged_approved,omitempty"`
 }
 
 // Workload admission is an operator-installed, exact-key pin, never a tag-wide grant.
@@ -82,6 +85,8 @@ type accessProposal struct {
 	InventoryPolicy   *inventoryPolicy       `json:"inventory_policy,omitempty"`
 	SSHAccess         *[]sshAccessPin        `json:"ssh_access,omitempty"`
 	SSHIdentityAccess *[]sshIdentityAccess   `json:"ssh_identity_access,omitempty"`
+	TaxonomyChanges   []taxonomyChange       `json:"taxonomy_changes,omitempty"`
+	PrivilegedOnly    bool                   `json:"privileged_only,omitempty"`
 	ID                string                 `json:"id"`
 	Revision          uint64                 `json:"revision"`
 	Inventory         string                 `json:"inventory"`
@@ -157,6 +162,10 @@ type pendingDevice struct {
 	DeviceClass          string           `json:"device_class,omitempty"`
 	ExcludeUserGrants    bool             `json:"exclude_user_grants,omitempty"`
 	CanSetDeviceClass    bool             `json:"can_set_device_class,omitempty"`
+	Taxonomy             *deviceTaxonomy  `json:"taxonomy,omitempty"`
+	PrivilegedApproved   bool             `json:"privileged_approved,omitempty"`
+	CanEditTaxonomy      bool             `json:"can_edit_taxonomy,omitempty"`
+	CanSetPrivileged     bool             `json:"can_set_privileged,omitempty"`
 	ID                   string           `json:"id"`
 	Name                 string           `json:"name"`
 	Email                string           `json:"email"`
@@ -206,9 +215,10 @@ type workflowView struct {
 	// would activate, so reviewers see host-account access before approving.
 	SSHAccess     []sshAccessStatus            `json:"ssh_access"`
 	SSHRules      []sshRuleView                `json:"ssh_rules,omitempty"`
-	ProposalSSH   map[string][]sshAccessStatus `json:"proposal_ssh_access"`
-	ProposalEdges map[string]planEdgeDiff      `json:"proposal_edges,omitempty"`
-	ProposalDiffs map[string]planDiff          `json:"proposal_diffs,omitempty"`
+	ProposalSSH      map[string][]sshAccessStatus   `json:"proposal_ssh_access"`
+	ProposalEdges    map[string]planEdgeDiff        `json:"proposal_edges,omitempty"`
+	ProposalDiffs    map[string]planDiff            `json:"proposal_diffs,omitempty"`
+	ProposalTaxonomy map[string][]taxonomyDiffEntry `json:"proposal_taxonomy,omitempty"`
 }
 
 type teamDiff struct {
@@ -421,6 +431,16 @@ func loadWorkflow(path string) (*workflow, error) {
 		if !idPattern.MatchString(id) || receipt.ID != id || !approvalTag.MatchString(receipt.Tag) || !sha256Hex.MatchString(receipt.Fingerprint) || !identityValid {
 			w.store.close()
 			return nil, errors.New("invalid original identity approval receipt")
+		}
+		if err := validateReceiptTaxonomy(receipt); err != nil {
+			w.store.close()
+			return nil, err
+		}
+	}
+	for _, prop := range w.state.Proposals {
+		if err := validateTaxonomyChanges(prop.TaxonomyChanges, prop.PrivilegedOnly); err != nil {
+			w.store.close()
+			return nil, err
 		}
 	}
 	if w.state.PolicyHash != "" && !sha256Hex.MatchString(w.state.PolicyHash) {
@@ -1168,7 +1188,7 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventory, Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...), Invites: activeCompanyInvites(w.state.Invites, now)}
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventory, Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: projectProposalsForView(w.state.Proposals), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...), Invites: activeCompanyInvites(w.state.Invites, now)}
 	for i := range v.Users {
 		v.Users[i].Role = a.userRole(v.Users[i].Email)
 	}
@@ -1211,6 +1231,10 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			name = n.Name
 		}
 		pd := pendingDevice{ID: n.ID, Name: name, Email: email, Eligible: ok, Reason: reason, Approved: planDevices[n.ID]}
+		if hasReceipt {
+			pd.Taxonomy = cloneTaxonomy(receipt.Taxonomy)
+			pd.PrivilegedApproved = receipt.PrivilegedApproved
+		}
 		if hasReceipt && pd.Approved {
 			pd.ApprovalExpiry = receipt.Expiry
 			pd.ExpiryDisabled = receipt.ExpiryDisabled
@@ -1218,11 +1242,15 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			pd.DeviceClass = receipt.effectiveDeviceClass()
 			pd.ExcludeUserGrants = receipt.excludesUserGrants()
 			pd.CanSetDeviceClass = ok && receipt.TransferApproval == "" && !receipt.Workload && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
+			pd.CanEditTaxonomy = ok && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
+			pd.CanSetPrivileged = ok && !receipt.Workload && !receipt.excludesUserGrants() && receipt.Taxonomy != nil && receipt.Taxonomy.AssetType == "personal-device" && w.state.Pending == "" && w.state.Blocked == "" && !w.state.WritesPaused && w.state.Degraded == ""
 		}
 		q, isQ := w.state.Quarantined[n.ID]
 		if isQ {
 			pd.CanToggleExpiry = false
 			pd.CanSetDeviceClass = false
+			pd.CanEditTaxonomy = false
+			pd.CanSetPrivileged = false
 			pd.Quarantined = true
 			pd.QuarantineReason = q.Reason
 		}
@@ -1245,13 +1273,23 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	v.ProposalSSH = map[string][]sshAccessStatus{}
 	v.ProposalEdges = map[string]planEdgeDiff{}
 	v.ProposalDiffs = map[string]planDiff{}
+	v.ProposalTaxonomy = map[string][]taxonomyDiffEntry{}
 	for _, p := range w.state.Proposals {
 		if p.Status == "pending" {
 			pServices := w.state.Services
 			if p.Services != nil || p.ClearServices {
 				pServices = p.Services
 			}
-			v.ProposalSSH[p.ID] = w.sshAccessProjectedWithServices(p.Plan, nodes, p.SSHAccess, p.SSHIdentityAccess, pServices)
+			sshProjW := w
+			if len(p.TaxonomyChanges) > 0 {
+				v.ProposalTaxonomy[p.ID] = w.taxonomyProposalDiffs(p.TaxonomyChanges)
+				if _, nextReceipts, simErr := w.simulateTaxonomyChanges(p.TaxonomyChanges, p.Plan, nodes, "", ""); simErr == nil {
+					sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess, inventoryAccess: w.inventoryAccess, guardHeartbeat: w.guardHeartbeat}
+					sim.state.Receipts = nextReceipts
+					sshProjW = sim
+				}
+			}
+			v.ProposalSSH[p.ID] = sshProjW.sshAccessProjectedWithServices(p.Plan, nodes, p.SSHAccess, p.SSHIdentityAccess, pServices)
 			added, removed := diffPlanEdges(w.state.Plan, p.Plan)
 			v.ProposalEdges[p.ID] = planEdgeDiff{Added: added, Removed: removed}
 			v.ProposalDiffs[p.ID] = diffPlans(w.state.Plan, p.Plan)
@@ -1413,6 +1451,9 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		cp := cloneInventoryPolicy(*p.InventoryPolicy)
 		p.InventoryPolicy = &cp
 	}
+	if len(p.TaxonomyChanges) > 0 {
+		p.TaxonomyChanges = cloneTaxonomyChanges(p.TaxonomyChanges)
+	}
 	revision := w.state.Revision
 	services := append([]serviceDefinition{}, w.state.Services...)
 	if p.Services != nil || p.ClearServices {
@@ -1436,6 +1477,9 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		if err := w.validateSSHIdentityAccess(*p.SSHIdentityAccess); err != nil {
 			return err
 		}
+	}
+	if err := validateTaxonomyChanges(p.TaxonomyChanges, p.PrivilegedOnly); err != nil {
+		return err
 	}
 	if p.Revision != revision {
 		return errors.New("proposal revision is stale")
@@ -1523,9 +1567,23 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		}
 		return a.reconcileWorkflow(ctx, false, who)
 	}
+	applyNowRFC := time.Now().UTC().Format(time.RFC3339)
 	w.mu.RLock()
+	evalW := w
+	var nextTaxonomyReceipts map[string]deviceReceipt
+	if len(p.TaxonomyChanges) > 0 {
+		var taxErr error
+		_, nextTaxonomyReceipts, taxErr = w.simulateTaxonomyChanges(p.TaxonomyChanges, p.Plan, nodes, who, applyNowRFC)
+		if taxErr != nil {
+			w.mu.RUnlock()
+			return taxErr
+		}
+		sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
+		sim.state.Receipts = nextTaxonomyReceipts
+		evalW = sim
+	}
 	if p.UserAccess == nil && !p.ClearUserAccess && len(w.state.UserAccess) > 0 {
-		p.Plan = compileUserServicesWithServices(p.Plan, w.state.UserAccess, services, nodes, w)
+		p.Plan = compileUserServicesWithServices(p.Plan, w.state.UserAccess, services, nodes, evalW)
 	}
 	effectivePlan := copyPlan(p.Plan)
 	hasQuarantined := false
@@ -1543,10 +1601,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if hasQuarantined {
 		err = canonicalizePlan(&p.Plan)
 		if err == nil {
-			err = validatePlan(&effectivePlan, nodes, w)
+			err = validatePlan(&effectivePlan, nodes, evalW)
 		}
 	} else {
-		err = validatePlan(&p.Plan, nodes, w)
+		err = validatePlan(&p.Plan, nodes, evalW)
 		effectivePlan = copyPlan(p.Plan)
 	}
 	w.mu.RUnlock()
@@ -1607,14 +1665,24 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 				return err
 			}
 			expiry := humanDeadline(n.Expiry)
-			staged.Receipts[n.ID] = deviceReceipt{ID: n.ID, Fingerprint: nodeFingerprint(n), Tag: "tag:tailgate-" + hex.EncodeToString(b), Original: n.UserIdentity.user, ProviderID: n.UserIdentity.ProviderID, Expiry: expiry, ApprovedAt: time.Now().UTC().Format(time.RFC3339)}
+			rec := deviceReceipt{ID: n.ID, Fingerprint: nodeFingerprint(n), Tag: "tag:tailgate-" + hex.EncodeToString(b), Original: n.UserIdentity.user, ProviderID: n.UserIdentity.ProviderID, Expiry: expiry, ApprovedAt: applyNowRFC}
 			if pin, ok := w.workloads[n.ID]; ok && len(n.Tags) == 1 {
-				r := staged.Receipts[n.ID]
-				r.Workload = true
-				r.EnrollmentTag = pin.Tag
-				r.Expiry = pin.Expiry
-				staged.Receipts[n.ID] = r
+				rec.Workload = true
+				rec.EnrollmentTag = pin.Tag
+				rec.Expiry = pin.Expiry
+			} else if p.Actor == "system:company-approval" {
+				// Auto-admitted personal devices default to AssetType personal-device
+				// with unknown role/hosting/country and PrivilegedApproved=false.
+				rec.Taxonomy = &deviceTaxonomy{
+					AssetType:  "personal-device",
+					AssetRole:  "unknown",
+					Hosting:    "unknown",
+					Country:    "unknown",
+					VerifiedAt: applyNowRFC,
+					VerifiedBy: "system:company-approval",
+				}
 			}
+			staged.Receipts[n.ID] = rec
 		}
 	}
 	staged.Pending = p.ID
@@ -1707,11 +1775,22 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	final := ""
 	if err == nil {
 		w.mu.RLock()
+		compileW := w
+		if len(p.TaxonomyChanges) > 0 {
+			sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
+			sim.state.Receipts = maps.Clone(w.state.Receipts)
+			for _, tc := range p.TaxonomyChanges {
+				if updated, ok := nextTaxonomyReceipts[tc.DeviceID]; ok {
+					sim.state.Receipts[tc.DeviceID] = updated
+				}
+			}
+			compileW = sim
+		}
 		if len(toTag) > 0 {
-			err = validatePlan(&effectivePlan, nodes, w)
+			err = validatePlan(&effectivePlan, nodes, compileW)
 		}
 		if err == nil {
-			final, err = w.compileAccessWithSSHAndServices(effectivePlan, w.allSSHAccess(p.SSHAccess), w.allSSHIdentityAccess(p.SSHIdentityAccess), services)
+			final, err = compileW.compileAccessWithSSHAndServices(effectivePlan, w.allSSHAccess(p.SSHAccess), w.allSSHIdentityAccess(p.SSHIdentityAccess), services)
 		}
 		w.mu.RUnlock()
 	}
@@ -1784,12 +1863,27 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	if p.SSHIdentityAccess != nil {
 		w.state.SSHIdentityAccess = slices.Clone(*p.SSHIdentityAccess)
 	}
+	if len(p.TaxonomyChanges) > 0 {
+		for _, tc := range p.TaxonomyChanges {
+			if updated, ok := nextTaxonomyReceipts[tc.DeviceID]; ok {
+				w.state.Receipts[tc.DeviceID] = updated
+			}
+		}
+	}
 	w.state.PolicyHash, _ = canonicalPolicy(final)
 	w.state.Pending = ""
 	w.state.DenialVerified = false
 	w.state.Proposals[index].Status = "approved"
 	w.state.Revision++
-	w.record(who, "approved", p.ID)
+	if len(p.TaxonomyChanges) > 0 {
+		action := "taxonomy approved"
+		if p.PrivilegedOnly {
+			action = "privileged access approved"
+		}
+		w.record(who, action, p.ID)
+	} else {
+		w.record(who, "approved", p.ID)
+	}
 	err = w.store.write(w.state)
 	w.mu.Unlock()
 	if err != nil {
@@ -1830,6 +1924,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		SSHRule             *sshRuleRequest   `json:"ssh_rule"`
 		SSHTarget           *sshRuleRequest   `json:"ssh_target"`
 		InventoryPolicy     *inventoryPolicy  `json:"inventory_policy"`
+		TaxonomyChanges     []taxonomyChange  `json:"taxonomy_changes"`
 		Revision            uint64            `json:"revision"`
 		Inventory           string            `json:"inventory"`
 		Plan                accessPlan        `json:"plan"`
@@ -1861,6 +1956,27 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			if err == nil {
 				err = a.reconcileWorkflow(ctx, false, actor(s))
 			}
+		}
+	case "/api/workflow/taxonomy-propose":
+		var res taxonomyProposalResult
+		res, err = a.proposeTaxonomyChanges(ctx, in.TaxonomyChanges, false, in.Revision, in.Inventory, in.Comment, actor(s))
+		if err == nil {
+			response["proposal_id"] = res.ProposalID
+			response["taxonomy_diffs"] = res.TaxonomyDiffs
+			response["added_edges"] = res.AddedEdges
+			response["removed_edges"] = res.RemovedEdges
+			response["projected_ssh"] = res.ProjectedSSH
+		}
+	case "/api/workflow/privileged-propose":
+		var res taxonomyProposalResult
+		res, err = a.proposeTaxonomyChanges(ctx, in.TaxonomyChanges, true, in.Revision, in.Inventory, in.Comment, actor(s))
+		if err == nil {
+			response["proposal_id"] = res.ProposalID
+			response["taxonomy_diffs"] = res.TaxonomyDiffs
+			response["added_edges"] = res.AddedEdges
+			response["removed_edges"] = res.RemovedEdges
+			response["projected_ssh"] = res.ProjectedSSH
+			response["privileged_only"] = true
 		}
 	case "/api/workflow/device-class":
 		var shared bool
@@ -2459,6 +2575,7 @@ func (a *app) withdrawDevicesLockedWithScope(ctx context.Context, ids []string, 
 			}
 			// An exception belongs only to the approval that was withdrawn.
 			receipt.ExpiryDisabled = false
+			receipt.PrivilegedApproved = false
 			if receipt.PendingRenewal != "" {
 				// Never let reapproval fall back to a pre-reauthentication deadline.
 				receipt.Expiry = time.Now().UTC().Format(time.RFC3339Nano)

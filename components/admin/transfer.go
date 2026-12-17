@@ -47,6 +47,14 @@ func (w *workflow) transferCandidate(n approvalNode) (deviceReceipt, bool) {
 	r.TransferApproval = approved.ID
 	r.DeviceClass = "shared"
 	r.ExcludeUserGrants = true
+	r.PrivilegedApproved = false
+	if r.Taxonomy != nil {
+		nextTax := cloneTaxonomy(r.Taxonomy)
+		if nextTax.AssetType == "personal-device" {
+			nextTax.AssetType = "shared-device"
+		}
+		r.Taxonomy = nextTax
+	}
 	r.ExpiryDisabled = false
 	r.Expiry = humanDeadline(n.Expiry)
 	r.ApprovedAt = time.Now().UTC().Format(time.RFC3339Nano)

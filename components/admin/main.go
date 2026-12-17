@@ -66,6 +66,10 @@ type user struct {
 // Explicit projection excludes preAuthKey, machineKey, nodeKey and discoKey.
 type node struct {
 	AssetLabels
+	TaxonomySource      string   `json:"taxonomySource,omitempty"`
+	TaxonomyDrift       bool     `json:"taxonomyDrift,omitempty"`
+	Environment         string   `json:"environment,omitempty"`
+	Projects            []string `json:"projects,omitempty"`
 	ID                  string   `json:"id"`
 	Name                string   `json:"name"`
 	GivenName           string   `json:"givenName"`
@@ -877,6 +881,16 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	applyDeviceMetadata(a.o.deviceMetadataFile, publicNodes)
 	applyAssetInventory(a.o.assetInventoryFile, approvalNodes, publicNodes)
+	if a.workflow != nil {
+		a.workflow.mu.RLock()
+		receiptsCopy := make(map[string]deviceReceipt, len(a.workflow.state.Receipts))
+		for id, rec := range a.workflow.state.Receipts {
+			rec.Taxonomy = cloneTaxonomy(rec.Taxonomy)
+			receiptsCopy[id] = rec
+		}
+		a.workflow.mu.RUnlock()
+		applyLedgerTaxonomy(receiptsCopy, approvalNodes, publicNodes)
+	}
 	if workflowData != nil {
 		for i := range publicNodes {
 			if original, ok := workflowData.Owners[publicNodes[i].ID]; ok {

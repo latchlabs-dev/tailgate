@@ -650,19 +650,38 @@ function assetLabel(slug) {
   ).join(" ");
 }
 function assetBadges(n) {
-  return el("div", { class: "asset-badges", role: "group", "aria-label": "Inventory labels" },
-    ...ASSET_FIELDS.map(({ key, title }) => {
-      const value = assetValue(n, key);
-      const label = assetLabel(value);
-      return el("span", {
-        class: "asset-badge" + (value === "unknown" ? " unclassified" : ""),
-        title: title + ": " + label,
-      }, value === "unknown" ? title + " unknown" : label);
-    }),
-  );
+  const items = ASSET_FIELDS.map(({ key, title }) => {
+    const value = assetValue(n, key);
+    const label = assetLabel(value);
+    return el("span", {
+      class: "asset-badge" + (value === "unknown" ? " unclassified" : ""),
+      title: title + ": " + label,
+    }, value === "unknown" ? title + " unknown" : label);
+  });
+  if (n.environment) {
+    items.push(el("span", {
+      class: "asset-badge",
+      title: "Environment: " + assetLabel(n.environment),
+    }, "Env: " + assetLabel(n.environment)));
+  }
+  for (const project of n.projects || []) {
+    items.push(el("span", {
+      class: "asset-badge",
+      title: "Project: " + assetLabel(project),
+    }, assetLabel(project)));
+  }
+  if (n.taxonomyDrift) {
+    items.push(el("span", {
+      class: "asset-badge taxonomy-drift",
+      title: "Ledger classification differs from the descriptive inventory file",
+    }, "Taxonomy drift"));
+  }
+  return el("div", { class: "asset-badges", role: "group", "aria-label": "Inventory labels" }, ...items);
 }
 const MACHINE_QUALIFIERS = new Set([
   ...ASSET_FIELDS.map(field => field.query),
+  "env",
+  "project",
   "os",
   "tag",
   "owner",
@@ -721,6 +740,10 @@ function matchesMachineQualifier(
     return slug === value || assetLabel(slug).toLowerCase() === value;
   }
   switch (key) {
+    case "env":
+      return Boolean(n.environment) && (n.environment === value || assetLabel(n.environment).toLowerCase() === value);
+    case "project":
+      return (n.projects || []).some((p) => p === value || assetLabel(p).toLowerCase() === value);
     case "os":
       return [n.os, n.osVersion]
         .filter(Boolean)
@@ -814,6 +837,9 @@ function machineHaystack(n, approval, wfDevice = workflowDeviceFor(n)) {
       const value = assetValue(n, key);
       return [value, assetLabel(value)];
     }),
+    n.environment,
+    n.environment ? assetLabel(n.environment) : "",
+    ...(n.projects || []).flatMap((p) => [p, assetLabel(p)]),
     deviceName(n),
     n.name,
     n.model,
@@ -1415,6 +1441,96 @@ function changeDeviceClass(n, receipt, workflow) {
   );
 }
 
+function editDeviceTaxonomy(n, receipt) {
+  const isWorkload = receipt?.device_class === "workload";
+  const current = receipt?.taxonomy || {
+    asset_type: n.assetType || "unknown",
+    asset_role: n.assetRole || "unknown",
+    hosting: n.location || "unknown",
+    country: n.country || "unknown",
+    environment: n.environment || "",
+    projects: n.projects || [],
+  };
+  const allowedTypes = isWorkload
+    ? ["server", "unknown"]
+    : ["personal-device", "shared-device", "server", "unknown"];
+  const typeSelect = el("select", { id: "taxonomy-type" },
+    ...allowedTypes.map((opt) => el("option", { value: opt, selected: (current.asset_type || "unknown") === opt }, assetLabel(opt))));
+  const roleInput = el("input", { id: "taxonomy-role", type: "text", maxlength: 48, value: current.asset_role || "unknown", placeholder: "e.g. laptop, kiosk, uat-server, unknown" });
+  const hostingInput = el("input", { id: "taxonomy-hosting", type: "text", maxlength: 48, value: current.hosting || "unknown", placeholder: "e.g. hetzner, on-prem, mobile, unknown" });
+  const countryInput = el("input", { id: "taxonomy-country", type: "text", maxlength: 48, value: current.country || "unknown", placeholder: "e.g. germany, japan, pakistan, unknown" });
+  const envInput = el("input", { id: "taxonomy-env", type: "text", maxlength: 48, value: current.environment || "", placeholder: "Optional: prod, uat, staging, lab" });
+  const projectsInput = el("input", { id: "taxonomy-projects", type: "text", maxlength: 200, value: (current.projects || []).join(", "), placeholder: "Optional comma-separated: mashreq, rakuten" });
+  const commentInput = el("input", { id: "taxonomy-comment", type: "text", maxlength: 512, placeholder: "Reason for classification update" });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const submit = button("Propose classification", "primary", () => {
+    const wf = data?.workflow;
+    if (!wf) return;
+    const projects = projectsInput.value
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    workflowAction("taxonomy-propose", {
+      revision: wf.revision,
+      inventory: wf.inventory,
+      comment: commentInput.value.trim(),
+      taxonomy_changes: [{
+        device_id: n.id,
+        taxonomy: {
+          asset_type: typeSelect.value,
+          asset_role: roleInput.value.trim().toLowerCase() || "unknown",
+          hosting: hostingInput.value.trim().toLowerCase() || "unknown",
+          country: countryInput.value.trim().toLowerCase() || "unknown",
+          environment: envInput.value.trim().toLowerCase(),
+          projects,
+        },
+      }],
+    }, { errorEl: error, submitBtn: submit });
+  });
+  showDialog("Edit classification for " + deviceName(n),
+    el("p", { class: "secondary-text" }, "Submits a reviewable proposal to Access controls. Changing between personal and shared/server previews exact connection changes before approval. Unknown values are always excluded from dynamic groups."),
+    el("div", { class: "ssh-grid-2" },
+      el("div", { class: "form-field" }, el("label", { for: "taxonomy-type" }, "Asset type"), typeSelect),
+      el("div", { class: "form-field" }, el("label", { for: "taxonomy-role" }, "Role"), roleInput),
+      el("div", { class: "form-field" }, el("label", { for: "taxonomy-hosting" }, "Hosting"), hostingInput),
+      el("div", { class: "form-field" }, el("label", { for: "taxonomy-country" }, "Country"), countryInput),
+      el("div", { class: "form-field" }, el("label", { for: "taxonomy-env" }, "Environment"), envInput),
+      el("div", { class: "form-field" }, el("label", { for: "taxonomy-projects" }, "Projects"), projectsInput),
+    ),
+    el("div", { class: "form-field" }, el("label", { for: "taxonomy-comment" }, "Review note"), commentInput),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit));
+}
+
+function toggleDevicePrivileged(n, receipt) {
+  const granting = !receipt?.privileged_approved;
+  const action = granting ? "Grant privileged access" : "Revoke privileged access";
+  const commentInput = el("input", { id: "privileged-comment", type: "text", maxlength: 512, placeholder: granting ? "Reason for authorizing privileged access" : "Reason for revoking privileged access" });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const submit = button("Propose " + (granting ? "privileged access" : "revocation"), granting ? "primary" : "danger", () => {
+    const wf = data?.workflow;
+    if (!wf) return;
+    workflowAction("privileged-propose", {
+      revision: wf.revision,
+      inventory: wf.inventory,
+      comment: commentInput.value.trim(),
+      taxonomy_changes: [{
+        device_id: n.id,
+        privileged_approved: granting,
+      }],
+    }, { errorEl: error, submitBtn: submit });
+  });
+  showDialog(action + " for " + deviceName(n),
+    el("p", {}, granting
+      ? "Creates a separate privileged access proposal authorizing this personal device as a source for privileged dynamic rules (such as SSH). Review and approve in Access controls."
+      : "Creates a proposal removing privileged dynamic access authorization from this device while keeping standard personal access."),
+    el("div", { class: "form-field" }, el("label", { for: "privileged-comment" }, "Review note"), commentInput),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit));
+}
+
 function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
   const approval = deviceApproval(n);
   const workflow = data.workflow;
@@ -1455,6 +1571,19 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       : humanDate(n.expiry);
   const detailRows = [
     ...ASSET_FIELDS.map(({ key, title }) => [title, assetLabel(assetValue(n, key))]),
+    ...(n.environment ? [["Environment", assetLabel(n.environment)]] : []),
+    ...(n.projects?.length ? [["Projects", n.projects.map(assetLabel).join(", ")]] : []),
+    ...(n.taxonomySource
+      ? [[
+          "Classification source",
+          n.taxonomySource === "ledger"
+            ? (n.taxonomyDrift ? "Approval ledger (differs from inventory file)" : "Approval ledger (authoritative)")
+            : "Inventory file (descriptive only)",
+        ]]
+      : []),
+    ...(receipt?.approved && receipt?.device_class !== "workload"
+      ? [["Privileged dynamic access", receipt.privileged_approved ? "Authorized" : "Standard only (not authorized)"]]
+      : []),
     ["Reported hostname", n.name || "Not reported"],
     ["Model", n.model || "Not reported"],
     ["Operating system", [n.os, n.osVersion].filter(Boolean).join(" ") || "Not reported"],
@@ -1748,6 +1877,13 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       workflow?.writes && receipt?.can_set_device_class
         ? button(receipt.exclude_user_grants ? "Mark as personal device…" : "Mark as shared device…",
             "secondary", () => changeDeviceClass(n, receipt, workflow))
+        : null,
+      workflow?.writes && receipt?.can_edit_taxonomy
+        ? button("Edit classification…", "secondary", () => editDeviceTaxonomy(n, receipt))
+        : null,
+      workflow?.writes && receipt?.can_set_privileged
+        ? button(receipt.privileged_approved ? "Revoke privileged access…" : "Grant privileged access…",
+            "secondary", () => toggleDevicePrivileged(n, receipt))
         : null,
       lifecycleRow,
       routeFooter,
@@ -5673,9 +5809,43 @@ function approvals() {
     }, { "data-focus-key": `approval-device-revoke:${n.id}` }) : null,
     readinessRow(n, { compact: true })))));
   const deviceNames = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
+  const formatTaxSummary = (t) => {
+    if (!t) return "Unclassified";
+    const parts = [
+      assetLabel(t.asset_type || "unknown"),
+      assetLabel(t.asset_role || "unknown"),
+      assetLabel(t.hosting || "unknown"),
+      assetLabel(t.country || "unknown"),
+    ];
+    if (t.environment) parts.push("Env: " + assetLabel(t.environment));
+    if (t.projects?.length) parts.push("Projects: " + t.projects.map(assetLabel).join(", "));
+    return parts.join(" · ");
+  };
+  const taxonomyDiffCard = (entries, privilegedOnly) => {
+    if (!entries?.length) return null;
+    return el("div", { class: "taxonomy-diff-box" + (privilegedOnly ? " privileged" : "") },
+      el("div", { class: "taxonomy-diff-header" },
+        el("strong", {}, privilegedOnly ? "Privileged access authorization changes" : "Classification changes"),
+        privilegedOnly ? el("span", { class: "pill amber" }, "Separate privileged review") : null),
+      ...entries.map((entry) => {
+        const name = deviceNames[entry.device_id] || ("Device #" + entry.device_id);
+        const lines = [];
+        if (JSON.stringify(entry.before || null) !== JSON.stringify(entry.after || null)) {
+          lines.push(`${formatTaxSummary(entry.before)} → ${formatTaxSummary(entry.after)}`);
+        }
+        if (entry.before_class !== entry.after_class) {
+          lines.push(`Class: ${entry.before_class || "personal"} → ${entry.after_class || "personal"}`);
+        }
+        if (entry.before_privileged !== entry.after_privileged) {
+          lines.push(`Privileged access: ${entry.before_privileged ? "Authorized" : "Standard"} → ${entry.after_privileged ? "Authorized" : "Standard"}`);
+        }
+        return el("p", { class: "taxonomy-diff-line" }, `${name} (#${entry.device_id}): ${lines.join(" · ") || "Updated"}`);
+      }));
+  };
   section.append(card("Pending proposals", ...(w.proposals || []).filter(p => p.status === "pending").map(p => el("div", {class:"card"},
-    el("p", {}, p.comment || (p.inventory_policy ? "Inventory access policy change" : "Access change")),
+    el("p", {}, p.comment || (p.inventory_policy ? "Inventory access policy change" : p.privileged_only ? "Privileged access authorization change" : p.taxonomy_changes?.length ? "Device classification change" : "Access change")),
     el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
+    taxonomyDiffCard((w.proposal_taxonomy || {})[p.id], Boolean(p.privileged_only)),
     p.inventory_policy ? null : planDiffCard("Proposed changes", (w.proposal_diffs || {})[p.id], deviceNames),
     p.inventory_policy ? null : edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
     p.inventory_policy ? el("pre", {class:"code"}, JSON.stringify(p.inventory_policy, null, 2)) : rawJsonDisclosure(p.plan),
@@ -5685,10 +5855,13 @@ function approvals() {
       error.hidden = true;
       const approve = button("Approve and apply", "primary", () =>
         workflowAction("approve", {id: p.id}, {errorEl: error, submitBtn: approve}));
-      showDialog(p.inventory_policy ? "Approve inventory access policy" : "Approve complete access plan",
+      showDialog(p.inventory_policy ? "Approve inventory access policy" : p.privileged_only ? "Approve privileged access change" : "Approve complete access plan",
         el("p", {}, p.inventory_policy
           ? "Approval commits this inventory policy to the approval ledger and syncs Headscale grants immediately without restarting the console."
-          : "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."),
+          : p.privileged_only
+            ? "This separate privileged proposal changes explicit device authorization for privileged dynamic access rules. Verify the device identity and review note before applying."
+            : "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."),
+        taxonomyDiffCard((w.proposal_taxonomy || {})[p.id], Boolean(p.privileged_only)),
         p.inventory_policy ? null : planDiffCard("Proposed changes", (w.proposal_diffs || {})[p.id], deviceNames),
         p.inventory_policy ? null : edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
         p.inventory_policy ? el("pre", {class:"code"}, JSON.stringify(p.inventory_policy, null, 2)) : rawJsonDisclosure(p.plan),

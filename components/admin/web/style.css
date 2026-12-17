@@ -2879,3 +2879,30 @@ td.select-col {
     grid-template-columns: 1fr;
   }
 }
+.asset-badge.taxonomy-drift {
+  background: #fdf3dc;
+  color: #7a4b00;
+  border-color: #ebd09b;
+}
+.taxonomy-diff-box {
+  background: #f5f7f3;
+  border: 1px solid #dce4d7;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin: 10px 0;
+}
+.taxonomy-diff-box.privileged {
+  background: #fff9ec;
+  border-color: #e7c986;
+}
+.taxonomy-diff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.taxonomy-diff-line {
+  margin: 4px 0 0;
+  font-size: 13px;
+}

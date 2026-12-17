@@ -6545,3 +6545,159 @@ test("Release review regressions: el() boolean attrs, View in Machines owner fil
   await chipRemove.dispatch("click");
   assert.equal(h.run(`isUserBusy(document.body)`), true);
 });
+
+test("Ledger taxonomy badges, env/project filters, drift indicator, and classification/privileged proposals work", async () => {
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      revision: 12,
+      inventory: "inv-digest-12",
+      devices: [
+        {
+          id: "1",
+          name: "alice-laptop",
+          email: "alice@example.com",
+          approved: true,
+          eligible: true,
+          device_class: "personal",
+          taxonomy: { asset_type: "personal-device", asset_role: "laptop", hosting: "mobile", country: "unknown", environment: "prod", projects: ["mashreq"] },
+          privileged_approved: false,
+          can_edit_taxonomy: true,
+          can_set_privileged: true,
+        },
+        {
+          id: "2",
+          name: "uat-srv",
+          email: "",
+          approved: true,
+          eligible: true,
+          device_class: "workload",
+          taxonomy: { asset_type: "server", asset_role: "uat-server", hosting: "hetzner", country: "germany", environment: "uat", projects: ["mashreq"] },
+          can_edit_taxonomy: true,
+          can_set_privileged: false,
+        },
+      ],
+      proposals: [
+        {
+          id: "prop-priv-1",
+          revision: 12,
+          status: "pending",
+          actor: "admin@example.com",
+          created_at: "2026-12-17T10:00:00Z",
+          comment: "Grant privileged access to alice-laptop",
+          privileged_only: true,
+          taxonomy_changes: [{ device_id: "1", privileged_approved: true }],
+          plan: { device_ids: ["1", "2"], teams: [], grants: [] },
+        },
+      ],
+      proposal_taxonomy: {
+        "prop-priv-1": [
+          {
+            device_id: "1",
+            before_class: "personal",
+            after_class: "personal",
+            before_privileged: false,
+            after_privileged: true,
+          },
+        ],
+      },
+      proposal_diffs: {},
+      proposal_edges: {},
+      proposal_ssh_access: {},
+    },
+    nodes: [
+      {
+        id: "1",
+        givenName: "alice-laptop",
+        name: "alice-laptop",
+        ipAddresses: ["100.64.0.10"],
+        user: { id: "1", name: "alice", email: "alice@example.com" },
+        online: true,
+        assetType: "personal-device",
+        assetRole: "laptop",
+        location: "mobile",
+        country: "unknown",
+        environment: "prod",
+        projects: ["mashreq"],
+        taxonomySource: "ledger",
+        taxonomyDrift: true,
+      },
+      {
+        id: "2",
+        givenName: "uat-srv",
+        name: "uat-srv",
+        ipAddresses: ["100.64.0.20"],
+        user: { id: "2", name: "srv", email: "" },
+        online: true,
+        assetType: "server",
+        assetRole: "uat-server",
+        location: "hetzner",
+        country: "germany",
+        environment: "uat",
+        projects: ["mashreq"],
+        taxonomySource: "ledger",
+        taxonomyDrift: false,
+      },
+    ],
+  };
+
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+  const rows = () => h.element("main").querySelectorAll("tbody tr");
+  assert.match(rows()[0].textContent, /Taxonomy drift/);
+  assert.match(rows()[0].textContent, /Env: Prod/);
+
+  // Filter by env:uat and project:mashreq
+  const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
+  search.value = "env:uat project:mashreq";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent), ["uat-srv"]);
+
+  // Clear filter, open alice-laptop drawer, submit classification proposal.
+  search.value = "";
+  await search.dispatch("input");
+  await rows().find((r) => r.textContent.includes("alice-laptop")).querySelector(".device-link").dispatch("click");
+  assert.match(h.element("drawer").textContent, /Approval ledger \(differs from inventory file\)/);
+  assert.match(h.element("drawer").textContent, /Standard only \(not authorized\)/);
+
+  const editTaxBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Edit classification…");
+  assert.ok(editTaxBtn, "expected Edit classification… button in drawer");
+  await editTaxBtn.dispatch("click");
+  h.element("modal").querySelector("#taxonomy-country").value = "germany";
+  h.element("modal").querySelector("#taxonomy-projects").value = "mashreq, rakuten";
+  const proposeTaxBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose classification");
+  await proposeTaxBtn.dispatch("click");
+  const taxReq = h.take("/api/workflow/taxonomy-propose");
+  const taxBody = JSON.parse(taxReq.options.body);
+  assert.equal(taxBody.taxonomy_changes[0].taxonomy.country, "germany");
+  assert.deepEqual(taxBody.taxonomy_changes[0].taxonomy.projects, ["mashreq", "rakuten"]);
+  taxReq.reply({ ok: true, proposal_id: "p-tax" });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await settle();
+
+  // Reopen drawer and submit separate privileged access proposal.
+  await rows().find((r) => r.textContent.includes("alice-laptop")).querySelector(".device-link").dispatch("click");
+  const privBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Grant privileged access…");
+  assert.ok(privBtn, "expected Grant privileged access… button in drawer");
+  await privBtn.dispatch("click");
+  const proposePrivBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose privileged access");
+  await proposePrivBtn.dispatch("click");
+  const privReq = h.take("/api/workflow/privileged-propose");
+  const privBody = JSON.parse(privReq.options.body);
+  assert.equal(privBody.taxonomy_changes[0].privileged_approved, true);
+  privReq.reply({ ok: true, proposal_id: "p-priv", privileged_only: true });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await settle();
+
+  // Switch to #access and verify pending privileged proposal renders dedicated badge & diff.
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
+  const accessText = h.element("main").textContent;
+  assert.match(accessText, /Privileged access authorization changes/);
+  assert.match(accessText, /Separate privileged review/);
+  assert.match(accessText, /Privileged access: Standard → Authorized/);
+});
