@@ -330,6 +330,10 @@ func applyTaxonomyChangeToReceipt(r deviceReceipt, change taxonomyChange, who, n
 }
 
 func validateTaxonomyChanges(changes []taxonomyChange, privilegedOnly bool) error {
+	return validateTaxonomyChangesWithMode(changes, privilegedOnly, false)
+}
+
+func validateTaxonomyChangesWithMode(changes []taxonomyChange, privilegedOnly, isRollback bool) error {
 	if len(changes) == 0 {
 		return nil
 	}
@@ -355,14 +359,14 @@ func validateTaxonomyChanges(changes []taxonomyChange, privilegedOnly bool) erro
 		if c.PrivilegedApproved != nil && *c.PrivilegedApproved {
 			hasElevation = true
 		}
-		if privilegedOnly && c.Taxonomy != nil {
+		if !isRollback && privilegedOnly && c.Taxonomy != nil {
 			return errors.New("privileged access authorization must be reviewed separately from taxonomy changes")
 		}
 	}
-	if hasElevation && !privilegedOnly {
+	if !isRollback && hasElevation && !privilegedOnly {
 		return errors.New("granting privileged access authorization must be reviewed in a separate privileged proposal")
 	}
-	if privilegedOnly && len(changes) > 16 {
+	if !isRollback && privilegedOnly && len(changes) > 16 {
 		return errors.New("at most 16 devices may be changed in one privileged access proposal")
 	}
 	return nil

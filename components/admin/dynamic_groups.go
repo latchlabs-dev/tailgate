@@ -1226,7 +1226,7 @@ func (w *workflow) canonicalizeDynamicRulePrivilege(p *dynamicPolicy) {
 	}
 }
 
-func (w *workflow) validateDynamicPolicyContext(p dynamicPolicy, nodes []approvalNode, privilegedOnly bool) error {
+func (w *workflow) validateDynamicPolicyVerifiedUsers(p dynamicPolicy) error {
 	if err := p.validateStructure(); err != nil {
 		return err
 	}
@@ -1242,6 +1242,13 @@ func (w *workflow) validateDynamicPolicyContext(p dynamicPolicy, nodes []approva
 				return fmt.Errorf("identity group %q contains an unverified or revoked user", g.Name)
 			}
 		}
+	}
+	return nil
+}
+
+func (w *workflow) validateDynamicPolicyContext(p dynamicPolicy, nodes []approvalNode, privilegedOnly bool) error {
+	if err := w.validateDynamicPolicyVerifiedUsers(p); err != nil {
+		return err
 	}
 	current := normalizeDynamicPolicy(w.activeDynamicPolicy())
 	effective := w.effectiveBaselinePlan()

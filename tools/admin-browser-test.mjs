@@ -6908,3 +6908,66 @@ test("Privileged dynamic rules & SSH tab surfaces opt-in counts and submits sepa
   h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
   await settle();
 });
+
+test("History & rollback tab displays checkpoints, submits rollback-propose, and renders rollback badge", async () => {
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      revision: 42,
+      inventory: "inv-digest-42",
+      devices: [{ id: "1", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true, device_class: "personal" }],
+      dynamic_policy: { identity_groups: [], dynamic_groups: [], port_profiles: [], rules: [] },
+      checkpoints: [
+        { revision: 42, applied_at: "2026-12-17T12:10:00Z", actor: "admin@example.com", action: "dynamic policy approved", dynamic_rules: 0, dynamic_groups: 1, identity_groups: 1, classified_devices: 1 },
+        { revision: 40, applied_at: "2026-12-17T11:50:00Z", actor: "admin@example.com", action: "privileged dynamic policy approved", comment: "Known good SSH", dynamic_rules: 2, dynamic_groups: 2, identity_groups: 1, classified_devices: 1 },
+      ],
+      proposals: [{
+        id: "prop-rb-40",
+        revision: 42,
+        status: "pending",
+        actor: "admin@example.com",
+        created_at: "2026-12-17T12:12:00Z",
+        comment: "Rollback to revision 40",
+        rollback_from_revision: 40,
+        privileged_impact: true,
+        dynamic_policy: { identity_groups: [], dynamic_groups: [], port_profiles: [], rules: [] },
+        plan: { device_ids: ["1"], teams: [], grants: [] },
+      }],
+      proposal_dynamic_diffs: { "prop-rb-40": { added_rules: ["devops-ssh"] } },
+      proposal_diffs: {},
+      proposal_edges: { "prop-rb-40": { added_edges: [], removed_edges: [] } },
+      proposal_ssh_access: {},
+    },
+    nodes: [{ id: "1", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true }],
+  };
+
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
+  assert.match(h.element("main").textContent, /Rollback to revision 40/);
+
+  const histTab = h.element("main").querySelectorAll("button[role='tab']").find((b) => b.dataset.tab === "history");
+  assert.ok(histTab, "expected History & rollback tab");
+  await histTab.dispatch("click");
+  const text = h.element("main").textContent;
+  assert.match(text, /Rev 42/);
+  assert.match(text, /Rev 40/);
+  assert.match(text, /Known good SSH/);
+
+  const rbBtn = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Propose rollback…");
+  assert.ok(rbBtn, "expected Propose rollback… button on non-current checkpoint");
+  await rbBtn.dispatch("click");
+  h.element("modal").querySelector("#rollback-comment").value = "Restore rev 40";
+  const confirmRbBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose rollback to rev 40");
+  await confirmRbBtn.dispatch("click");
+  const req = h.take("/api/workflow/rollback-propose");
+  const body = JSON.parse(req.options.body);
+  assert.equal(body.rollback_revision, 40);
+  assert.equal(body.comment, "Restore rev 40");
+  req.reply({ ok: true, proposal_id: "p-rb", rollback_revision: 40 });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await settle();
+});

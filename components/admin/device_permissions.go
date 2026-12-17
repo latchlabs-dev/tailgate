@@ -308,6 +308,7 @@ func (a *app) setDeviceClass(ctx context.Context, id string, shared bool, revisi
 		w.mu.Unlock()
 		return err
 	}
+	w.recordCheckpoint(w.state, who, "updated device class for device "+id, "", prevClass+" -> "+r.effectiveDeviceClass())
 	w.mu.Unlock()
 	return a.reconcileWorkflow(ctx, false, who)
 }

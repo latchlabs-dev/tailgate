@@ -110,6 +110,7 @@ func (a *app) transferShared(ctx context.Context, t sharedTransfer, rev uint64, 
 		w.state = before
 		return nil, err
 	}
+	w.recordCheckpoint(w.state, who, "shared device login transferred", "", "device "+t.ID+" from "+t.From+" to "+t.To)
 	result["revision"] = w.state.Revision
 	result["status"] = "transferred"
 	return result, nil

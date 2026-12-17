@@ -85,11 +85,12 @@ type accessProposal struct {
 	InventoryPolicy   *inventoryPolicy       `json:"inventory_policy,omitempty"`
 	SSHAccess         *[]sshAccessPin        `json:"ssh_access,omitempty"`
 	SSHIdentityAccess *[]sshIdentityAccess   `json:"ssh_identity_access,omitempty"`
-	TaxonomyChanges   []taxonomyChange       `json:"taxonomy_changes,omitempty"`
-	PrivilegedOnly    bool                   `json:"privileged_only,omitempty"`
-	PrivilegedImpact  bool                   `json:"privileged_impact,omitempty"`
-	DynamicPolicy     *dynamicPolicy         `json:"dynamic_policy,omitempty"`
-	ID                string                 `json:"id"`
+	TaxonomyChanges      []taxonomyChange       `json:"taxonomy_changes,omitempty"`
+	PrivilegedOnly       bool                   `json:"privileged_only,omitempty"`
+	PrivilegedImpact     bool                   `json:"privileged_impact,omitempty"`
+	DynamicPolicy        *dynamicPolicy         `json:"dynamic_policy,omitempty"`
+	RollbackFromRevision uint64                 `json:"rollback_from_revision,omitempty"`
+	ID                   string                 `json:"id"`
 	Revision          uint64                 `json:"revision"`
 	Inventory         string                 `json:"inventory"`
 	Plan              accessPlan             `json:"plan"`
@@ -231,6 +232,7 @@ type workflowView struct {
 	DynamicGroupMembers  []dynamicGroupMembershipView   `json:"dynamic_group_members,omitempty"`
 	DynamicRuleMatches   []dynamicRuleMatchView         `json:"dynamic_rule_matches,omitempty"`
 	ProposalDynamicDiffs map[string]dynamicPolicyDiff   `json:"proposal_dynamic_diffs,omitempty"`
+	Checkpoints          []policyCheckpointView         `json:"checkpoints,omitempty"`
 }
 
 type teamDiff struct {
@@ -450,7 +452,7 @@ func loadWorkflow(path string) (*workflow, error) {
 		}
 	}
 	for _, prop := range w.state.Proposals {
-		if err := validateTaxonomyChanges(prop.TaxonomyChanges, prop.PrivilegedOnly); err != nil {
+		if err := validateTaxonomyChangesWithMode(prop.TaxonomyChanges, prop.PrivilegedOnly, prop.RollbackFromRevision > 0); err != nil {
 			w.store.close()
 			return nil, err
 		}
@@ -1201,6 +1203,7 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 		invSnap, invDigest, snapErr = invConfig.loadDetailedCached(now)
 		guardOK, guardMod, guardErr = w.guardStatus(time.Now())
 	}
+	checkpointViews := w.listCheckpointViews()
 	inventory := inventoryDigest(nodes)
 
 	w.mu.RLock()
@@ -1210,7 +1213,7 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventory, Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: projectProposalsForView(w.state.Proposals), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...), Invites: activeCompanyInvites(w.state.Invites, now)}
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventory, Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: projectProposalsForView(w.state.Proposals), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...), Invites: activeCompanyInvites(w.state.Invites, now), Checkpoints: checkpointViews}
 	for i := range v.Users {
 		v.Users[i].Role = a.userRole(v.Users[i].Email)
 	}
@@ -1528,7 +1531,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			return err
 		}
 	}
-	if err := validateTaxonomyChanges(p.TaxonomyChanges, p.PrivilegedOnly); err != nil {
+	if err := validateTaxonomyChangesWithMode(p.TaxonomyChanges, p.PrivilegedOnly, p.RollbackFromRevision > 0); err != nil {
 		return err
 	}
 	if p.DynamicPolicy != nil {
@@ -1640,12 +1643,20 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		evalW = sim
 	}
 	if p.DynamicPolicy != nil {
-		if p.PrivilegedOnly {
+		if p.RollbackFromRevision > 0 {
 			evalW.canonicalizeDynamicRulePrivilege(p.DynamicPolicy)
-		}
-		if err := evalW.validateDynamicPolicyContext(*p.DynamicPolicy, nodes, p.PrivilegedOnly); err != nil {
-			w.mu.RUnlock()
-			return err
+			if err := evalW.validateDynamicPolicyVerifiedUsers(*p.DynamicPolicy); err != nil {
+				w.mu.RUnlock()
+				return err
+			}
+		} else {
+			if p.PrivilegedOnly {
+				evalW.canonicalizeDynamicRulePrivilege(p.DynamicPolicy)
+			}
+			if err := evalW.validateDynamicPolicyContext(*p.DynamicPolicy, nodes, p.PrivilegedOnly); err != nil {
+				w.mu.RUnlock()
+				return err
+			}
 		}
 	}
 	if p.UserAccess == nil && !p.ClearUserAccess && len(w.state.UserAccess) > 0 {
@@ -1947,24 +1958,28 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	w.state.DenialVerified = false
 	w.state.Proposals[index].Status = "approved"
 	w.state.Revision++
-	if p.DynamicPolicy != nil {
+	auditAction := "approved"
+	if p.RollbackFromRevision > 0 {
+		auditAction = fmt.Sprintf("rollback approved (to revision %d)", p.RollbackFromRevision)
+	} else if p.DynamicPolicy != nil {
 		if p.PrivilegedOnly {
-			w.record(who, "privileged dynamic policy approved", p.ID)
+			auditAction = "privileged dynamic policy approved"
 		} else {
-			w.record(who, "dynamic policy approved", p.ID)
+			auditAction = "dynamic policy approved"
 		}
 	} else if len(p.TaxonomyChanges) > 0 {
-		action := "taxonomy approved"
+		auditAction = "taxonomy approved"
 		if p.PrivilegedOnly {
-			action = "privileged access approved"
+			auditAction = "privileged access approved"
 		} else if p.PrivilegedImpact {
-			action = "privileged taxonomy approved"
+			auditAction = "privileged taxonomy approved"
 		}
-		w.record(who, action, p.ID)
-	} else {
-		w.record(who, "approved", p.ID)
 	}
+	w.record(who, auditAction, p.ID)
 	err = w.store.write(w.state)
+	if err == nil {
+		w.recordCheckpoint(w.state, who, auditAction, p.ID, p.Comment)
+	}
 	w.mu.Unlock()
 	if err != nil {
 		return a.blockWorkflow("Policy applied but durable approval receipt could not be confirmed")
@@ -1983,6 +1998,10 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		} else {
 			respond(out, 200, v)
 		}
+		return
+	}
+	if r.Method == "GET" && r.URL.Path == "/api/workflow/checkpoints" {
+		respond(out, 200, map[string]any{"checkpoints": a.workflow.listCheckpointViews()})
 		return
 	}
 	if r.Method != "POST" || !a.o.accessWrites {
@@ -2006,6 +2025,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		InventoryPolicy     *inventoryPolicy  `json:"inventory_policy"`
 		TaxonomyChanges     []taxonomyChange  `json:"taxonomy_changes"`
 		DynamicPolicy       *dynamicPolicy    `json:"dynamic_policy"`
+		RollbackRevision    uint64            `json:"rollback_revision"`
 		Revision            uint64            `json:"revision"`
 		Inventory           string            `json:"inventory"`
 		Plan                accessPlan        `json:"plan"`
@@ -2036,6 +2056,23 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			_, err = a.transferShared(ctx, *in.Transfer, in.Revision, in.Inventory, actor(s), true)
 			if err == nil {
 				err = a.reconcileWorkflow(ctx, false, actor(s))
+			}
+		}
+	case "/api/workflow/rollback-propose":
+		var res rollbackProposalResult
+		res, err = a.proposeRollback(ctx, in.RollbackRevision, in.Revision, in.Inventory, in.Comment, actor(s))
+		if err == nil {
+			response["proposal_id"] = res.ProposalID
+			response["rollback_revision"] = res.RollbackRevision
+			response["dynamic_diff"] = res.DynamicDiff
+			response["taxonomy_diffs"] = res.TaxonomyDiffs
+			response["added_edges"] = res.AddedEdges
+			response["removed_edges"] = res.RemovedEdges
+			response["projected_ssh"] = res.ProjectedSSH
+			response["skipped_devices"] = res.SkippedDevices
+			response["skipped_users"] = res.SkippedUsers
+			if res.PrivilegedImpact {
+				response["privileged_impact"] = true
 			}
 		}
 	case "/api/workflow/dynamic-propose":
@@ -2692,6 +2729,9 @@ func (a *app) withdrawDevicesLockedWithScope(ctx context.Context, ids []string, 
 	w.state.Revision++
 	w.record(who, "revoked", joined)
 	err = w.store.write(w.state)
+	if err == nil {
+		w.recordCheckpoint(w.state, who, "revoked", joined, "Revoked devices "+joined)
+	}
 	w.mu.Unlock()
 	if err != nil {
 		return a.blockWorkflow("Revocation persistence was uncertain")

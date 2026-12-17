@@ -5953,6 +5953,27 @@ function privilegedDynamicRuleDialog(existingID) {
     el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit));
 }
 
+function proposeRollbackDialog(cp) {
+  const commentInput = el("input", { id: "rollback-comment", type: "text", maxlength: 512, placeholder: `Reason for rolling back to revision ${cp.revision}` });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const submit = button(`Propose rollback to rev ${cp.revision}`, "primary", () => {
+    const wf = data?.workflow;
+    if (!wf) return;
+    workflowAction("rollback-propose", {
+      revision: wf.revision,
+      inventory: wf.inventory,
+      rollback_revision: cp.revision,
+      comment: commentInput.value.trim(),
+    }, { errorEl: error, submitBtn: submit });
+  });
+  showDialog(`Propose rollback to revision ${cp.revision}`,
+    el("p", {}, `Creates a reviewable rollback proposal restoring dynamic groups, rules, and eligible device classifications from revision ${cp.revision} (${cp.action}). Revoked, expired, quarantined, or key-rotated devices and revoked users are never resurrected.`),
+    el("div", { class: "form-field" }, el("label", { for: "rollback-comment" }, "Review note"), commentInput),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit));
+}
+
 function dynamicAccessCard(w) {
   const pol = cloneDynamicPolicyState(w);
   const canWrite = Boolean(w.writes && !w.blocked && !w.writes_paused);
@@ -5998,6 +6019,7 @@ function dynamicAccessCard(w) {
   const stdRules = pol.rules.filter((r) => !isPrivRule(r));
   const privRules = pol.rules.filter((r) => isPrivRule(r));
 
+  const checkpoints = w.checkpoints || [];
   const panel = el("div", { class: "inventory-panel" });
   const tabs = [
     { id: "rules", label: `Standard rules (${stdRules.length})` },
@@ -6005,6 +6027,7 @@ function dynamicAccessCard(w) {
     { id: "groups", label: `Dynamic groups (${pol.dynamic_groups.length})` },
     { id: "identities", label: `Identity groups (${pol.identity_groups.length})` },
     { id: "profiles", label: `Port profiles (${pol.port_profiles.length + 1})` },
+    { id: "history", label: `History & rollback (${checkpoints.length})` },
   ];
   const renderTab = (tabId) => {
     dynamicActiveTab = tabId;
@@ -6147,6 +6170,36 @@ function dynamicAccessCard(w) {
                       next.identity_groups = next.identity_groups.filter((item) => item.name !== g.name);
                     }, `Remove identity group: ${g.name}`),
                   }, "Remove")))
+              : null);
+        })))));
+      return;
+    }
+    if (tabId === "history") {
+      if (!checkpoints.length) {
+        panel.replaceChildren(el("p", { class: "inventory-empty" }, "No policy checkpoints recorded yet. Checkpoints are captured automatically after each applied revision."));
+        return;
+      }
+      panel.replaceChildren(el("div", { class: "table-wrap" }, el("table", { class: "inventory-table" },
+        el("thead", {}, el("tr", {},
+          el("th", {}, "Revision"), el("th", {}, "Applied"), el("th", {}, "Actor & action"), el("th", {}, "Snapshot summary"),
+          canWrite ? el("th", { class: "inventory-actions-col" }, "Rollback") : null)),
+        el("tbody", {}, ...checkpoints.map((cp) => {
+          const isCurrent = cp.revision === w.revision;
+          const summary = `${cp.dynamic_rules || 0} rules · ${cp.dynamic_groups || 0} groups · ${cp.identity_groups || 0} teams · ${cp.classified_devices || 0} classified`;
+          return el("tr", {},
+            el("td", {},
+              el("strong", {}, `Rev ${cp.revision}`),
+              isCurrent ? el("div", {}, el("span", { class: "pill" }, "Current")) : null),
+            el("td", {}, humanDate(cp.applied_at)),
+            el("td", {},
+              el("div", {}, cp.action || "applied"),
+              el("div", { class: "secondary-text" }, cp.actor + (cp.comment ? " · " + cp.comment : ""))),
+            el("td", {}, summary),
+            canWrite
+              ? el("td", { class: "inventory-actions-col" },
+                  isCurrent
+                    ? el("span", { class: "secondary-text" }, "Active")
+                    : button("Propose rollback…", "secondary inventory-edit-btn", () => proposeRollbackDialog(cp)))
               : null);
         })))));
       return;
@@ -6484,7 +6537,10 @@ function approvals() {
       }));
   };
   section.append(card("Pending proposals", ...(w.proposals || []).filter(p => p.status === "pending").map(p => el("div", {class:"card"},
-    el("p", {}, p.comment || (p.inventory_policy ? "Inventory access policy change" : p.dynamic_policy ? "Dynamic groups and rules change" : p.privileged_only ? "Privileged access authorization change" : p.taxonomy_changes?.length ? "Device classification change" : "Access change")),
+    el("p", {}, p.comment || (p.rollback_from_revision ? `Rollback to revision ${p.rollback_from_revision}` : p.inventory_policy ? "Inventory access policy change" : p.dynamic_policy ? "Dynamic groups and rules change" : p.privileged_only ? "Privileged access authorization change" : p.taxonomy_changes?.length ? "Device classification change" : "Access change")),
+    p.rollback_from_revision
+      ? el("div", {}, el("span", { class: "pill amber" }, `Rollback to revision ${p.rollback_from_revision}`))
+      : null,
     el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
     taxonomyDiffCard((w.proposal_taxonomy || {})[p.id], Boolean(p.privileged_only || p.privileged_impact)),
     dynamicDiffCard((w.proposal_dynamic_diffs || {})[p.id], Boolean(p.privileged_only)),

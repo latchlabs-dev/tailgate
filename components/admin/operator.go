@@ -32,6 +32,7 @@ type operatorRequest struct {
 	TaxonomyChanges        []taxonomyChange     `json:"taxonomy_changes,omitempty"`
 	PrivilegedOnly         bool                 `json:"privileged_only,omitempty"`
 	DynamicPolicy          *dynamicPolicy       `json:"dynamic_policy,omitempty"`
+	RollbackRevision       uint64               `json:"rollback_revision,omitempty"`
 	Actor                  string               `json:"actor"`
 	Revision               uint64               `json:"revision"`
 	Inventory              string               `json:"inventory"`
@@ -104,7 +105,7 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
 	if request.Transfer != nil {
-		if request.DeviceClass != nil || len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly || request.DynamicPolicy != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
+		if request.DeviceClass != nil || len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly || request.DynamicPolicy != nil || request.RollbackRevision > 0 || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
 			return nil, errors.New("review shared login transfer separately")
 		}
 		result, err := a.transferShared(ctx, *request.Transfer, request.Revision, request.Inventory, request.Actor, apply)
@@ -116,6 +117,98 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if request.RollbackRevision > 0 {
+		if request.DynamicPolicy != nil || len(request.TaxonomyChanges) > 0 || request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
+			return nil, errors.New("rollback must be reviewed separately")
+		}
+		w.mu.RLock()
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			w.mu.RUnlock()
+			return nil, errors.New("restore workflow before rolling back")
+		}
+		if w.state.WritesPaused || w.state.Degraded != "" {
+			w.mu.RUnlock()
+			return nil, errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+		}
+		cpPath := w.checkpointPath()
+		w.mu.RUnlock()
+		ledger, err := readCheckpointsFile(cpPath)
+		if err != nil {
+			return nil, err
+		}
+		var target *policyCheckpoint
+		for i := range ledger.Checkpoints {
+			if ledger.Checkpoints[i].Revision == request.RollbackRevision {
+				cpCopy := ledger.Checkpoints[i]
+				target = &cpCopy
+				break
+			}
+		}
+		if target == nil {
+			return nil, errors.New("checkpoint for requested rollback_revision not found")
+		}
+		w.mu.RLock()
+		revision := w.state.Revision
+		blocked := w.state.Blocked
+		nextDyn, taxChanges, nextPlan, nextReceipts, skippedDevices, skippedUsers, privImpact, err := w.planRollbackToCheckpoint(*target, nodes, request.Actor, time.Now().UTC().Format(time.RFC3339))
+		if err != nil {
+			w.mu.RUnlock()
+			return nil, err
+		}
+		sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
+		sim.state.Receipts = nextReceipts
+		currentDyn := normalizeDynamicPolicy(w.activeDynamicPolicy())
+		beforeDyn := w.compileDynamicPolicy(w.effectiveBaselinePlan(), w.state.Receipts, currentDyn)
+		afterEff := copyPlan(nextPlan)
+		for qid := range w.state.Quarantined {
+			afterEff = withoutDevice(afterEff, qid)
+		}
+		afterDyn := sim.compileDynamicPolicy(afterEff, nextReceipts, nextDyn)
+		addedEdges, removedEdges := diffAllEdges(w.state.Plan, beforeDyn.Edges, nextPlan, afterDyn.Edges)
+		projectedSSH := mergeSSHStatuses(sim.sshAccessProjected(nextPlan, nodes), afterDyn.SSHStatuses)
+		dynDiff := diffDynamicPolicies(currentDyn, nextDyn)
+		taxDiffs := w.taxonomyProposalDiffs(taxChanges)
+		w.mu.RUnlock()
+		inventory := inventoryDigest(nodes)
+		if !apply {
+			return map[string]any{
+				"revision":          revision,
+				"inventory":         inventory,
+				"rollback_revision": request.RollbackRevision,
+				"dynamic_diff":      dynDiff,
+				"taxonomy_diffs":    taxDiffs,
+				"added_edges":       addedEdges,
+				"removed_edges":     removedEdges,
+				"projected_ssh":     projectedSSH,
+				"skipped_devices":   skippedDevices,
+				"skipped_users":     skippedUsers,
+				"privileged_impact": privImpact,
+				"blocked":           blocked,
+				"apply":             false,
+			}, nil
+		}
+		if request.Revision != revision || request.Inventory != inventory {
+			return nil, errors.New("operator request inventory or revision changed; review again")
+		}
+		res, err := a.proposeRollback(ctx, request.RollbackRevision, request.Revision, request.Inventory, request.Comment, request.Actor)
+		if err != nil {
+			return nil, err
+		}
+		if err := a.applyProposal(ctx, res.ProposalID, request.Actor); err != nil {
+			return nil, err
+		}
+		w.mu.RLock()
+		finalRevision := w.state.Revision
+		w.mu.RUnlock()
+		return map[string]any{
+			"revision":          finalRevision,
+			"proposal":          res.ProposalID,
+			"status":            "approved",
+			"rollback_revision": request.RollbackRevision,
+			"skipped_devices":   res.SkippedDevices,
+			"skipped_users":     res.SkippedUsers,
+		}, nil
 	}
 	if request.DynamicPolicy != nil {
 		if len(request.TaxonomyChanges) > 0 || request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
