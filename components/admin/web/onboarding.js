@@ -31,6 +31,17 @@
     return "macOS";
   }
 
+  function platformForDevice(os, userAgent) {
+    const raw = typeof os === "string" ? os.trim() : "";
+    if (!raw) return detectPlatform(userAgent);
+    if (/^(ios|iphone|ipad|ipados|tvos)\b|iPhone|iPad|iPod|\biOS\b/i.test(raw)) return "iOS";
+    if (/android/i.test(raw)) return "Android";
+    if (/windows|\bwin(32|64)?\b/i.test(raw)) return "Windows";
+    if (/macos|darwin|mac\s*os|osx/i.test(raw)) return "macOS";
+    if (/linux|ubuntu|debian|fedora|centos|rhel|arch|alpine|nixos|chrome\s*os|cros/i.test(raw)) return "Linux";
+    return detectPlatform(userAgent);
+  }
+
   function selectElementText(targetElement) {
     if (
       !targetElement ||
@@ -81,7 +92,65 @@
     }
   }
 
-  function platformSpec(platform, controlURL) {
+  function platformSpec(platform, controlURL, mode = "setup") {
+    if (mode === "reauth") {
+      switch (platform) {
+        case "Windows":
+          return {
+            guidance:
+              "Open PowerShell or Command Prompt and run this command (if you use multiple Tailscale accounts, switch to your company profile first):",
+            command: "tailscale up --force-reauth",
+            copyLabel: "Copy command",
+            copiedName: "Windows command",
+            mobile: false,
+          };
+        case "Linux":
+          return {
+            guidance:
+              "Open your terminal and run this command (if you use multiple Tailscale accounts, switch to your company profile first):",
+            command: "sudo tailscale up --force-reauth",
+            copyLabel: "Copy command",
+            copiedName: "Linux command",
+            mobile: false,
+          };
+        case "iOS":
+          return {
+            guidance: "Re-authenticate this device in the Tailscale app on your iPhone or iPad:",
+            steps: [
+              "Open Tailscale on your iPhone or iPad.",
+              "Tap the expired-key prompt or open Settings → Accounts and select Re-authenticate (or Sign in again).",
+              "Confirm the company server URL below and sign in with your company Google account.",
+            ],
+            command: controlURL,
+            copyLabel: "Copy server URL",
+            copiedName: "Server URL",
+            mobile: true,
+          };
+        case "Android":
+          return {
+            guidance: "Re-authenticate this device in the Tailscale app on your Android device:",
+            steps: [
+              "Open Tailscale on your Android device.",
+              "Tap the expired-key prompt or open Settings → Accounts and select Re-authenticate (or Sign in again).",
+              "Confirm the company server URL below and sign in with your company Google account.",
+            ],
+            command: controlURL,
+            copyLabel: "Copy server URL",
+            copiedName: "Server URL",
+            mobile: true,
+          };
+        case "macOS":
+        default:
+          return {
+            guidance:
+              "Open Terminal on your Mac and run this command (if you use multiple Tailscale accounts, switch to your company profile first):",
+            command: "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth",
+            copyLabel: "Copy command",
+            copiedName: "macOS command",
+            mobile: false,
+          };
+      }
+    }
     switch (platform) {
       case "Windows":
         return {
@@ -143,11 +212,13 @@
   function renderOnboardingPanel(options = {}) {
     const {
       controlURL = "",
+      mode = "setup",
       onStatus = null,
       onPlatformChange = null,
       userAgent,
       initialPlatform,
     } = options;
+    const panelMode = mode === "reauth" ? "reauth" : "setup";
     const prefix = `onboarding-${++panelCounter}`;
     const panelId = `${prefix}-panel`;
 
@@ -205,7 +276,7 @@
     const guidanceEl = el("p", { class: "onboarding-guidance" });
     const mobileStepsEl = el("ol", { class: "onboarding-mobile-steps" });
     const commandCode = el("code", { class: "onboarding-command" });
-    let activeSpec = platformSpec("macOS", controlURL);
+    let activeSpec = platformSpec("macOS", controlURL, panelMode);
 
     const copyCommandButton = el(
       "button",
@@ -250,7 +321,7 @@
 
     const selectPlatform = (platform, { focus = false, notify = false } = {}) => {
       activePlatform = PLATFORMS.includes(platform) ? platform : "macOS";
-      activeSpec = platformSpec(activePlatform, controlURL);
+      activeSpec = platformSpec(activePlatform, controlURL, panelMode);
       let activeTabId = "";
       for (const item of tabButtons) {
         const selected = item.platform === activePlatform;
@@ -327,6 +398,7 @@
   globalThis.TailgateOnboarding = {
     PLATFORMS,
     detectPlatform,
+    platformForDevice,
     copyText,
     renderOnboardingPanel,
   };

@@ -139,6 +139,35 @@ type memberDevice struct {
 	Version   string   `json:"version,omitempty"`
 }
 
+func parseValidExpiry(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil || t.IsZero() {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func earlierExpiry(a, b string) string {
+	ta, oka := parseValidExpiry(a)
+	tb, okb := parseValidExpiry(b)
+	switch {
+	case oka && okb:
+		if tb.Before(ta) {
+			return b
+		}
+		return a
+	case oka:
+		return a
+	case okb:
+		return b
+	default:
+		return ""
+	}
+}
+
 func memberRequestsView(requests []companyRequest, subject string) ([]companyRequest, bool) {
 	mine := []companyRequest{}
 	approved := false
@@ -226,11 +255,16 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 					if _, isWorkload := w.workloads[n.ID]; isWorkload {
 						owned = false
 					}
-					if receipt, ok := w.state.Receipts[n.ID]; ok {
+					receipt, hasReceipt := w.state.Receipts[n.ID]
+					if hasReceipt {
 						owned = !receipt.Workload && receipt.Original.Email == s.email && googleSubject(receipt.ProviderID) == s.subject && receipt.Fingerprint == nodeFingerprint(n)
 					}
 					if !owned {
 						continue
+					}
+					deviceExpiry := n.Expiry
+					if hasReceipt && !receipt.Workload {
+						deviceExpiry = earlierExpiry(n.Expiry, receipt.effectiveExpiry())
 					}
 					name := n.GivenName
 					if name == "" {
@@ -240,7 +274,7 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 					if slices.Contains(w.state.Plan.Devices, n.ID) {
 						if ok, _ := w.eligible(n); ok {
 							status = "approved"
-						} else if _, quarantined := w.state.Quarantined[n.ID]; quarantined {
+						} else {
 							status = "quarantined"
 						}
 					}
@@ -255,7 +289,7 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 						Online:    n.Online,
 						IPs:       ips,
 						LastSeen:  n.LastSeen,
-						Expiry:    n.Expiry,
+						Expiry:    deviceExpiry,
 						OS:        plainNodes[i].OS,
 						OSVersion: plainNodes[i].OSVersion,
 						Version:   plainNodes[i].Version,

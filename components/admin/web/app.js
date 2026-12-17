@@ -5,6 +5,7 @@ const main = document.querySelector("#main"),
 const POLL_INTERVAL_MS = 30000,
   FRESHNESS_INTERVAL_MS = 15000;
 let data = null,
+  snapshotETag = "",
   csrf = "",
   query = "",
   filter = "all",
@@ -183,6 +184,32 @@ const deviceName = (n) => n.givenName || n.name || "Unnamed device";
 const devicePlatform = (n) => [n.model, [n.os, n.osVersion].filter(Boolean).join(" ")].filter(Boolean).join(" · ") || "Device details not reported";
 const noExpiry = (n) => !n.expiry || n.expiry.startsWith("0001-");
 const expired = (n) => !noExpiry(n) && new Date(n.expiry) < new Date();
+const daysUntil = (value) => {
+  if (!value || value.startsWith("0001-")) return null;
+  const ts = Date.parse(value);
+  if (!Number.isFinite(ts)) return null;
+  return Math.ceil((ts - Date.now()) / 86400000);
+};
+const expiryDaysRemaining = (n) => (noExpiry(n) ? null : daysUntil(n.expiry));
+const workflowDeviceFor = (n, approvalById) => {
+  if (!data?.workflow) return null;
+  if (approvalById instanceof Map) return approvalById.get(n.id) || null;
+  return (data.workflow.devices || []).find((d) => d.id === n.id) || null;
+};
+const effectiveExpiryDays = (n, wfDevice) => {
+  const candidates = [];
+  const headscaleDays = expiryDaysRemaining(n);
+  if (headscaleDays !== null && headscaleDays > 0) candidates.push(headscaleDays);
+  if (wfDevice?.approval_expiry && !wfDevice.expiry_disabled) {
+    const approvalDays = daysUntil(wfDevice.approval_expiry);
+    if (approvalDays !== null && approvalDays > 0) candidates.push(approvalDays);
+  }
+  return candidates.length ? Math.min(...candidates) : null;
+};
+const expiringSoon = (n, wfDevice) => {
+  const days = effectiveExpiryDays(n, wfDevice);
+  return days !== null && days > 0 && days <= 30;
+};
 const isDefaultRoute = (r) => r === "0.0.0.0/0" || r === "::/0";
 const approvedRoutes = (n) => n.approvedRoutes || [];
 const availableRoutes = (n) => n.availableRoutes || [];
@@ -248,8 +275,9 @@ function clearRefreshBanner() {
 }
 function showRefreshBanner(message) {
   clearRefreshBanner();
-  const updatedTime = data?.updatedAt
-    ? new Date(data.updatedAt).toLocaleTimeString(undefined, {
+  const updatedSource = lastUpdatedAt || data?.updatedAt;
+  const updatedTime = updatedSource
+    ? new Date(updatedSource).toLocaleTimeString(undefined, {
         hour: "2-digit",
         minute: "2-digit",
       })
@@ -305,6 +333,16 @@ function formatFreshness(timestamp) {
   if (mins < 60) return `Updated ${mins}m ago`;
   if (mins < 1440) return `Updated ${Math.floor(mins / 60)}h ago`;
   return `Updated ${Math.floor(mins / 1440)}d ago`;
+}
+function updateUpdatedTimestamp(timestamp) {
+  const updated = document.querySelector("#updated");
+  if (!updated || !timestamp) return;
+  updated.textContent =
+    "Updated " +
+    new Date(timestamp).toLocaleTimeString(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
 }
 function updateFreshnessLabel() {
   const label = document.querySelector("#freshness-label");
@@ -378,6 +416,7 @@ function clearProtectedState() {
   selectedDevices.clear();
   clearLiveStatusTimers();
   data = null;
+  snapshotETag = "";
   csrf = "";
   query = "";
   filter = "all";
@@ -423,24 +462,34 @@ function clearProtectedState() {
   );
   document.title = "Sign in · Tailgate";
 }
-async function request(path, body, { revokeSession = false } = {}) {
+async function request(
+  path,
+  body,
+  { revokeSession = false, ifNoneMatch = "", returnMeta = false } = {},
+) {
   const epoch = authEpoch,
     controller = new AbortController();
   // The sign-out request must revoke its original cookie after local clearing.
   // All other pending results belong to the current authentication epoch.
   if (!revokeSession) pendingRequests.add(controller);
   try {
+    const headers =
+      body === undefined
+        ? {}
+        : { "Content-Type": "application/json", "X-CSRF-Token": csrf };
+    if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
     const response = await fetch(path, {
       method: body === undefined ? "GET" : "POST",
       credentials: "same-origin",
-      headers:
-        body === undefined
-          ? {}
-          : { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
     if (!revokeSession && epoch !== authEpoch) throw new StaleRequest();
+    const etag = response.headers?.get?.("ETag") || "";
+    if (response.status === 304) {
+      return returnMeta ? { notModified: true, etag, value: null } : null;
+    }
     const value = await response.json();
     if (!revokeSession && epoch !== authEpoch) throw new StaleRequest();
     if (response.status === 401 && path !== "/api/login") {
@@ -448,7 +497,7 @@ async function request(path, body, { revokeSession = false } = {}) {
       throw new Error("Sign in to continue");
     }
     if (!response.ok) throw new Error(value.error || "The request failed");
-    return value;
+    return returnMeta ? { notModified: false, etag, value } : value;
   } finally {
     pendingRequests.delete(controller);
   }
@@ -574,7 +623,13 @@ function parseMachineQuery(raw) {
   }
   return { qualifiers, terms };
 }
-function matchesMachineQualifier(n, { key, value }, approval, isExpired = expired(n)) {
+function matchesMachineQualifier(
+  n,
+  { key, value },
+  approval,
+  isExpired = expired(n),
+  wfDevice = workflowDeviceFor(n),
+) {
   switch (key) {
     case "os":
       return [n.os, n.osVersion]
@@ -610,6 +665,12 @@ function matchesMachineQualifier(n, { key, value }, approval, isExpired = expire
       )
         return !n.online;
       if (value === "expired") return isExpired;
+      if (
+        value === "expiring-soon" ||
+        value === "expiringsoon" ||
+        value === "expiring"
+      )
+        return !isExpired && expiringSoon(n, wfDevice);
       return false;
     case "property": {
       const prop = value.replace(/\s+/g, "-");
@@ -629,6 +690,12 @@ function matchesMachineQualifier(n, { key, value }, approval, isExpired = expire
       )
         return noExpiry(n);
       if (prop === "expired") return isExpired;
+      if (
+        prop === "expiring-soon" ||
+        prop === "expiringsoon" ||
+        prop === "expiring"
+      )
+        return !isExpired && expiringSoon(n, wfDevice);
       if (prop === "tagged" || prop === "tag")
         return (n.tags || []).length > 0;
       return false;
@@ -672,9 +739,17 @@ function machineHaystack(n, approval) {
     .join(" ")
     .toLowerCase();
 }
-function matchesMachineQuery(n, parsed, approval, haystack, isExpired = expired(n)) {
+function matchesMachineQuery(
+  n,
+  parsed,
+  approval,
+  haystack,
+  isExpired = expired(n),
+  wfDevice = workflowDeviceFor(n),
+) {
   for (const q of parsed.qualifiers) {
-    if (!matchesMachineQualifier(n, q, approval, isExpired)) return false;
+    if (!matchesMachineQualifier(n, q, approval, isExpired, wfDevice))
+      return false;
   }
   if (!parsed.terms.length) return true;
   const text = haystack ?? machineHaystack(n, approval);
@@ -774,8 +849,13 @@ function badges(n, approvalById, isExpired = expired(n)) {
         approval.label,
       ),
     );
+  const wfDevice = workflowDeviceFor(n, approvalById);
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
-  if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
+  else if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
+  if (!isExpired && expiringSoon(n, wfDevice)) {
+    const days = effectiveExpiryDays(n, wfDevice);
+    values.push(el("span", { class: "badge amber" }, `Expires in ${days}d`));
+  }
   if (hasPendingRoutes(n))
     values.push(el("span", { class: "badge amber" }, "Pending routes"));
   return values.length ? el("div", { class: "badges" }, values) : null;
@@ -1066,7 +1146,16 @@ function closeActions(details) {
 function canEditRoutes() {
   return Boolean(data?.writes && (!data.workflow || data.workflow.writes));
 }
-function actions(n) {
+function canEditKeyExpiry() {
+  return Boolean(
+    data?.writes &&
+      (!data.workflow ||
+        (data.workflow.writes &&
+          !data.workflow.blocked &&
+          !data.workflow.writes_paused)),
+  );
+}
+function actions(n, wfDevice) {
   const summary = el(
     "summary",
     {
@@ -1103,11 +1192,18 @@ function actions(n) {
     );
   }
   if (data.writes) {
-    for (const [title, action] of [
-      ["Rename…", "rename"],
-      ["Expire access…", "expire"],
-      ["Remove…", "delete"],
-    ])
+    const items = [["Rename…", "rename"]];
+    const receipt = wfDevice ?? workflowDeviceFor(n);
+    const isWorkload = receipt?.device_class === "workload";
+    if (canEditKeyExpiry() && !expired(n) && !(noExpiry(n) && isWorkload)) {
+      items.push(
+        noExpiry(n)
+          ? ["Enable key expiry…", "enable-expiry"]
+          : ["Disable key expiry…", "disable-expiry"],
+      );
+    }
+    items.push(["Expire access…", "expire"], ["Remove…", "delete"]);
+    for (const [title, action] of items)
       menu.append(
         button(title, action === "delete" ? "remove" : "", () => {
           details.open = false;
@@ -1205,6 +1301,20 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
         ]
       : []),
   ];
+  const expiryDays = expiryDaysRemaining(n);
+  const keyExpiresValue = noExpiry(n)
+    ? "No expiry"
+    : !expired(n) && expiryDays !== null && expiryDays <= 30
+      ? [
+          humanDate(n.expiry),
+          " ",
+          el(
+            "span",
+            { class: "expiry-soon-text" },
+            `(in ${expiryDays} ${expiryDays === 1 ? "day" : "days"})`,
+          ),
+        ]
+      : humanDate(n.expiry);
   const detailRows = [
     ["Reported hostname", n.name || "Not reported"],
     ["Model", n.model || "Not reported"],
@@ -1214,11 +1324,26 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     ["Client version", n.version || "Not reported"],
     ["Created", humanDate(n.createdAt)],
     ["Last seen", n.online ? "Connected" : humanDate(n.lastSeen)],
-    ["Key expires", noExpiry(n) ? "No expiry" : humanDate(n.expiry)],
+    ["Key expires", keyExpiresValue],
   ];
   if (receipt?.approval_expiry) {
-    detailRows.push(["Approval expires", receipt.expiry_disabled
-      ? "Disabled" : humanDate(receipt.approval_expiry)]);
+    const approvalDays = receipt.expiry_disabled
+      ? null
+      : daysUntil(receipt.approval_expiry);
+    const approvalExpiresValue = receipt.expiry_disabled
+      ? "Disabled"
+      : approvalDays !== null && approvalDays > 0 && approvalDays <= 30
+        ? [
+            humanDate(receipt.approval_expiry),
+            " ",
+            el(
+              "span",
+              { class: "expiry-soon-text" },
+              `(in ${approvalDays} ${approvalDays === 1 ? "day" : "days"})`,
+            ),
+          ]
+        : humanDate(receipt.approval_expiry);
+    detailRows.push(["Approval expires", approvalExpiresValue]);
   }
   if (receipt?.device_class && receipt.device_class !== "workload") {
     detailRows.push(["Device class", receipt.exclude_user_grants
@@ -1422,6 +1547,37 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     );
   }
 
+  const isWorkload = receipt?.device_class === "workload";
+  const keyExpirySection =
+    canEditKeyExpiry() && !expired(n) && !(noExpiry(n) && isWorkload)
+      ? el(
+        "section",
+        { class: "drawer-key-expiry-section" },
+        el("h3", {}, "Key expiry"),
+        el(
+          "div",
+          { class: "drawer-key-expiry-row" },
+          el(
+            "p",
+            { class: "drawer-key-expiry-desc" },
+            noExpiry(n)
+              ? "Key expiry is disabled. Re-enable 90-day key expiry to require periodic re-authentication."
+              : "Exempt servers, exit nodes, or routers from 90-day key expiry.",
+          ),
+          button(
+            noExpiry(n) ? "Enable key expiry…" : "Disable key expiry…",
+            "secondary",
+            (e) =>
+              changeDevice(
+                n,
+                noExpiry(n) ? "enable-expiry" : "disable-expiry",
+                e?.currentTarget || e?.target,
+              ),
+          ),
+        ),
+      )
+    : null;
+
   openDrawer(
     [
       closeButton("Close device details", () => closeDrawer()),
@@ -1441,6 +1597,7 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       primaryDl,
       routeSection,
       el("section", { class: "drawer-details-section" }, el("h3", {}, "Device details"), detailDl),
+      keyExpirySection,
       copyRow,
       workflow?.writes && receipt?.can_toggle_expiry
         ? button(receipt.expiry_disabled ? "Enable approval expiry…" : "Disable approval expiry…",
@@ -1472,36 +1629,56 @@ function changeDevice(n, action, returnFocusTarget) {
       value: action === "rename" ? name : "",
     }),
     error = el("div", { class: "login-error", role: "alert" }),
+    isExpiryToggle = action === "disable-expiry" || action === "enable-expiry",
     title = {
       rename: "Rename device",
       expire: "Expire device access",
+      "disable-expiry": "Disable key expiry",
+      "enable-expiry": "Enable key expiry",
       delete: "Remove device",
     }[action];
   const explanation = {
     rename:
       "Use a short, descriptive name. This also changes its private DNS name.",
     expire: "The device will need to authenticate again to regain access.",
+    "disable-expiry": data.workflow
+      ? "This device's Headscale node key will not expire automatically. Tailgate approval expiry and workload pin deadlines still remain enforced."
+      : "This device's Headscale node key will not expire automatically.",
+    "enable-expiry":
+      "This device's Headscale node key will expire in 90 days and require re-authentication.",
     delete:
       "Remove this device from the network. It must enroll again to reconnect.",
   }[action];
+  const saveLabel = {
+    rename: "Save name",
+    expire: "Expire access",
+    "disable-expiry": "Disable key expiry",
+    "enable-expiry": "Enable key expiry",
+    delete: "Remove device",
+  }[action];
+  const saveVariant =
+    action === "rename" || action === "enable-expiry" ? "primary" : "danger";
   const save = button(
-    action === "rename"
-      ? "Save name"
-      : action === "expire"
-        ? "Expire access"
-        : "Remove device",
-    action === "rename" ? "primary" : "danger",
+    saveLabel,
+    saveVariant,
     async () => {
       const epoch = authEpoch;
       save.disabled = true;
       error.textContent = "";
       try {
-        await request(
-          `/api/machines/${n.id}/${action}`,
+        const endpoint = isExpiryToggle
+          ? `/api/machines/${n.id}/expiry`
+          : `/api/machines/${n.id}/${action}`;
+        const payload =
           action === "rename"
             ? { name: input.value }
-            : { confirmation: input.value },
-        );
+            : isExpiryToggle
+              ? {
+                  mode: action === "disable-expiry" ? "disable" : "enable",
+                  confirmation: input.value,
+                }
+              : { confirmation: input.value };
+        await request(endpoint, payload);
         if (epoch !== authEpoch) return;
         closeOverlaysForRefresh();
         await refresh();
@@ -1718,6 +1895,7 @@ function machines() {
     ["all", "All statuses"],
     ["online", "Connected"],
     ["offline", "Not connected"],
+    ["expiring-soon", "Expiring soon"],
     ["expired", "Expired"],
     ["pending-routes", "Pending routes"],
   ])
@@ -1863,6 +2041,7 @@ function machines() {
     if (isOnline && !isExpired) connectedCount++;
     const approval = deviceApproval(n, approvalById);
     const wfDevice = approvalById ? approvalById.get(n.id) : null;
+    const isExpiringSoon = !isExpired && expiringSoon(n, wfDevice);
     const haystack = machineHaystack(n, approval);
     let cb = null;
     let selectCell = null;
@@ -1948,7 +2127,7 @@ function machines() {
         ),
       ),
       el("td", {}, status(n, isExpired)),
-      el("td", {}, actions(n)),
+      el("td", {}, actions(n, wfDevice)),
     );
     return {
       node: n,
@@ -1961,8 +2140,10 @@ function machines() {
       lastSeenKey: lastSeenSortKey(n, isExpired),
       online: isOnline,
       expired: isExpired,
+      expiringSoon: isExpiringSoon,
       pendingRoutes,
       approval,
+      wfDevice,
       haystack,
       row,
       checkbox: cb,
@@ -2046,6 +2227,7 @@ function machines() {
           item.approval,
           item.haystack,
           item.expired,
+          item.wfDevice,
         ) &&
         (owner === "all" || item.ownerId === owner) &&
         (osFilter === "all" || item.os === osFilter) &&
@@ -2056,6 +2238,7 @@ function machines() {
         (filter === "all" ||
           (filter === "online" && item.online && !item.expired) ||
           (filter === "offline" && !item.online) ||
+          (filter === "expiring-soon" && item.expiringSoon) ||
           (filter === "expired" && item.expired) ||
           (filter === "pending-routes" && item.pendingRoutes))
       ) {
@@ -3745,12 +3928,7 @@ function render() {
   healthLink.className = "local-badge health-summary" + (!data.demo && health.healthy ? " healthy" : !data.demo && (paused || degraded || health.checks.length) ? " attention" : "");
   healthLink.setAttribute("href", paused || degraded ? "#access" : "#settings");
   healthLink.setAttribute("aria-label", healthLink.textContent + (paused || degraded ? ". Review access approvals" : ". View system health"));
-  document.querySelector("#updated").textContent =
-    "Updated " +
-    new Date(data.updatedAt).toLocaleTimeString(undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+  updateUpdatedTimestamp(data.updatedAt);
   updateFreshnessLabel();
   const alerts = operationalAlerts();
   const pending = pendingFocusRestore;
@@ -3775,13 +3953,33 @@ async function refresh({ background = false } = {}) {
   inFlightRefreshes++;
   setRefreshButtonState();
   try {
-    const snapshot = await request("/api/snapshot");
+    const useETag = background && Boolean(data && snapshotETag);
+    const result = await request("/api/snapshot", undefined, {
+      ifNoneMatch: useETag ? snapshotETag : "",
+      returnMeta: true,
+    });
     if (epoch !== authEpoch || currentRefresh !== refreshID) return;
     if (background && isUserBusy()) {
       pollDeferred = true;
       return;
     }
-    data = snapshot;
+    if (result.notModified) {
+      if (result.etag) snapshotETag = result.etag;
+      lastUpdatedAt = Date.now();
+      if (data) data.updatedAt = new Date(lastUpdatedAt).toISOString();
+      lastRefreshFailed = false;
+      pollDeferred = false;
+      clearRefreshBanner();
+      updateUpdatedTimestamp(lastUpdatedAt);
+      updateFreshnessLabel();
+      if (!document.hidden) {
+        schedulePoll();
+        scheduleFreshnessTimer();
+      }
+      return;
+    }
+    data = result.value;
+    snapshotETag = result.etag;
     lastUpdatedAt = Date.now();
     lastRefreshFailed = false;
     pollDeferred = false;
