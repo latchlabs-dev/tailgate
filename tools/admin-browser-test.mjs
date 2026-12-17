@@ -3417,6 +3417,52 @@ const machinesFilterFixture = {
   },
 };
 
+test("Machine inventory labels, filters and search stay independent of policy tags", async () => {
+  const h = await signedIn();
+  h.run(`Object.assign(data, ${JSON.stringify(machinesFilterFixture)});
+    Object.assign(data.nodes[0], {assetType:"personal-device", assetRole:"laptop", location:"mobile"});
+    Object.assign(data.nodes[1], {assetType:"server", assetRole:"database-server", location:"google-cloud", country:"united-arab-emirates"});
+    location.hash = "#machines"; render();`);
+  const rows = () => h.element("main").querySelectorAll("tbody tr .device-link").map(b => b.textContent);
+  const select = (name) => h.element("main").querySelectorAll("select").find(s => s.attributes.get("aria-label") === name);
+  const choose = async (name, value) => {
+    const control = select(name);
+    control.value = value;
+    await control.dispatch("change");
+  };
+  const search = h.element("main").querySelector('input[type="search"]');
+  const find = async (q) => {
+    search.value = q;
+    await search.dispatch("input");
+    return rows();
+  };
+  const table = h.element("main").querySelector("tbody");
+  assert.match(table.textContent, /ServerDatabase ServerGoogle CloudUnited Arab Emirates/);
+  assert.match(table.textContent, /Personal deviceLaptopMobileCountry unknown/);
+  assert.deepEqual(await find('hosting:"Google Cloud" role:database-server country:united-arab-emirates type:server'), ["linux-gw-2"]);
+  assert.deepEqual(await find("google-cloud"), ["linux-gw-2"]);
+  assert.deepEqual(await find("tag:google-cloud"), []);
+  assert.deepEqual(await find("tag:eng type:personal-device"), ["macbook-pro-alice"]);
+  await find("");
+  h.run('selectedDevices.add("10");');
+  await choose("Hosting", "google-cloud");
+  assert.equal(h.run("selectedDevices.size"), 0);
+  assert.deepEqual(rows(), ["linux-gw-2"]);
+  await choose("Country", "unknown");
+  assert.deepEqual(rows(), []);
+  await h.element("main").querySelector(".empty-reset").dispatch("click");
+  assert.equal(select("Hosting").value, "");
+  assert.equal(rows().length, 4);
+  await choose("Country", "unknown");
+  await choose("Role", "laptop");
+  assert.deepEqual(rows(), ["macbook-pro-alice"]);
+  h.run("render(); showDevice(data.nodes[0]);");
+  assert.equal(select("Country").value, "unknown");
+  assert.match(h.element("drawer").textContent, /CountryUnknown/);
+  await h.run("showLogin()");
+  assert.equal(h.run("Object.keys(assetFilters).length"), 0);
+});
+
 test("Machines parses structured qualifiers, quoted values, multi-token AND search, and unknown prefixes", async () => {
   const h = await signedIn();
   h.run(`Object.assign(data, ${JSON.stringify(machinesFilterFixture)}); location.hash = "#machines"; render();`);

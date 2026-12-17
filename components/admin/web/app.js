@@ -16,6 +16,7 @@ let data = null,
   sortBy = "name",
   sortDir = "asc",
   inventoryTag = "",
+  assetFilters = {},
   inventoryTab = "rules",
   userQuery = "",
   userRole = "all",
@@ -446,6 +447,7 @@ function clearProtectedState() {
   sortBy = "name";
   sortDir = "asc";
   inventoryTag = "";
+  assetFilters = {};
   inventoryTab = "rules";
   userQuery = "";
   userRole = "all";
@@ -606,7 +608,37 @@ function deviceApproval(n, approvalById) {
     reason: wf.reason || "",
   };
 }
+// Display-only inventory labels. Never infer permissions from these fields.
+const ASSET_FIELDS = [
+  { key: "assetType", title: "Asset type", query: "type" },
+  { key: "assetRole", title: "Role", query: "role" },
+  { key: "location", title: "Hosting", query: "hosting" },
+  { key: "country", title: "Country", query: "country" },
+];
+const assetValue = (n, key) => n[key] || "unknown";
+const assetLabels = new Map([
+  ["personal-device", "Personal device"], ["shared-device", "Shared device"],
+  ["on-prem", "On-prem"], ["aws", "AWS"], ["gpu", "GPU"], ["sql", "SQL"],
+]);
+function assetLabel(slug) {
+  return assetLabels.get(slug) || slug.split("-").map(
+    word => assetLabels.get(word) || word.charAt(0).toUpperCase() + word.slice(1),
+  ).join(" ");
+}
+function assetBadges(n) {
+  return el("div", { class: "asset-badges", role: "group", "aria-label": "Inventory labels" },
+    ...ASSET_FIELDS.map(({ key, title }) => {
+      const value = assetValue(n, key);
+      const label = assetLabel(value);
+      return el("span", {
+        class: "asset-badge" + (value === "unknown" ? " unclassified" : ""),
+        title: title + ": " + label,
+      }, value === "unknown" ? title + " unknown" : label);
+    }),
+  );
+}
 const MACHINE_QUALIFIERS = new Set([
+  ...ASSET_FIELDS.map(field => field.query),
   "os",
   "tag",
   "owner",
@@ -659,6 +691,11 @@ function matchesMachineQualifier(
   isExpired = expired(n),
   wfDevice = workflowDeviceFor(n),
 ) {
+  const field = ASSET_FIELDS.find(f => f.query === key);
+  if (field) {
+    const slug = assetValue(n, field.key);
+    return slug === value || assetLabel(slug).toLowerCase() === value;
+  }
   switch (key) {
     case "os":
       return [n.os, n.osVersion]
@@ -748,6 +785,10 @@ function matchesMachineQualifier(
 }
 function machineHaystack(n, approval) {
   return [
+    ...ASSET_FIELDS.flatMap(({ key }) => {
+      const value = assetValue(n, key);
+      return [value, assetLabel(value)];
+    }),
     deviceName(n),
     n.name,
     n.model,
@@ -1382,6 +1423,7 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
         ]
       : humanDate(n.expiry);
   const detailRows = [
+    ...ASSET_FIELDS.map(({ key, title }) => [title, assetLabel(assetValue(n, key))]),
     ["Reported hostname", n.name || "Not reported"],
     ["Model", n.model || "Not reported"],
     ["Operating system", [n.os, n.osVersion].filter(Boolean).join(" ") || "Not reported"],
@@ -1959,7 +2001,7 @@ function machines() {
   );
   const search = el("input", {
     type: "search",
-    placeholder: "Search machines, IPs, tags, or os:macos…",
+    placeholder: "Search machines, IPs, tags or labels…",
     "aria-label": "Search machines",
     maxlength: 200,
     value: query,
@@ -2016,6 +2058,22 @@ function machines() {
   for (const tag of options) tagSelect.append(el("option", {value: tag}, labels[tag] || tag));
   if (!options.includes(inventoryTag)) inventoryTag = "";
   tagSelect.value = inventoryTag;
+  const assetControls = ASSET_FIELDS.map(({ key, title }) => {
+    const values = new Set(data.nodes.map(n => assetValue(n, key)));
+    // Keep an active filter on refresh even if the last matching device disappears.
+    if (assetFilters[key]) values.add(assetFilters[key]);
+    const select = el("select", { "aria-label": title },
+      el("option", { value: "" }, "All"),
+      ...[...values].sort().map(value => el("option", { value }, assetLabel(value))),
+    );
+    select.value = assetFilters[key] || "";
+    select.addEventListener("change", () => {
+      assetFilters[key] = select.value;
+      selectedDevices.clear();
+      fill({ announce: true, debounce: false });
+    });
+    return el("label", {}, title, select);
+  });
   const hasActiveFilters = () =>
     Boolean(
       query.trim() ||
@@ -2023,6 +2081,7 @@ function machines() {
         owner !== "all" ||
         osFilter !== "all" ||
         inventoryTag !== "" ||
+        Object.values(assetFilters).some(Boolean) ||
         (data.workflow && approvalFilter !== "all"),
     );
   const resetFilters = () => {
@@ -2033,6 +2092,8 @@ function machines() {
     approvalFilter = "all";
     inventoryTag = "";
     tagSelect.value = "";
+    assetFilters = {};
+    for (const control of assetControls) control.querySelector("select").value = "";
     search.value = "";
     state.value = "all";
     ownerSelect.value = "all";
@@ -2157,6 +2218,7 @@ function machines() {
               { class: "secondary-text" },
               devicePlatform(n),
             ),
+            assetBadges(n),
             badges(n, approvalById, isExpired),
             diagnosticPillsRow(wfDevice),
             readinessRow(wfDevice, { compact: true }),
@@ -2305,6 +2367,7 @@ function machines() {
         ) &&
         (owner === "all" || item.ownerId === owner) &&
         (osFilter === "all" || item.os === osFilter) &&
+        ASSET_FIELDS.every(({ key }) => !assetFilters[key] || assetValue(item.node, key) === assetFilters[key]) &&
         (!inventoryTag || (tags[item.node.id] || []).includes(inventoryTag)) &&
         (!data.workflow ||
           approvalFilter === "all" ||
@@ -2397,9 +2460,13 @@ function machines() {
       ownerSelect,
       osSelect,
       approvalSelect,
-      clearBtn,
       ...(options.length ? [tagSelect] : []),
     ),
+    el("div", { class: "asset-filters", role: "group", "aria-label": "Inventory filters" },
+      ...assetControls,
+      clearBtn,
+    ),
+    el("p", { class: "asset-note" }, "Inventory labels describe machines. They do not grant access."),
     counts.element,
     data.writes ? bulkBar : null,
     list,
@@ -2633,6 +2700,7 @@ function openUserMachines(u) {
   osFilter = "all";
   approvalFilter = "all";
   inventoryTag = "";
+  assetFilters = {};
   closeDrawer({ restoreFocus: false });
   if (location.hash !== "#machines") {
     location.hash = "#machines";
