@@ -1832,17 +1832,17 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			w.mu.Unlock()
 			break
 		}
-		candidate := clonePlan(w.state.Plan)
-		candidate.Devices = append(candidate.Devices, in.ID)
+		candidatePlan := clonePlan(w.state.Plan)
+		candidatePlan.Devices = append(candidatePlan.Devices, in.ID)
 		if len(w.state.UserAccess) > 0 {
-			candidate = compileUserServices(candidate, w.state.UserAccess, nodes, w)
+			candidatePlan = compileUserServices(candidatePlan, w.state.UserAccess, nodes, w)
 		}
 		if len(w.state.Quarantined) > 0 {
-			if err = canonicalizePlan(&candidate); err != nil {
+			if err = canonicalizePlan(&candidatePlan); err != nil {
 				w.mu.Unlock()
 				break
 			}
-			effectiveCandidate := copyPlan(candidate)
+			effectiveCandidate := copyPlan(candidatePlan)
 			for qid := range w.state.Quarantined {
 				effectiveCandidate = withoutDevice(effectiveCandidate, qid)
 			}
@@ -1850,20 +1850,21 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 				w.mu.Unlock()
 				break
 			}
-		} else if err = validatePlan(&candidate, nodes, w); err != nil {
+		} else if err = validatePlan(&candidatePlan, nodes, w); err != nil {
 			w.mu.Unlock()
 			break
 		}
-		if len(w.state.Proposals) >= 128 {
-			pruned := []accessProposal{}
-			for _, p := range w.state.Proposals {
+		proposals := slices.Clone(w.state.Proposals)
+		if len(proposals) >= 128 {
+			pruned := make([]accessProposal, 0, len(proposals))
+			for _, p := range proposals {
 				if p.Status == "pending" {
 					pruned = append(pruned, p)
 				}
 			}
-			w.state.Proposals = pruned
+			proposals = pruned
 		}
-		if len(w.state.Proposals) >= 128 {
+		if len(proposals) >= 128 {
 			err = errors.New("pending proposal limit reached")
 			w.mu.Unlock()
 			break
@@ -1877,12 +1878,21 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			comment = fmt.Sprintf("Approve device %s (#%s)", displayName, target.ID)
 		}
 		id := randomToken()
-		planDiffResult := diffPlans(w.state.Plan, candidate)
-		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, candidate)
-		sshProjected := w.sshAccessProjected(candidate, nodes)
-		w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: candidate, Comment: comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
-		w.record(actor(s), "proposed", id)
-		err = w.store.write(w.state)
+		planDiffResult := diffPlans(w.state.Plan, candidatePlan)
+		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, candidatePlan)
+		sshProjected := w.sshAccessProjected(candidatePlan, nodes)
+		proposals = append(proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: candidatePlan, Comment: comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
+		audit := append(slices.Clone(w.state.Audit), workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: actor(s), Action: "proposed", Proposal: id, Revision: w.state.Revision})
+		if len(audit) > 512 {
+			audit = audit[len(audit)-512:]
+		}
+		candidate := w.state
+		candidate.Proposals = proposals
+		candidate.Audit = audit
+		err = w.store.write(candidate)
+		if err == nil {
+			w.state = candidate
+		}
 		w.mu.Unlock()
 		response["proposal_id"] = id
 		response["diff"] = planDiffResult

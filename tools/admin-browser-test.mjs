@@ -3559,3 +3559,106 @@ test("Approve device button disables while request is in flight and blocks doubl
   await firstClick;
   assert.equal(approveBtn.disabled, false);
 });
+
+test("planEditor drops emptied teams and grants in prunedPlan when unchecking sole member or sole destination", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [
+        { name: "solo-team", device_ids: ["1"] },
+        { name: "ops-team", device_ids: ["2"] },
+      ],
+      grants: [
+        { team: "solo-team", destination_ids: ["3"], ports: ["tcp:443"] },
+        { team: "ops-team", destination_ids: ["3"], ports: ["tcp:5432"] },
+      ],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+
+  // Uncheck device 1 (sole member of solo-team): solo-team and its grant are dropped from pruned draft, while ops-team + grant remain.
+  let dev1Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "1");
+  dev1Box.checked = false;
+  await dev1Box.dispatch("change");
+  let draft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(draft.teams, [{ name: "ops-team", device_ids: ["2"] }]);
+  assert.deepEqual(draft.grants, [{ team: "ops-team", destination_ids: ["3"], ports: ["tcp:5432"] }]);
+
+  // Also uncheck device 3 (sole destination of ops-team grant): ops-team stays, but ops-team grant is dropped.
+  let dev3Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "3");
+  dev3Box.checked = false;
+  await dev3Box.dispatch("change");
+  draft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(draft.teams, [{ name: "ops-team", device_ids: ["2"] }]);
+  assert.deepEqual(draft.grants, []);
+
+  // Re-checking devices 1 and 3 restores both teams and both grants non-destructively.
+  dev1Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "1");
+  dev1Box.checked = true;
+  await dev1Box.dispatch("change");
+  dev3Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "3");
+  dev3Box.checked = true;
+  await dev3Box.dispatch("change");
+  draft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(draft.teams, fixture.plan.teams);
+  assert.deepEqual(draft.grants, fixture.plan.grants);
+});
+
+test("planEditor blocks Submit for review when an existing team or grant edit card is open", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "3"],
+      teams: [{ name: "developers", device_ids: ["1"] }],
+      grants: [{ team: "developers", destination_ids: ["3"], ports: ["tcp:443"] }],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const submit = modal.querySelectorAll("button").find((b) => b.textContent === "Submit for review");
+  const modalErr = modal.querySelector(".modal-error");
+
+  // Open existing team edit card and type an invalid team name -> Submit is blocked without sending API request.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+  modal.querySelector("#plan-team-name").value = "INVALID_NAME";
+  await modal.querySelector("#plan-team-name").dispatch("input");
+  await submit.dispatch("click");
+  assert.equal(modalErr.hidden, false);
+  assert.match(modalErr.textContent, /open team editor/i);
+  assert.equal(h.requests.length, 0);
+
+  // Cancel discards edits without deleting the team and clears the error.
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(modalErr.hidden, true);
+  assert.deepEqual(JSON.parse(modal.querySelector("#plan-draft").value).teams, [{ name: "developers", device_ids: ["1"] }]);
+
+  // Open existing grant edit card and type an unadded port -> Submit is blocked without sending API request.
+  const grantsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "grants");
+  await grantsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+  modal.querySelector("#plan-allowed-ports").value = "tcp:8080";
+  await modal.querySelector("#plan-allowed-ports").dispatch("input");
+  await submit.dispatch("click");
+  assert.equal(modalErr.hidden, false);
+  assert.match(modalErr.textContent, /open grant editor/i);
+  assert.equal(h.requests.length, 0);
+
+  // Cancel closes the grant edit card and clears the error.
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(modalErr.hidden, true);
+});

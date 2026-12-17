@@ -1452,3 +1452,39 @@ func TestWorkflowDeviceApprove(t *testing.T) {
 		t.Fatalf("expected 409 for paused workflow, got %d %s", r.Code, r.Body.String())
 	}
 }
+
+func TestWorkflowDeviceApproveStoreWriteFailureLeavesStateUnchanged(t *testing.T) {
+	f := newApprovalFixture(t)
+	view, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("workflowSnapshot failed: %v", err)
+	}
+
+	f.a.workflow.mu.Lock()
+	origStorePath := f.a.workflow.store.path
+	origProposals := len(f.a.workflow.state.Proposals)
+	origAudit := len(f.a.workflow.state.Audit)
+	f.a.workflow.store.path = filepath.Join(t.TempDir(), "missing-dir", "state.json")
+	f.a.workflow.mu.Unlock()
+	t.Cleanup(func() {
+		f.a.workflow.mu.Lock()
+		f.a.workflow.store.path = origStorePath
+		f.a.workflow.mu.Unlock()
+	})
+
+	r := f.request("device-approve", map[string]any{"id": "1", "revision": view.Revision, "inventory": view.Inventory})
+	if r.Code != 409 {
+		t.Fatalf("expected 409 on store.write failure, got %d %s", r.Code, r.Body.String())
+	}
+
+	f.a.workflow.mu.RLock()
+	gotProposals := len(f.a.workflow.state.Proposals)
+	gotAudit := len(f.a.workflow.state.Audit)
+	f.a.workflow.mu.RUnlock()
+	if gotProposals != origProposals {
+		t.Fatalf("expected proposals count to remain %d after failed store.write, got %d", origProposals, gotProposals)
+	}
+	if gotAudit != origAudit {
+		t.Fatalf("expected audit count to remain %d after failed store.write, got %d", origAudit, gotAudit)
+	}
+}

@@ -2585,17 +2585,25 @@ function planEditor() {
 
   const prunedPlan = (state) => {
     const approved = new Set(state.device_ids);
-    const out = {
-      device_ids: [...state.device_ids],
-      teams: state.teams.map((t) => ({
+    const teams = state.teams
+      .map((t) => ({
         name: t.name,
         device_ids: t.device_ids.filter((id) => approved.has(id)),
-      })),
-      grants: state.grants.map((g) => ({
+      }))
+      .filter((t) => t.device_ids.length > 0);
+    const keptTeams = new Set(teams.map((t) => t.name));
+    const grants = state.grants
+      .filter((g) => keptTeams.has(g.team))
+      .map((g) => ({
         team: g.team,
         destination_ids: g.destination_ids.filter((id) => approved.has(id)),
         ports: [...g.ports],
-      })),
+      }))
+      .filter((g) => g.destination_ids.length > 0);
+    const out = {
+      device_ids: [...state.device_ids],
+      teams,
+      grants,
     };
     if (Array.isArray(state.device_grants) && state.device_grants.length) {
       const nextDeviceGrants = state.device_grants
@@ -2841,6 +2849,12 @@ function planEditor() {
     });
     renderMembers();
 
+    const cancelTeam = () => {
+      editingTeamIdx = null;
+      setError("");
+      renderPanel();
+    };
+
     const deleteTeam = () => {
       if (!isNew) {
         const removedName = planState.teams[idx].name;
@@ -2904,7 +2918,9 @@ function planEditor() {
         el(
           "div",
           { class: "plan-card-actions" },
-          button(isNew ? "Cancel" : "Delete team", "secondary danger-outline", deleteTeam),
+          ...(isNew
+            ? [button("Cancel", "secondary", cancelTeam)]
+            : [button("Delete team", "secondary danger-outline", deleteTeam), button("Cancel", "secondary", cancelTeam)]),
           button("Save team", "secondary", saveTeam),
         ),
       ),
@@ -3110,6 +3126,12 @@ function planEditor() {
       }
     });
 
+    const cancelGrant = () => {
+      editingGrantIdx = null;
+      setError("");
+      renderPanel();
+    };
+
     const deleteGrant = () => {
       if (!isNew) {
         planState.grants.splice(idx, 1);
@@ -3183,7 +3205,9 @@ function planEditor() {
         el(
           "div",
           { class: "plan-card-actions" },
-          button(isNew ? "Cancel" : "Delete grant", "secondary danger-outline", deleteGrant),
+          ...(isNew
+            ? [button("Cancel", "secondary", cancelGrant)]
+            : [button("Delete grant", "secondary danger-outline", deleteGrant), button("Cancel", "secondary", cancelGrant)]),
           button("Save grant", "secondary", saveGrant),
         ),
       ),
@@ -3324,12 +3348,20 @@ function planEditor() {
   );
 
   const submit = button("Submit for review", "primary", () => {
-    if (editingTeamIdx === -1) {
-      setError("Save or cancel the unsaved new team in the Teams tab before submitting for review.");
+    if (editingTeamIdx !== null) {
+      setError(
+        editingTeamIdx === -1
+          ? "Save or cancel the unsaved new team in the Teams tab before submitting for review."
+          : "Save or cancel the open team editor in the Teams tab before submitting for review.",
+      );
       return;
     }
-    if (editingGrantIdx === -1) {
-      setError("Save or cancel the unsaved new grant in the Grants tab before submitting for review.");
+    if (editingGrantIdx !== null) {
+      setError(
+        editingGrantIdx === -1
+          ? "Save or cancel the unsaved new grant in the Grants tab before submitting for review."
+          : "Save or cancel the open grant editor in the Grants tab before submitting for review.",
+      );
       return;
     }
     let plan;
