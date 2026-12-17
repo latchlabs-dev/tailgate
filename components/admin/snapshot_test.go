@@ -659,3 +659,166 @@ func TestSnapshotWithActiveInventoryGrantsIssuesSinglePolicyCall(t *testing.T) {
 		t.Fatalf("expected InheritedUnverified=true with empty Inherited on policy error, got %+v", errSnap.Workflow)
 	}
 }
+
+func callWithHeaders(a *app, method, path, payload, cookie, csrf, origin, host string, headers map[string]string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(payload))
+	r.Host = host
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Origin", origin)
+	r.Header.Set("X-CSRF-Token", csrf)
+	if cookie != "" {
+		r.Header.Set("Cookie", cookie)
+	}
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	a.handler().ServeHTTP(w, r)
+	return w
+}
+
+func TestSnapshotConditionalETag(t *testing.T) {
+	t.Run("live mode emits deterministic ETag, returns 304 on match, and rotates ETag on state change", func(t *testing.T) {
+		var mu sync.Mutex
+		nodes := []node{{ID: "1", Name: "device-1", GivenName: "device-1", Online: true}}
+		users := []user{{ID: "1", Name: "alice", Email: "alice@example.com"}}
+		policy := `{"grants":[]}`
+
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch r.URL.Path {
+			case "/api/v1/node":
+				respond(w, 200, map[string]any{"nodes": nodes})
+			case "/api/v1/user":
+				respond(w, 200, map[string]any{"users": users})
+			case "/api/v1/policy":
+				respond(w, 200, map[string]string{"policy": policy})
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer server.Close()
+
+		a, err := newApp(options{
+			listen:     "127.0.0.1:18100",
+			origin:     "http://127.0.0.1:18100",
+			upstream:   server.URL,
+			keyFile:    credential(t, "api", testKey),
+			loginFile:  credential(t, "login", testLogin),
+			configFile: credential(t, "headscale.json", `{"policy":{"mode":"database"}}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cookie, _ := authorized(t, a)
+
+		// 1. Initial GET returns 200 OK with ETag and preserves Cache-Control: no-store.
+		w1 := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w1.Code != 200 {
+			t.Fatalf("expected 200, got %d: %s", w1.Code, w1.Body.String())
+		}
+		etag1 := w1.Header().Get("ETag")
+		if etag1 == "" {
+			t.Fatal("expected non-empty ETag header on 200 response")
+		}
+		if cc := w1.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("expected Cache-Control: no-store, got %q", cc)
+		}
+
+		// 2. Second GET without If-None-Match emits identical ETag despite UpdatedAt volatility.
+		w2 := call(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100")
+		if w2.Code != 200 {
+			t.Fatalf("expected 200, got %d", w2.Code)
+		}
+		if etag2 := w2.Header().Get("ETag"); etag2 != etag1 {
+			t.Fatalf("expected deterministic ETag %s, got %s", etag1, etag2)
+		}
+		if snapshotETag(snapshot{Nodes: nodes, UpdatedAt: "2026-01-01T00:00:00Z"}) != snapshotETag(snapshot{Nodes: nodes, UpdatedAt: "2026-12-31T23:59:59Z"}) {
+			t.Fatal("snapshotETag must ignore UpdatedAt")
+		}
+
+		// 3. Matching If-None-Match (exact, weak, and comma-separated list) returns 304 with ETag and empty body.
+		for _, inm := range []string{etag1, "W/" + etag1, `"other", ` + etag1} {
+			w304 := callWithHeaders(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100", map[string]string{
+				"If-None-Match": inm,
+			})
+			if w304.Code != http.StatusNotModified {
+				t.Fatalf("If-None-Match=%s: expected 304, got %d", inm, w304.Code)
+			}
+			if w304.Header().Get("ETag") != etag1 {
+				t.Fatalf("If-None-Match=%s: expected ETag %s on 304, got %q", inm, etag1, w304.Header().Get("ETag"))
+			}
+			if cc := w304.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("If-None-Match=%s: expected Cache-Control: no-store on 304, got %q", inm, cc)
+			}
+			if w304.Body.Len() != 0 {
+				t.Fatalf("If-None-Match=%s: expected empty body on 304, got %d bytes", inm, w304.Body.Len())
+			}
+		}
+
+		// 4. Changing any non-UpdatedAt field produces a new ETag and returns 200 OK even when sending the old ETag.
+		mu.Lock()
+		nodes[0].Online = false
+		mu.Unlock()
+		wChanged := callWithHeaders(a, "GET", "/api/snapshot", "", cookie, "", a.o.origin, "127.0.0.1:18100", map[string]string{
+			"If-None-Match": etag1,
+		})
+		if wChanged.Code != 200 {
+			t.Fatalf("expected 200 after state change, got %d", wChanged.Code)
+		}
+		etagChanged := wChanged.Header().Get("ETag")
+		if etagChanged == "" || etagChanged == etag1 {
+			t.Fatalf("expected new ETag after state change, got %q (old %q)", etagChanged, etag1)
+		}
+		var snap snapshot
+		if err := json.Unmarshal(wChanged.Body.Bytes(), &snap); err != nil {
+			t.Fatalf("expected JSON body on 200 after state change: %v", err)
+		}
+		if snap.Nodes[0].Online != false {
+			t.Fatalf("expected updated node state in 200 body, got %+v", snap.Nodes[0])
+		}
+	})
+
+	t.Run("demo mode emits deterministic ETag, returns 304 on match, and rotates ETag on mutation", func(t *testing.T) {
+		a, err := newApp(options{
+			demo:   true,
+			listen: "127.0.0.1:18100",
+			origin: "http://127.0.0.1:18100",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		w1 := call(a, "GET", "/api/snapshot", "", "", "", a.o.origin, "127.0.0.1:18100")
+		if w1.Code != 200 {
+			t.Fatalf("demo snapshot status %d: %s", w1.Code, w1.Body.String())
+		}
+		etag1 := w1.Header().Get("ETag")
+		if etag1 == "" || w1.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected ETag and Cache-Control: no-store in demo mode, got etag=%q cc=%q", etag1, w1.Header().Get("Cache-Control"))
+		}
+
+		w304 := callWithHeaders(a, "GET", "/api/snapshot", "", "", "", a.o.origin, "127.0.0.1:18100", map[string]string{
+			"If-None-Match": etag1,
+		})
+		if w304.Code != http.StatusNotModified || w304.Body.Len() != 0 || w304.Header().Get("ETag") != etag1 || w304.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected 304 with ETag, Cache-Control: no-store, and empty body in demo mode, got code=%d len=%d etag=%q cc=%q", w304.Code, w304.Body.Len(), w304.Header().Get("ETag"), w304.Header().Get("Cache-Control"))
+		}
+
+		// Mutate a demo device and verify ETag rotates.
+		a.mu.Lock()
+		a.demo.Nodes[0].GivenName = "renamed-demo-device"
+		a.mu.Unlock()
+
+		w2 := callWithHeaders(a, "GET", "/api/snapshot", "", "", "", a.o.origin, "127.0.0.1:18100", map[string]string{
+			"If-None-Match": etag1,
+		})
+		if w2.Code != 200 {
+			t.Fatalf("expected 200 after demo mutation, got %d", w2.Code)
+		}
+		if etag2 := w2.Header().Get("ETag"); etag2 == "" || etag2 == etag1 {
+			t.Fatalf("expected rotated ETag after demo mutation, got %q (old %q)", etag2, etag1)
+		}
+	})
+}

@@ -399,6 +399,9 @@ func refPermissionUsers(w *workflow, nodes []approvalNode) []permissionUser {
 	}
 	result := []permissionUser{}
 	for _, u := range users {
+		if u.Role == "" {
+			u.Role = "member"
+		}
 		slices.Sort(u.Devices)
 		result = append(result, *u)
 	}
@@ -799,11 +802,7 @@ func BenchmarkWorkflowSnapshotInventoryAccess(b *testing.B) {
 	devices := make(map[string][]string, 512)
 	identities := make(map[string]string, 512)
 	labels := make(map[string]string, 16)
-	bindings := make(map[string]struct {
-		ExternalFingerprint string `json:"external_fingerprint"`
-		Node                string `json:"node_id"`
-		Fingerprint         string `json:"fingerprint"`
-	}, 64)
+	bindings := make(map[string]inventoryBinding, 64)
 	for i := range 16 {
 		tag := fmt.Sprintf("zone-%d", i)
 		labels[tag] = fmt.Sprintf("Zone %d", i)
@@ -815,11 +814,7 @@ func BenchmarkWorkflowSnapshotInventoryAccess(b *testing.B) {
 		devices[extID] = []string{fmt.Sprintf("zone-%d", i%16), "managed"}
 		if i < len(s.nodes) {
 			nodeID := s.nodes[i].ID
-			bindings[extID] = struct {
-				ExternalFingerprint string `json:"external_fingerprint"`
-				Node                string `json:"node_id"`
-				Fingerprint         string `json:"fingerprint"`
-			}{
+			bindings[extID] = inventoryBinding{
 				ExternalFingerprint: fp,
 				Node:                nodeID,
 				Fingerprint:         s.w.state.Receipts[nodeID].Fingerprint,
