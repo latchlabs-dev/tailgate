@@ -95,8 +95,29 @@ class Element extends DOMNode {
     this.disabled = false;
     this.value = "";
     this.className = "";
-    this.classList = {add: (...names) => {this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" ");}};
-    this.style = {};
+    this.classList = {
+      add: (...names) => {
+        this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...names])].join(" ");
+      },
+      remove: (...names) => {
+        const drop = new Set(names);
+        this.className = this.className.split(/\s+/).filter((n) => n && !drop.has(n)).join(" ");
+      },
+      toggle: (name, force) => {
+        const has = this.className.split(/\s+/).filter(Boolean).includes(name);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) this.classList.add(name);
+        else this.classList.remove(name);
+        return next;
+      },
+      contains: (name) => this.className.split(/\s+/).filter(Boolean).includes(name),
+    };
+    const styleProps = new Map();
+    this.style = {
+      setProperty: (prop, val) => { styleProps.set(prop, String(val)); },
+      removeProperty: (prop) => { styleProps.delete(prop); },
+      getPropertyValue: (prop) => styleProps.get(prop) || "",
+    };
     this.focusCount = 0;
   }
   getAttribute(key) {
@@ -348,10 +369,14 @@ function harness({ fakeTimers = false } = {}) {
         path,
         options,
         fail: reject,
-        reply: (value, status = 200) => resolve({
+        reply: (value, status = 200, headers = null) => resolve({
           status,
           ok: status >= 200 && status < 300,
-          json: async () => value,
+          ...(headers ? { headers: new Headers(headers) } : {}),
+          json: async () => {
+            if (status === 304) throw new Error("json() must not be called on 304 Not Modified");
+            return value;
+          },
         }),
       });
     }),
@@ -448,6 +473,7 @@ function assertSignedOut(h) {
   assertConsoleHidden(h);
   assert.ok(h.document.querySelector(".login"));
   assert.equal(h.run("data"), null);
+  assert.equal(h.run("snapshotETag"), "");
   assert.equal(h.run("csrf"), "");
   assert.equal(h.element("drawer").open, false);
   assert.equal(h.element("drawer").textContent, "");
@@ -1018,6 +1044,85 @@ test("service search, unchanged selections and conflict errors preserve a review
   const action=review.dispatch('click');h.take('/api/workflow/service-propose').reply({error:'Inventory changed; refresh and review again'},409);await action;
   assert.match(h.element('modal').textContent,/Inventory changed/);assert.equal(bob.checked,true);assert.equal(review.disabled,false);
 });
+test("manageService() announces debounced recipient filter results via mounted sr-only status and cancels timers on close or step transition", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow=${JSON.stringify(permissionsFixture)};manageService(data.workflow.services[0]);`);
+  const modal = h.element("modal");
+  const status = modal.querySelector(".sr-only[role='status']");
+  assert.ok(status, "mounted sr-only status region exists inside #modal");
+  assert.equal(status.attributes.get("aria-live"), "polite");
+  assert.equal(status.attributes.get("aria-atomic"), "true");
+  assert.equal(status.textContent, "", "silent on initial modal open");
+
+  const count = modal.querySelector(".selection-count[role='status']");
+  assert.ok(count, "selection count status exists independently");
+  assert.equal(count.textContent, "1 person selected");
+
+  const search = modal.querySelector('input[type="search"]');
+  search.focus();
+  search.value = "bob";
+  await search.dispatch("input");
+  assert.equal(h.document.activeElement, search);
+  assert.equal(status.textContent, "", "search announcement is debounced");
+  await wait(280);
+  assert.equal(status.textContent, "1 of 2 users shown.");
+
+  search.value = "no-such-user";
+  await search.dispatch("input");
+  await wait(280);
+  assert.equal(status.textContent, "No matching users.");
+
+  search.value = "";
+  await search.dispatch("input");
+  await wait(280);
+  assert.equal(status.textContent, "2 users shown.");
+
+  // Checkbox toggles update selection count independently of search status.
+  const bob = modal.querySelectorAll("input").find((i) => i.value === "person-bob");
+  bob.checked = true;
+  await bob.dispatch("change");
+  assert.equal(count.textContent, "2 people selected");
+  assert.equal(status.textContent, "2 users shown.");
+
+  // Closing the modal cancels pending search status timers.
+  search.value = "alice";
+  await search.dispatch("input");
+  modal.close();
+  await wait(280);
+  assert.equal(status.textContent, "2 users shown.", "closing modal cancels pending live-status timer");
+
+  // Transitioning to the review dialog cancels pending search status timers.
+  h.run("manageService(data.workflow.services[0]);");
+  const status2 = modal.querySelector(".sr-only[role='status']");
+  const bob2 = modal.querySelectorAll("input").find((i) => i.value === "person-bob");
+  bob2.checked = true;
+  await bob2.dispatch("change");
+  const search2 = modal.querySelector('input[type="search"]');
+  search2.value = "bob";
+  await search2.dispatch("input");
+  const review = modal.querySelectorAll("button").find((b) => b.textContent === "Review changes");
+  const action = review.dispatch("click");
+  h.take("/api/workflow/service-propose").reply({ ok: true, proposal_id: "review-live-status" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: permissionsFixture });
+  await action;
+  assert.match(modal.textContent, /Review service access/);
+  await wait(280);
+  assert.equal(status2.textContent, "", "transitioning to review dialog cancels pending live-status timer");
+
+  // Zero candidates announce empty state without throwing or enabling review.
+  const emptyWorkflow = { ...permissionsFixture, users: [], service_access: [] };
+  h.run(`data.workflow=${JSON.stringify(emptyWorkflow)};manageService(data.workflow.services[0]);`);
+  const emptyStatus = modal.querySelector(".sr-only[role='status']");
+  const emptySearch = modal.querySelector('input[type="search"]');
+  const emptyReview = modal.querySelectorAll("button").find((b) => b.textContent === "Review changes");
+  assert.equal(emptyReview.disabled, true);
+  emptySearch.value = "alice";
+  await emptySearch.dispatch("input");
+  await wait(280);
+  assert.equal(emptyStatus.textContent, "No matching users.");
+  assert.equal(emptyReview.disabled, true);
+});
 test("blocked services hide mutation controls and a delayed proposal cannot restore signed-out state", async () => {
   const h=await signedIn();h.run(`data.workflow=${JSON.stringify({...permissionsFixture,blocked:'Review required'})};location.hash='#services';render();`);
   assert.doesNotMatch(h.element('main').textContent,/Manage access|Add service/);
@@ -1205,7 +1310,10 @@ test("Users falls back cleanly in non-workflow mode without status filters or re
   const h = await signedIn();
   h.run(`data.workflow = null; location.hash = "#users"; render();`);
   assert.match(h.element("main").textContent, /alice@example\.com/);
-  assert.equal(h.element("main").querySelector("select"), null);
+  assert.equal(
+    h.element("main").querySelectorAll("select").some(s => s.attributes.get("aria-label") === "Filter by status"),
+    false,
+  );
   assert.equal(h.element("main").querySelectorAll("button").filter(b => b.textContent === "Revoke").length, 0);
 });
 test("overlay close buttons expose accessible labels and hide decorative glyph", async () => {
@@ -1788,7 +1896,500 @@ test("approved member /start view renders shared 5-OS onboarding in setup drawer
   assert.equal(copied.at(-1), "tailscale login --login-server=https://control.example.com");
   assert.equal(toastEl.hidden, false);
   assert.ok(toastEl.textContent.includes("copied to clipboard"));
+
+  // Step 4 setup guidance points members to Active services instead of asking an administrator
+  assert.ok(drawer.textContent.includes("Active services"));
+  assert.ok(!drawer.textContent.includes("provided by your administrator"));
   for (const id of timers) clearTimeout(id);
+});
+
+test("member portal renders derived service hosts, Open/Copy actions, SSH commands, and offline/unavailable fallbacks", async () => {
+  const root = new Element("body");
+  const document = {
+    title: "Get started · Tailgate",
+    body: root,
+    activeElement: root,
+    querySelector: (selector) => root.querySelector(selector),
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
+    createElement: (tag) => {
+      const el = new Element(tag);
+      el._doc = document;
+      return el;
+    },
+    createTextNode: (text) => {
+      const node = new DOMNode();
+      node.textContent = text;
+      return node;
+    },
+    createRange: () => ({ selectNodeContents() {} }),
+  };
+  root._doc = document;
+  const memberHeader = document.createElement("div");
+  memberHeader.setAttribute("id", "member-header");
+  const memberMain = document.createElement("main");
+  memberMain.setAttribute("id", "member-main");
+  const toastEl = document.createElement("div");
+  toastEl.setAttribute("id", "toast");
+  toastEl.setAttribute("role", "status");
+  toastEl.hidden = true;
+  root.append(memberHeader, memberMain, toastEl);
+
+  const copied = [];
+  const requests = [];
+  const timers = new Set();
+  const context = createContext({
+    document,
+    Node: DOMNode,
+    URL,
+    window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+    location: { reload() {} },
+    navigator: {
+      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+      clipboard: { writeText: async (value) => { copied.push(value); } },
+    },
+    AbortController,
+    setTimeout: (fn, ms) => {
+      const id = setTimeout(fn, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    fetch: (path, options) => new Promise((resolve, reject) => {
+      requests.push({
+        path,
+        options,
+        fail: reject,
+        reply: (value, status = 200) => resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          json: async () => value,
+        }),
+      });
+    }),
+  });
+  runInContext(onboardingSource, context, { filename: "onboarding.js" });
+  runInContext(memberSource, context, { filename: "member.js" });
+
+  const take = (path) => {
+    const idx = requests.findIndex((r) => r.path === path);
+    assert.notEqual(idx, -1, `Expected ${path}`);
+    return requests.splice(idx, 1)[0];
+  };
+  take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+  await settle();
+  take("/api/member").reply({
+    email: "alice@example.com",
+    approved: true,
+    controlURL: "https://control.example.com",
+    requests: [],
+    services: [
+      {
+        name: "Internal dashboard",
+        port: "tcp:443",
+        host: "dashboard.apps.example.com",
+        ip: "100.64.0.2",
+        online: true,
+        url: "https://dashboard.apps.example.com",
+      },
+      {
+        name: "Grafana",
+        port: "tcp:3000",
+        host: "grafana.mesh.example.com",
+        ip: "100.64.0.3",
+        online: true,
+      },
+      {
+        name: "Production SSH",
+        port: "tcp:22",
+        host: "bastion.mesh.example.com",
+        ip: "100.64.0.4",
+        online: true,
+        ssh: { user: "deploy", command: "ssh deploy@bastion.mesh.example.com" },
+      },
+      {
+        name: "Offline portal",
+        port: "tcp:443",
+        host: "offline.apps.example.com",
+        ip: "100.64.0.5",
+        online: false,
+        url: "https://offline.apps.example.com",
+      },
+      {
+        name: "Unavailable app",
+        port: "tcp:8443",
+      },
+      {
+        name: "Unsafe scheme",
+        port: "tcp:443",
+        host: "evil.example.com",
+        online: true,
+        url: "javascript:alert(1)",
+      },
+    ],
+    devicesAvailable: true,
+    devices: [],
+  });
+  await settle();
+
+  const rows = memberMain.querySelectorAll(".member-service-row");
+  assert.equal(rows.length, 6);
+
+  // Row 0: standard HTTPS web service renders Open link + Copy button
+  const dashOpen = rows[0].querySelector("a");
+  assert.ok(dashOpen);
+  assert.equal(dashOpen.textContent, "Open");
+  assert.equal(dashOpen.getAttribute("href"), "https://dashboard.apps.example.com/");
+  assert.equal(dashOpen.getAttribute("target"), "_blank");
+  assert.equal(dashOpen.getAttribute("rel"), "noopener noreferrer");
+  assert.ok(rows[0].textContent.includes("dashboard.apps.example.com"));
+  const dashCopy = rows[0].querySelector("button");
+  await dashCopy.dispatch("click");
+  assert.equal(copied.at(-1), "dashboard.apps.example.com");
+  assert.equal(toastEl.hidden, false);
+  assert.ok(toastEl.textContent.includes("copied to clipboard"));
+
+  // Row 1: non-standard port renders host:port + Copy only (no Open link)
+  assert.equal(rows[1].querySelector("a"), null);
+  assert.ok(rows[1].textContent.includes("grafana.mesh.example.com:3000"));
+  await rows[1].querySelector("button").dispatch("click");
+  assert.equal(copied.at(-1), "grafana.mesh.example.com:3000");
+
+  // Row 2: SSH service renders code command + Copy only
+  assert.equal(rows[2].querySelector("a"), null);
+  const sshCode = rows[2].querySelector("code.member-service-command");
+  assert.ok(sshCode);
+  assert.equal(sshCode.textContent, "ssh deploy@bastion.mesh.example.com");
+  await rows[2].querySelector("button").dispatch("click");
+  assert.equal(copied.at(-1), "ssh deploy@bastion.mesh.example.com");
+  assert.ok(toastEl.textContent.includes("SSH command copied to clipboard"));
+
+  // Row 3: Offline destination omits Open link and displays Offline badge
+  assert.equal(rows[3].querySelector("a"), null);
+  assert.ok(rows[3].textContent.includes("Offline"));
+  assert.ok(rows[3].querySelector("button"), "Copy still available for known host");
+
+  // Row 4: Unavailable address displays fallback text and no buttons/links
+  assert.equal(rows[4].querySelector("a"), null);
+  assert.equal(rows[4].querySelector("button"), null);
+  assert.ok(rows[4].textContent.includes("Address unavailable"));
+
+  // Row 5: Non-HTTP(S) URL scheme is blocked from rendering Open link
+  assert.equal(rows[5].querySelector("a"), null);
+
+  for (const id of timers) clearTimeout(id);
+});
+
+test("member /start shows Key expired badge and Re-authenticate drawer with pre-selected OS and --force-reauth commands", async () => {
+  const mountMemberPortal = async (memberPayload, userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)") => {
+    const root = new Element("body");
+    const document = {
+      title: "Get started · Tailgate",
+      body: root,
+      activeElement: root,
+      querySelector: (selector) => root.querySelector(selector),
+      querySelectorAll: (selector) => root.querySelectorAll(selector),
+      createElement: (tag) => {
+        const node = new Element(tag);
+        node._doc = document;
+        return node;
+      },
+      createTextNode: (text) => {
+        const node = new DOMNode();
+        node.textContent = text;
+        return node;
+      },
+      createRange: () => ({ selectNodeContents() {} }),
+    };
+    root._doc = document;
+    const memberHeader = document.createElement("div");
+    memberHeader.setAttribute("id", "member-header");
+    const memberMain = document.createElement("main");
+    memberMain.setAttribute("id", "member-main");
+    const toastEl = document.createElement("div");
+    toastEl.setAttribute("id", "toast");
+    toastEl.setAttribute("role", "status");
+    toastEl.hidden = true;
+    root.append(memberHeader, memberMain, toastEl);
+
+    const copied = [];
+    const requests = [];
+    const timers = new Set();
+    const context = createContext({
+      document,
+      Node: DOMNode,
+      window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+      location: { reload() {} },
+      navigator: {
+        userAgent,
+        clipboard: { writeText: async (value) => { copied.push(value); } },
+      },
+      AbortController,
+      setTimeout: (fn, ms) => {
+        const id = setTimeout(fn, ms);
+        timers.add(id);
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+        clearTimeout(id);
+      },
+      fetch: (path, options) => new Promise((resolve, reject) => {
+        requests.push({
+          path,
+          options,
+          fail: reject,
+          reply: (value, status = 200) => resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            json: async () => value,
+          }),
+        });
+      }),
+    });
+    runInContext(onboardingSource, context, { filename: "onboarding.js" });
+    runInContext(memberSource, context, { filename: "member.js" });
+
+    const take = (path) => {
+      const idx = requests.findIndex((r) => r.path === path);
+      assert.notEqual(idx, -1, `Expected ${path}`);
+      return requests.splice(idx, 1)[0];
+    };
+    take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+    await settle();
+    take("/api/member").reply(memberPayload);
+    await settle();
+    return {
+      root,
+      memberMain,
+      toastEl,
+      copied,
+      requests,
+      take,
+      cleanup: () => { for (const id of timers) clearTimeout(id); },
+    };
+  };
+
+  const now = Date.now();
+  const expiredISO = new Date(now - 2 * 86400000).toISOString();
+  const expiringSoonISO = new Date(now + 14 * 86400000).toISOString();
+  const healthyISO = new Date(now + 90 * 86400000).toISOString();
+
+  const portal = await mountMemberPortal({
+    email: "alex@example.com",
+    approved: true,
+    controlURL: "https://control.example.com",
+    requests: [{ id: "req-1", status: "approved" }],
+    services: [{ name: "Grafana", port: "tcp:3000" }],
+    devicesAvailable: true,
+    devices: [
+      { id: "dev-expired", name: "alex-macbook-pro", status: "approved", online: false, os: "macOS", osVersion: "15.2", ipAddresses: ["100.64.0.10"], lastSeen: new Date(now - 2 * 3600000).toISOString(), expiry: expiredISO },
+      { id: "dev-soon", name: "alex-linux-dev", status: "approved", online: true, os: "Linux", osVersion: "6.8", ipAddresses: ["100.64.0.14"], expiry: expiringSoonISO },
+      { id: "dev-unknown-os", name: "alex-workstation", status: "approved", online: true, os: "", ipAddresses: ["100.64.0.15"], expiry: expiringSoonISO },
+      { id: "dev-healthy", name: "alex-ipad", status: "approved", online: true, os: "iOS", ipAddresses: ["100.64.0.16"], expiry: healthyISO },
+      { id: "dev-quarantined-no-expiry", name: "alex-studio", status: "quarantined", online: true, os: "macOS", ipAddresses: ["100.64.0.17"], expiry: "0001-01-01T00:00:00Z" },
+      { id: "dev-quarantined-healthy-expiry", name: "alex-win-box", status: "quarantined", online: true, os: "Windows", ipAddresses: ["100.64.0.18"], expiry: healthyISO },
+      { id: "dev-waiting", name: "alex-new-phone", status: "waiting", online: true, os: "iOS", ipAddresses: ["100.64.0.19"], expiry: healthyISO },
+    ],
+  });
+
+  try {
+    const rows = portal.memberMain.querySelectorAll(".member-device-row");
+    assert.equal(rows.length, 7);
+
+    // Expired row: Key expired badge + Re-authenticate beside Remove
+    assert.ok(rows[0].querySelector(".member-badge-expired"), "Expired row shows Key expired badge");
+    assert.equal(rows[0].querySelector(".member-badge-expired").textContent, "Key expired");
+    const expiredReauthBtn = rows[0].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    assert.ok(expiredReauthBtn, "Expired row shows Re-authenticate button");
+    assert.ok(rows[0].querySelector(".member-device-actions .member-remove-btn"), "Expired row keeps Remove button");
+
+    // Expiring-soon row: no Key expired badge, but shows Re-authenticate
+    assert.equal(rows[1].querySelector(".member-badge-expired"), null);
+    const soonReauthBtn = rows[1].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    assert.ok(soonReauthBtn, "Expiring-soon row shows Re-authenticate button");
+
+    // Healthy row: no Key expired badge and no Re-authenticate button
+    assert.equal(rows[3].querySelector(".member-badge-expired"), null);
+    assert.equal(rows[3].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate"), undefined);
+
+    // Quarantined row with disabled expiry (0001-01-01...): shows Needs re-authentication (not Finishing setup) and Re-authenticate
+    assert.equal(rows[4].querySelector(".member-badge-expired").textContent, "Needs re-authentication");
+    assert.ok(!rows[4].textContent.includes("Finishing setup"));
+    const quarantinedNoExpiryBtn = rows[4].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    assert.ok(quarantinedNoExpiryBtn, "Quarantined row with disabled expiry shows Re-authenticate button");
+
+    // Quarantined row with >30d expiry: shows Needs re-authentication and Re-authenticate
+    assert.equal(rows[5].querySelector(".member-badge-expired").textContent, "Needs re-authentication");
+    assert.ok(!rows[5].textContent.includes("Finishing setup"));
+    assert.ok(rows[5].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate"), "Quarantined row with >30d expiry shows Re-authenticate button");
+
+    // Waiting row with healthy expiry: stays Finishing setup with no Re-authenticate button
+    assert.ok(rows[6].textContent.includes("Finishing setup"));
+    assert.equal(rows[6].querySelector(".member-badge-expired"), null);
+    assert.equal(rows[6].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate"), undefined);
+
+    // Open Re-authenticate drawer for macOS device (even though UA is Windows)
+    await expiredReauthBtn.dispatch("click");
+    const drawer = portal.root.querySelector("dialog");
+    assert.ok(drawer && drawer.open, "Re-authentication drawer opens");
+    assert.equal(drawer.attributes.get("aria-label"), "Re-authenticate alex-macbook-pro");
+    assert.equal(drawer.children.find((n) => n.tagName === "h2")?.textContent, "Re-authenticate alex-macbook-pro");
+    assert.ok(drawer.textContent.includes("restores your approval and service access automatically"));
+    assert.ok(drawer.textContent.includes("~30 seconds"), "Drawer notes ~30-second reconciler delay before status updates");
+
+    const tabs = drawer.querySelectorAll('[role="tab"]');
+    assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
+    assert.equal(tabs[0].attributes.get("aria-selected"), "true", "Pre-selects macOS tab from device.os");
+    assert.equal(
+      drawer.querySelector(".onboarding-command").textContent,
+      "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth",
+    );
+    assert.ok(!drawer.querySelector(".onboarding-command").textContent.includes("--login-server="), "macOS reauth command omits --login-server");
+    assert.ok(drawer.querySelector(".onboarding-guidance").textContent.includes("company profile first"), "macOS guidance notes switching to company profile");
+
+    // Copy macOS --force-reauth command
+    await drawer.querySelector(".onboarding-copy-command").dispatch("click");
+    await settle();
+    assert.equal(
+      portal.copied.at(-1),
+      "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth",
+    );
+    assert.equal(portal.toastEl.hidden, false);
+
+    // Switch to Windows, Linux, iOS, and Android tabs in reauth mode
+    await tabs[1].dispatch("click");
+    assert.equal(drawer.querySelector(".onboarding-command").textContent, "tailscale up --force-reauth");
+    assert.ok(drawer.querySelector(".onboarding-guidance").textContent.includes("company profile first"));
+    await tabs[2].dispatch("click");
+    assert.equal(drawer.querySelector(".onboarding-command").textContent, "sudo tailscale up --force-reauth");
+    assert.ok(drawer.querySelector(".onboarding-guidance").textContent.includes("company profile first"));
+    await tabs[3].dispatch("click");
+    assert.equal(drawer.querySelector(".onboarding-mobile-steps").hidden, false);
+    assert.ok(drawer.querySelector(".onboarding-mobile-steps").textContent.includes("Re-authenticate"));
+    assert.equal(drawer.querySelector(".onboarding-command").textContent, "https://control.example.com");
+    await tabs[4].dispatch("click");
+    assert.equal(drawer.querySelector(".onboarding-mobile-steps").hidden, false);
+    assert.ok(drawer.querySelector(".onboarding-mobile-steps").textContent.includes("Android"));
+
+    // Check device status closes drawer and triggers /api/member refresh
+    const checkStatusBtn = drawer.querySelectorAll("button").find((b) => b.textContent === "Check device status");
+    assert.ok(checkStatusBtn, "Drawer renders Check device status button");
+    await checkStatusBtn.dispatch("click");
+    assert.equal(portal.root.querySelector("dialog"), null, "Check device status closes drawer");
+    portal.take("/api/member").reply({
+      email: "alex@example.com",
+      approved: true,
+      controlURL: "https://control.example.com",
+      requests: [{ id: "req-1", status: "approved" }],
+      services: [{ name: "Grafana", port: "tcp:3000" }],
+      devicesAvailable: true,
+      devices: [
+        { id: "dev-expired", name: "alex-macbook-pro", status: "approved", online: false, os: "macOS", ipAddresses: ["100.64.0.10"], expiry: expiredISO },
+        { id: "dev-soon", name: "alex-linux-dev", status: "approved", online: true, os: "Linux", ipAddresses: ["100.64.0.14"], expiry: expiringSoonISO },
+        { id: "dev-unknown-os", name: "alex-workstation", status: "approved", online: true, os: "", ipAddresses: ["100.64.0.15"], expiry: expiringSoonISO },
+      ],
+    });
+    await settle();
+
+    // Pre-selects Linux for Linux device and falls back to detectPlatform(UA=Windows) when device.os is empty
+    const refreshedRows = portal.memberMain.querySelectorAll(".member-device-row");
+    const linuxReauthBtn = refreshedRows[1].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    await linuxReauthBtn.dispatch("click");
+    let currentDrawer = portal.root.querySelector("dialog");
+    assert.equal(currentDrawer.querySelectorAll('[role="tab"]')[2].attributes.get("aria-selected"), "true");
+    assert.equal(currentDrawer.querySelector(".onboarding-command").textContent, "sudo tailscale up --force-reauth");
+
+    const unknownOsReauthBtn = refreshedRows[2].querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    await unknownOsReauthBtn.dispatch("click");
+    currentDrawer = portal.root.querySelector("dialog");
+    assert.equal(currentDrawer.querySelectorAll('[role="tab"]')[1].attributes.get("aria-selected"), "true", "Falls back to Windows UA when device.os is empty");
+
+    // Existing Connect another device setup drawer stays in setup mode without --force-reauth
+    const connectBtn = portal.memberMain.querySelectorAll("button").find((b) => b.textContent === "Connect another device");
+    await connectBtn.dispatch("click");
+    currentDrawer = portal.root.querySelector("dialog");
+    assert.equal(currentDrawer.attributes.get("aria-label"), "Connect another device");
+    assert.equal(currentDrawer.children.find((n) => n.tagName === "h2")?.textContent, "Connect another device");
+    assert.equal(currentDrawer.querySelector(".onboarding-command").textContent, "tailscale login --login-server=https://control.example.com");
+    assert.ok(!currentDrawer.querySelector(".onboarding-command").textContent.includes("--force-reauth"));
+  } finally {
+    portal.cleanup();
+  }
+
+  // Edge cases: writes=false / deviceWrites=false / blocked=true keep Re-authenticate enabled, and empty controlURL shows fallback status
+  const readOnlyPortal = await mountMemberPortal({
+    email: "alex@example.com",
+    approved: true,
+    writes: false,
+    deviceWrites: false,
+    blocked: true,
+    controlURL: "",
+    requests: [{ id: "req-1", status: "approved" }],
+    services: [{ name: "Grafana", port: "tcp:3000" }],
+    devicesAvailable: true,
+    devices: [
+      { id: "dev-expired", name: "alex-macbook-pro", status: "approved", online: false, os: "macOS", ipAddresses: ["100.64.0.10"], expiry: expiredISO },
+    ],
+  });
+
+  try {
+    const row = readOnlyPortal.memberMain.querySelector(".member-device-row");
+    const reauthBtn = row.querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+    const removeBtn = row.querySelector(".member-remove-btn");
+    assert.ok(reauthBtn && !reauthBtn.attributes.has("disabled"), "Re-authenticate stays enabled when writes are disabled or blocked");
+    assert.ok(removeBtn && removeBtn.attributes.has("disabled"), "Remove stays disabled when writes are disabled or blocked");
+
+    await reauthBtn.dispatch("click");
+    const drawer = readOnlyPortal.root.querySelector("dialog");
+    assert.ok(drawer && drawer.open);
+    assert.ok(drawer.textContent.includes("Your setup address is currently unavailable."));
+  } finally {
+    readOnlyPortal.cleanup();
+  }
+
+  // Read-only (writes=false) and blocked (blocked=true) with controlURL: commands remain available,
+  // but drawer displays a paused/read-only notice and does not promise automatic 30-second restoration.
+  for (const [label, flags] of [
+    ["writes=false", { writes: false, deviceWrites: false, blocked: false }],
+    ["blocked=true", { writes: true, deviceWrites: true, blocked: true }],
+  ]) {
+    const pausedPortal = await mountMemberPortal({
+      email: "alex@example.com",
+      approved: true,
+      ...flags,
+      controlURL: "https://control.example.com",
+      requests: [{ id: "req-1", status: "approved" }],
+      services: [{ name: "Grafana", port: "tcp:3000" }],
+      devicesAvailable: true,
+      devices: [
+        { id: "dev-expired", name: "alex-macbook-pro", status: "approved", online: false, os: "macOS", ipAddresses: ["100.64.0.10"], expiry: expiredISO },
+      ],
+    });
+    try {
+      const row = pausedPortal.memberMain.querySelector(".member-device-row");
+      const reauthBtn = row.querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+      assert.ok(reauthBtn && !reauthBtn.attributes.has("disabled"), `Re-authenticate stays enabled (${label})`);
+      await reauthBtn.dispatch("click");
+      const drawer = pausedPortal.root.querySelector("dialog");
+      assert.ok(drawer && drawer.open, `Drawer opens (${label})`);
+      const notice = drawer.querySelector(".member-notice-warn");
+      assert.ok(notice, `Drawer shows paused/read-only notice (${label})`);
+      assert.ok(notice.textContent.includes("Automatic approval restoration is currently paused"), `Notice mentions paused restoration (${label})`);
+      assert.ok(notice.textContent.includes("administrator will need to restore"), `Notice mentions administrator restoration (${label})`);
+      assert.ok(!drawer.textContent.includes("restores your approval and service access automatically"), `Drawer omits automatic restoration promise (${label})`);
+      assert.ok(!drawer.textContent.includes("~30 seconds"), `Drawer omits ~30-second automatic promise (${label})`);
+      assert.equal(
+        drawer.querySelector(".onboarding-command").textContent,
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth",
+        `Re-auth command remains available (${label})`,
+      );
+    } finally {
+      pausedPortal.cleanup();
+    }
+  }
 });
 
 test("Audit logs tab loads unified events, applies filters, and builds filtered CSV and JSON export URLs", async () => {
@@ -1859,6 +2460,179 @@ test("Audit logs tab loads unified events, applies filters, and builds filtered 
   assert.ok(!h.navigations[0].includes("limit="));
   assert.ok(h.navigations[1].startsWith("/api/audit/export?format=json"));
   assert.ok(h.navigations[1].includes("category=bridge"));
+});
+
+test("Audit logs action filter, custom date pickers, Clear filters, and export URLs", async () => {
+  const h = await signedIn();
+  h.run('location.hash = "#audit"; render();');
+
+  const initialReq = h.requests.at(-1);
+  assert.ok(initialReq.path.includes("range=30d"));
+  initialReq.reply({
+    events: [
+      {
+        id: "device-4-0",
+        at: "2026-12-09T10:42:00Z",
+        category: "device",
+        action: "device-routes-updated",
+        actor: "alice@example.com",
+        details: "Updated routes for exit-london (#4) · +10.30.0.0/16",
+      },
+    ],
+    total: 1,
+    limit: 25,
+    offset: 0,
+    actors: ["alice@example.com"],
+    actions: ["bridge-updated", "device-routes-updated"],
+  });
+  await settle();
+
+  const main = h.element("main");
+  const searchInput = main.querySelector(".audit-search input");
+  const [categorySelect, actionSelect, actorSelect, rangeSelect] =
+    main.querySelectorAll(".audit-filters select");
+  assert.equal(categorySelect.getAttribute("aria-label"), "Filter by category");
+  assert.equal(actionSelect.getAttribute("aria-label"), "Filter by action");
+  assert.equal(actorSelect.getAttribute("aria-label"), "Filter by actor");
+  assert.equal(rangeSelect.getAttribute("aria-label"), "Filter by time range");
+  const dateRangeRow = main.querySelector(".audit-date-range");
+  const fromInput = main.querySelector("#audit-date-from");
+  const toInput = main.querySelector("#audit-date-to");
+  const clearBtn = main.querySelector(".clear-filters");
+
+  // Default state: custom date pickers and Clear filters are hidden; action dropdown is populated
+  assert.equal(dateRangeRow.hidden, true);
+  assert.equal(clearBtn.hidden, true);
+  assert.deepEqual(
+    actionSelect.querySelectorAll("option").map((o) => o.value),
+    ["all", "bridge-updated", "device-routes-updated"],
+  );
+
+  // Filter by action and verify selected action is preserved even on a zero-result reply
+  actionSelect.value = "device-routes-updated";
+  await actionSelect.dispatch("change");
+  const actionReq = h.requests.at(-1);
+  assert.ok(actionReq.path.includes("action=device-routes-updated"));
+  assert.equal(clearBtn.hidden, false);
+  actionReq.reply({ events: [], total: 0, limit: 25, offset: 0, actors: [], actions: [] });
+  await settle();
+  assert.equal(actionSelect.value, "device-routes-updated");
+  assert.ok(
+    actionSelect.querySelectorAll("option").some((o) => o.value === "device-routes-updated"),
+    "selected action option is retained when zero events match",
+  );
+
+  // Switch to custom range: date pickers appear, range= is omitted
+  rangeSelect.value = "custom";
+  await rangeSelect.dispatch("change");
+  assert.equal(dateRangeRow.hidden, false);
+  const customEmptyReq = h.requests.at(-1);
+  assert.ok(!customEmptyReq.path.includes("range="));
+  assert.ok(!customEmptyReq.path.includes("from="));
+  assert.ok(!customEmptyReq.path.includes("to="));
+
+  // Set custom from/to dates and verify query + export URLs
+  fromInput.value = "2026-12-01";
+  await fromInput.dispatch("change");
+  assert.ok(h.requests.at(-1).path.includes("from=2026-12-01"));
+  assert.ok(!h.requests.at(-1).path.includes("range="));
+
+  toInput.value = "2026-12-09";
+  await toInput.dispatch("change");
+  const rangedReq = h.requests.at(-1);
+  assert.ok(rangedReq.path.includes("action=device-routes-updated"));
+  assert.ok(rangedReq.path.includes("from=2026-12-01"));
+  assert.ok(rangedReq.path.includes("to=2026-12-09"));
+  assert.ok(!rangedReq.path.includes("range="));
+
+  const buttons = main.querySelectorAll("button");
+  const csvBtn = buttons.find((b) => b.textContent === "Export CSV");
+  const jsonBtn = buttons.find((b) => b.textContent === "Export JSON");
+  await csvBtn.dispatch("click");
+  await jsonBtn.dispatch("click");
+  assert.equal(h.navigations.length, 2);
+  for (const [idx, fmt] of [[0, "csv"], [1, "json"]]) {
+    const url = h.navigations[idx];
+    assert.ok(url.startsWith(`/api/audit/export?format=${fmt}`));
+    assert.ok(url.includes("action=device-routes-updated"));
+    assert.ok(url.includes("from=2026-12-01"));
+    assert.ok(url.includes("to=2026-12-09"));
+    assert.ok(!url.includes("range="));
+    assert.ok(!url.includes("limit="));
+    assert.ok(!url.includes("offset="));
+  }
+
+  // Inverted custom date range disables exports and shows inline validation without firing /api/audit
+  const reqCountBeforeInvalid = h.requests.length;
+  const navCountBeforeInvalid = h.navigations.length;
+  fromInput.value = "2026-12-12";
+  await fromInput.dispatch("change");
+  assert.equal(csvBtn.disabled, true);
+  assert.equal(jsonBtn.disabled, true);
+  assert.equal(h.requests.length, reqCountBeforeInvalid, "inverted custom range must not fetch /api/audit");
+  assert.match(main.querySelector(".audit-status").textContent, /From date must not be after To date/);
+  await csvBtn.dispatch("click");
+  await jsonBtn.dispatch("click");
+  assert.equal(h.navigations.length, navCountBeforeInvalid, "inverted custom range must not trigger export navigation");
+
+  // Restoring valid range re-enables exports
+  fromInput.value = "2026-12-01";
+  await fromInput.dispatch("change");
+  assert.equal(csvBtn.disabled, false);
+  assert.equal(jsonBtn.disabled, false);
+
+  // Switching back to a preset range clears from/to and hides date pickers
+  rangeSelect.value = "7d";
+  await rangeSelect.dispatch("change");
+  assert.equal(dateRangeRow.hidden, true);
+  assert.equal(fromInput.value, "");
+  assert.equal(toInput.value, "");
+  const presetReq = h.requests.at(-1);
+  assert.ok(presetReq.path.includes("range=7d"));
+  assert.ok(!presetReq.path.includes("from="));
+  assert.ok(!presetReq.path.includes("to="));
+
+  await csvBtn.dispatch("click");
+  const presetExport = h.navigations.at(-1);
+  assert.ok(presetExport.includes("range=7d"));
+  assert.ok(presetExport.includes("action=device-routes-updated"));
+  assert.ok(!presetExport.includes("from="));
+  assert.ok(!presetExport.includes("to="));
+
+  // Clear filters resets all controls, hides secondary controls, focuses search, and reloads default range
+  categorySelect.value = "device";
+  await categorySelect.dispatch("change");
+  searchInput.value = "10.30.0.0/16";
+  await searchInput.dispatch("input");
+  const beforeFocus = searchInput.focusCount;
+  await clearBtn.dispatch("click");
+
+  assert.equal(searchInput.value, "");
+  assert.equal(categorySelect.value, "all");
+  assert.equal(actionSelect.value, "all");
+  assert.equal(actorSelect.value, "all");
+  assert.equal(rangeSelect.value, "30d");
+  assert.equal(fromInput.value, "");
+  assert.equal(toInput.value, "");
+  assert.equal(dateRangeRow.hidden, true);
+  assert.equal(clearBtn.hidden, true);
+  assert.equal(searchInput.focusCount, beforeFocus + 1);
+  const resetReq = h.requests.at(-1);
+  assert.equal(resetReq.path, "/api/audit?range=30d&limit=25&offset=0");
+
+  // Sign-out resets auditAction, auditFrom, and auditTo state
+  actionSelect.value = "device-routes-updated";
+  await actionSelect.dispatch("change");
+  rangeSelect.value = "custom";
+  await rangeSelect.dispatch("change");
+  fromInput.value = "2026-12-01";
+  await fromInput.dispatch("change");
+  toInput.value = "2026-12-09";
+  await toInput.dispatch("change");
+  await h.run("showLogin()");
+  assert.equal(h.run("auditAction"), "all");
+  assert.equal(h.run("auditFrom"), "");
+  assert.equal(h.run("auditTo"), "");
 });
 
 test("Access controls and Migration bridge View all links navigate to pre-filtered Audit logs", async () => {
@@ -1994,26 +2768,26 @@ test("machines(), users(), and dns() tables render scope='col' and non-empty hea
   );
   h.run('data.writes = true;');
 
-  // Users table (workflow mode: 5 columns)
+  // Users table (workflow mode: 6 columns)
   h.run(`data.workflow = ${JSON.stringify(directoryFixture)}; location.hash = "#users"; render();`);
   const workflowUserHeaders = h.element("main").querySelectorAll("table thead th");
-  assert.equal(workflowUserHeaders.length, 5);
+  assert.equal(workflowUserHeaders.length, 6);
   assert.deepEqual(
-    workflowUserHeaders.map((th) => th.textContent),
-    ["User", "Status", "Devices", "Service permissions", "Actions"],
+    workflowUserHeaders.map((th) => th.textContent.replace(/[↑↓⇅]/g, "").trim()),
+    ["User", "Role", "Status", "Devices", "Service permissions", "Actions"],
   );
   for (const th of workflowUserHeaders) {
     assert.equal(th.attributes.get("scope"), "col");
   }
-  assert.equal(workflowUserHeaders[4].className, "actions-col");
+  assert.equal(workflowUserHeaders[5].className, "actions-col");
 
-  // Users table (non-workflow mode: 3 columns)
+  // Users table (non-workflow mode: 4 columns)
   h.run('data.workflow = null; location.hash = "#users"; render();');
   const basicUserHeaders = h.element("main").querySelectorAll("table thead th");
-  assert.equal(basicUserHeaders.length, 3);
+  assert.equal(basicUserHeaders.length, 4);
   assert.deepEqual(
-    basicUserHeaders.map((th) => th.textContent),
-    ["User", "Devices", "Service permissions"],
+    basicUserHeaders.map((th) => th.textContent.replace(/[↑↓⇅]/g, "").trim()),
+    ["User", "Role", "Devices", "Service permissions"],
   );
   for (const th of basicUserHeaders) {
     assert.equal(th.attributes.get("scope"), "col");
@@ -3043,37 +3817,45 @@ test("planEditor renders explicit labels, hint description, and native device fi
   const h = await signedIn();
   h.run(`data.workflow = ${JSON.stringify(permissionsFixture)}; location.hash = '#access'; render(); planEditor();`);
   const modal = h.element("modal");
-  const expectedFields = [
-    ["plan-team-name", "Team name", "input"],
-    ["plan-allowed-ports", "Allowed ports", "input"],
+  // Devices tab is active initially with native fieldset and collapsed Advanced JSON disclosure.
+  const devicesFs = modal.querySelector("fieldset");
+  assert.ok(devicesFs, "missing Approved device set fieldset");
+  assert.equal(devicesFs.querySelector("legend")?.textContent, "Approved device set");
+  assert.ok(devicesFs.className.split(/\s+/).includes("card"));
+  assert.ok(devicesFs.className.split(/\s+/).includes("approval-picker"));
+  assert.equal(devicesFs.querySelectorAll('input[type="checkbox"]').length, 2);
+
+  // Advanced JSON disclosure is collapsed by default and contains labeled #plan-draft + hint.
+  const adv = modal.querySelector("details");
+  assert.ok(adv, "missing Advanced JSON disclosure");
+  assert.equal(adv.attributes.has("open"), false, "Advanced JSON disclosure is collapsed by default");
+  for (const [id, labelText, tag] of [
     ["plan-draft", "Complete proposed access plan", "textarea"],
     ["plan-comment", "Change reason", "input"],
-  ];
-  for (const [id, labelText, tag] of expectedFields) {
+  ]) {
     const label = modal.querySelector(`label[for="${id}"]`);
     const control = modal.querySelector(`#${id}`);
     assert.ok(label, `missing visible label for ${id}`);
     assert.equal(label.textContent, labelText);
     assert.ok(control, `missing control #${id}`);
     assert.equal(control.tagName, tag);
-    assert.equal(control.attributes.has("aria-label"), false, `${id} should not override visible label with aria-label`);
+    assert.equal(control.attributes.has("aria-label"), false);
   }
   const draft = modal.querySelector("#plan-draft");
   assert.equal(draft.attributes.get("aria-describedby"), "plan-draft-hint");
   const hint = modal.querySelector("#plan-draft-hint");
-  assert.ok(hint && hint.textContent.includes("Review this entire plan"));
+  assert.ok(hint && hint.textContent.includes("transport_grants"));
 
-  const fieldsets = modal.querySelectorAll("fieldset");
-  assert.equal(fieldsets.length, 3);
-  assert.deepEqual(
-    fieldsets.map((fs) => fs.querySelector("legend")?.textContent),
-    ["Approved device set", "Team source devices", "Destination devices"],
-  );
-  for (const fs of fieldsets) {
-    assert.ok(fs.className.split(/\s+/).includes("card"));
-    assert.ok(fs.className.split(/\s+/).includes("approval-picker"));
-    assert.equal(fs.querySelectorAll('input[type="checkbox"]').length, 2);
-  }
+  // Switching to Teams tab and adding a team exposes labeled #plan-team-name and Members fieldset.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  const addTeam = modal.querySelectorAll("button").find((b) => b.textContent === "+ Add team");
+  await addTeam.dispatch("click");
+  const teamLabel = modal.querySelector('label[for="plan-team-name"]');
+  const teamInput = modal.querySelector("#plan-team-name");
+  assert.ok(teamLabel && teamLabel.textContent === "Team name");
+  assert.ok(teamInput && teamInput.tagName === "input");
+  assert.equal(modal.querySelector("fieldset")?.querySelector("legend")?.textContent, "Members");
 });
 test("reviewCompanyRequest renders explicit labels across approve, decline, and revoke flows", async () => {
   const h = await signedIn();
@@ -3137,7 +3919,7 @@ test("editService renders all fields via labeledField without aria-label overrid
   assert.deepEqual(JSON.parse(createReq.options.body), {
     revision: 4,
     inventory: "test-only-inventory-fingerprint",
-    service: { name: "Internal API", destination_id: "3", port: "tcp:8443" },
+    service: { name: "Internal API", destination_id: "3", port: "tcp:8443", privileged: false },
   });
   createReq.reply({ ok: true });
   await settle();
@@ -3160,8 +3942,466 @@ test("group access is visible during direct service permission review", async ()
  assert.match(h.element('modal').textContent,/Inherited via support/);
  const bob=h.element('modal').querySelectorAll('input').find(i=>i.value==='person-bob');
  assert.equal(bob.checked,false);
+ const link = h.element('modal').querySelector('a.inline-link');
+ assert.ok(link, "expected direct link to Inventory access rules in Services dialog");
+ assert.equal(link.getAttribute('href'), '#access');
+ await link.dispatch('click');
+ assert.equal(h.run('location.hash'), '#access');
 });
 
+test("openDrawer syncs .drawer-footer height with ResizeObserver and cleans up on footerless drawer or close", async () => {
+  const h = await signedIn();
+  let observed = null;
+  let disconnected = 0;
+  let observerCallback = null;
+  let footerHeight = 70.5;
+  h.run(`
+    globalThis.ResizeObserver = class {
+      constructor(cb) { globalThis.__roCb = cb; }
+      observe(el) { globalThis.__roObserved = el; }
+      disconnect() { globalThis.__roDisconnected = (globalThis.__roDisconnected || 0) + 1; }
+    };
+  `);
+  const drawer = h.element("drawer");
+  const nodeWithRoutes = {
+    id: "4",
+    name: "exit-london",
+    givenName: "exit-london",
+    ipAddresses: ["100.64.0.20"],
+    online: true,
+    user: { id: "1", email: "alice@example.com" },
+    tags: ["tag:exit"],
+    approvedRoutes: ["0.0.0.0/0", "::/0", "10.20.0.0/16"],
+    availableRoutes: ["0.0.0.0/0", "::/0", "10.20.0.0/16", "10.30.0.0/16"],
+  };
+  h.run(`
+    const origShowModal = drawer.showModal.bind(drawer);
+    drawer.showModal = () => {
+      origShowModal();
+      const f = drawer.querySelector(".drawer-footer");
+      if (f) f.getBoundingClientRect = () => ({ height: ${footerHeight} });
+    };
+    showDevice(${JSON.stringify(nodeWithRoutes)});
+  `);
+  assert.equal(drawer.classList.contains("has-footer"), true);
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "71px");
+  observed = h.run("globalThis.__roObserved");
+  assert.ok(observed && observed.className.includes("drawer-footer"));
+
+  // Simulate footer height growth (e.g. wrapped buttons on narrow viewport).
+  observed.getBoundingClientRect = () => ({ height: 118.2 });
+  observerCallback = h.run("globalThis.__roCb");
+  observerCallback();
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "119px");
+
+  // Opening a drawer without .drawer-footer disconnects the observer and clears state.
+  h.run(`showUser({ id: "1", name: "alice", email: "alice@example.com" });`);
+  assert.equal(drawer.classList.contains("has-footer"), false);
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "");
+  disconnected = h.run("globalThis.__roDisconnected");
+  assert.equal(disconnected, 1);
+
+  // Re-open with footer and close drawer -> observer disconnects and state clears.
+  h.run(`
+    const origReplace = drawer.replaceChildren.bind(drawer);
+    drawer.replaceChildren = (...nodes) => {
+      origReplace(...nodes);
+      const f = drawer.querySelector(".drawer-footer");
+      if (f) f.getBoundingClientRect = () => ({ height: 70.5 });
+    };
+    showDevice(${JSON.stringify(nodeWithRoutes)});
+  `);
+  assert.equal(drawer.classList.contains("has-footer"), true);
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "71px");
+  drawer.close();
+  assert.equal(drawer.classList.contains("has-footer"), false);
+  assert.equal(drawer.style.getPropertyValue("--drawer-footer-height"), "");
+  assert.equal(h.run("globalThis.__roDisconnected"), 2);
+});
+
+test("Inventory access card renders Sync health, switches tabs, syncs now, and proposes/approves rule and binding changes", async () => {
+ const h = await signedIn();
+ const now = Date.now();
+ const nodeFP = "a".repeat(64);
+ const extFP = "b".repeat(64);
+ const invWorkflow = {
+  ...structuredClone(permissionsFixture),
+  requests: [
+   { id: "req-1", subject: "subject-1", email: "alice@example.com", status: "approved", reviewed_at: "2026-12-10T00:00:00Z" },
+  ],
+  inventory_rules: [
+   { group: "support", tag: "folder:west", ports: ["tcp:22", "tcp:443"] },
+  ],
+  inventory_groups: { support: ["subject-1"] },
+  inventory_bindings: [
+   {
+    external_id: "kiosk-17",
+    node_id: "3",
+    node_name: "kiosk-node",
+    fingerprint: nodeFP,
+    external_fingerprint: extFP,
+    status: "matched",
+    tags: ["folder:west"],
+   },
+  ],
+  inventory_labels: { "folder:west": "West office" },
+  inventory_counts: { "folder:west": 1 },
+  inherited_access: [
+   { destinations: ["3"], users: ["person-alice"], rule: { group: "support", tag: "folder:west", ports: ["tcp:22", "tcp:443"] } },
+  ],
+  inventory_status: {
+   configured: true,
+   source: "ledger",
+   generated_at: new Date(now - 120_000).toISOString(),
+   max_age_seconds: 900,
+   expires_at: new Date(now + 780_000).toISOString(),
+   guard_ready: true,
+   guard_heartbeat_at: new Date(now - 4_000).toISOString(),
+   bindings: [
+    {
+     external_id: "kiosk-17",
+     node_id: "3",
+     node_name: "kiosk-node",
+     fingerprint: nodeFP,
+     external_fingerprint: extFP,
+     status: "matched",
+     tags: ["folder:west"],
+    },
+   ],
+   snapshot_devices: [
+    { external_id: "kiosk-17", external_fingerprint: extFP, tags: ["folder:west"] },
+   ],
+   approved_nodes: [
+    { node_id: "3", name: "kiosk-node", fingerprint: nodeFP },
+   ],
+  },
+ };
+
+ h.run(`data.workflow=${JSON.stringify(invWorkflow)};location.hash='#access';render();`);
+ const mainEl = h.element("main");
+ assert.match(mainEl.textContent, /Inventory access/);
+ assert.match(mainEl.textContent, /Fresh/);
+ assert.match(mainEl.textContent, /Healthy/);
+ assert.match(mainEl.textContent, /West office/);
+ assert.match(mainEl.textContent, /tcp:22, tcp:443/);
+ assert.match(mainEl.textContent, /1 user → 1 device/);
+
+ // Switch to Groups tab and Device bindings tab
+ const groupsTab = mainEl.querySelectorAll("button.inventory-tab").find((b) => b.getAttribute("data-tab") === "groups");
+ await groupsTab.dispatch("click");
+ assert.equal(groupsTab.getAttribute("aria-selected"), "true");
+ assert.match(mainEl.textContent, /alice@example\.com/);
+
+ const bindingsTab = mainEl.querySelectorAll("button.inventory-tab").find((b) => b.getAttribute("data-tab") === "bindings");
+ await bindingsTab.dispatch("click");
+ assert.equal(bindingsTab.getAttribute("aria-selected"), "true");
+ assert.match(mainEl.textContent, /kiosk-17/);
+ assert.match(mainEl.textContent, /Matched/);
+
+ // Open Bind device dialog and verify fingerprints + out-of-band confirmation
+ const bindBtn = mainEl.querySelectorAll("button").find((b) => b.textContent === "Bind device");
+ await bindBtn.dispatch("click");
+ const modal = h.element("modal");
+ assert.match(modal.textContent, new RegExp(nodeFP));
+ assert.match(modal.textContent, new RegExp(extFP));
+ const reviewBindBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Review changes");
+ await reviewBindBtn.dispatch("click");
+ assert.match(modal.textContent, /verified both SHA-256 fingerprints/);
+ modal.querySelector('input[type="checkbox"]').checked = true;
+ const proposeClick = reviewBindBtn.dispatch("click");
+ const propReq = h.take("/api/workflow/inventory-propose");
+ const propBody = JSON.parse(propReq.options.body);
+ assert.equal(propBody.inventory_policy.bindings["kiosk-17"].node_id, "3");
+ assert.equal(propBody.inventory_policy.bindings["kiosk-17"].external_fingerprint, extFP);
+ propReq.reply({ ok: true, proposal_id: "prop-inv-1" });
+ await settle();
+ h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: invWorkflow });
+ await proposeClick;
+
+ // Approve from the review modal
+ const approveBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Approve and apply");
+ const approveClick = approveBtn.dispatch("click");
+ const approveReq = h.take("/api/workflow/approve");
+ assert.deepEqual(JSON.parse(approveReq.options.body), { id: "prop-inv-1" });
+ approveReq.reply({ ok: true });
+ await settle();
+ h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: invWorkflow });
+ await approveClick;
+
+ // Sync now button triggers /api/workflow/inventory-sync
+ const syncBtn = mainEl.querySelectorAll("button").find((b) => b.textContent === "Sync now");
+ const syncClick = syncBtn.dispatch("click");
+ const syncReq = h.take("/api/workflow/inventory-sync");
+ syncReq.reply({ ok: true });
+ await settle();
+ h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: invWorkflow });
+ await syncClick;
+});
+
+test("Inventory access card surfaces exact error cause and affected bindings when degraded", async () => {
+ const h = await signedIn();
+ const degradedWorkflow = {
+  ...structuredClone(permissionsFixture),
+  inventory_unavailable: true,
+  inventory_rules: [{ group: "support", tag: "folder:west", ports: ["tcp:22"] }],
+  inventory_groups: { support: ["subject-1"] },
+  inventory_bindings: [
+   {
+    external_id: "kiosk-17",
+    node_id: "3",
+    node_name: "kiosk-node",
+    fingerprint: "a".repeat(64),
+    external_fingerprint: "b".repeat(64),
+    status: "external_mismatch",
+    detail: "External fingerprint in snapshot does not match bound fingerprint",
+   },
+  ],
+  inventory_status: {
+   configured: true,
+   source: "ledger",
+   generated_at: new Date(Date.now() - 3600_000).toISOString(),
+   max_age_seconds: 900,
+   guard_ready: false,
+   last_error: {
+    category: "guard_unready",
+    message: "Inventory guard heartbeat is missing",
+   },
+   bindings: [
+    {
+     external_id: "kiosk-17",
+     node_id: "3",
+     node_name: "kiosk-node",
+     fingerprint: "a".repeat(64),
+     external_fingerprint: "b".repeat(64),
+     status: "external_mismatch",
+     detail: "External fingerprint in snapshot does not match bound fingerprint",
+    },
+   ],
+  },
+ };
+
+ h.run(`data.workflow=${JSON.stringify(degradedWorkflow)};location.hash='#access';render();`);
+ const mainEl = h.element("main");
+ const alertEl = mainEl.querySelector(".inventory-diagnostics");
+ assert.ok(alertEl, "expected diagnostic alert box");
+ assert.match(alertEl.textContent, /Guard heartbeat unready/);
+ assert.match(alertEl.textContent, /Inventory guard heartbeat is missing/);
+ assert.match(alertEl.textContent, /kiosk-17/);
+ assert.match(alertEl.textContent, /External fingerprint in snapshot does not match bound fingerprint/);
+
+ // Verify node_quarantined binding renders amber "Node quarantined" badge.
+ const qMeta = h.run(`bindingStatusMeta("node_quarantined")`);
+ assert.equal(qMeta.label, "Node quarantined");
+ assert.equal(qMeta.cls, "badge amber");
+});
+
+test("verifiedCompanyMembers handles mixed RFC3339 timestamps and tie-breakers, and inventoryGroupDialog lets admins uncheck revoked or unverified members", async () => {
+  const h = await signedIn();
+  const groupWorkflow = {
+    ...structuredClone(permissionsFixture),
+    requests: [
+      // Mixed fractional and whole-second timestamps: fractional .500Z is newer than Z, so revoked wins.
+      { id: "r1", subject: "subj-revoked", email: "revoked@example.com", status: "approved", reviewed_at: "2026-06-01T10:00:00Z" },
+      { id: "r2", subject: "subj-revoked", email: "revoked@example.com", status: "revoked", reviewed_at: "2026-06-01T10:00:00.500Z" },
+      // Equal timestamps: non-approved wins tie-breaker (matching Go verifiedGoogleSubjects).
+      { id: "r3", subject: "subj-tie", email: "tie@example.com", status: "revoked", reviewed_at: "2026-06-01T12:00:00Z" },
+      { id: "r4", subject: "subj-tie", email: "tie@example.com", status: "approved", reviewed_at: "2026-06-01T12:00:00Z" },
+      // Verified approved member.
+      { id: "r5", subject: "subj-alice", email: "alice@example.com", status: "approved", reviewed_at: "2026-06-01T09:00:00Z" },
+    ],
+    inventory_rules: [],
+    inventory_groups: {
+      support: ["subj-alice", "subj-revoked", "subj-seeded-unverified"],
+    },
+    inventory_bindings: [],
+    inventory_status: {
+      configured: true,
+      source: "config",
+      generated_at: new Date().toISOString(),
+      max_age_seconds: 900,
+      guard_ready: true,
+      bindings: [],
+      snapshot_devices: [],
+      approved_nodes: [],
+    },
+  };
+
+  h.run(`data.workflow=${JSON.stringify(groupWorkflow)};location.hash='#access';render();`);
+  const verified = [...h.run(`verifiedCompanyMembers(data.workflow).map(m => m.subject)`)];
+  assert.deepEqual(verified, ["subj-alice"]);
+
+  const mainEl = h.element("main");
+  const groupsTab = mainEl.querySelectorAll("button.inventory-tab").find((b) => b.getAttribute("data-tab") === "groups");
+  await groupsTab.dispatch("click");
+  const editBtn = mainEl.querySelector('button[data-focus-key="inv-group-edit:support"]');
+  assert.ok(editBtn, "expected Edit button for support group");
+  await editBtn.dispatch("click");
+
+  const modal = h.element("modal");
+  assert.match(modal.textContent, /Revoked/);
+  assert.match(modal.textContent, /Unverified/);
+  const checkboxes = modal.querySelectorAll('input[type="checkbox"]');
+  assert.equal(checkboxes.length, 3);
+  const byVal = Object.fromEntries(checkboxes.map((cb) => [cb.getAttribute("value"), cb]));
+  assert.equal(byVal["subj-alice"].checked, true);
+  assert.equal(byVal["subj-revoked"].checked, true);
+  assert.equal(byVal["subj-seeded-unverified"].checked, true);
+
+  // Uncheck revoked and unverified subjects so the group can be saved cleanly.
+  byVal["subj-revoked"].checked = false;
+  await byVal["subj-revoked"].dispatch("change");
+  byVal["subj-seeded-unverified"].checked = false;
+  await byVal["subj-seeded-unverified"].dispatch("change");
+
+  const reviewBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Review changes");
+  const submitClick = reviewBtn.dispatch("click");
+  const propReq = h.take("/api/workflow/inventory-propose");
+  const propBody = JSON.parse(propReq.options.body);
+  assert.deepEqual(propBody.inventory_policy.groups.support, ["subj-alice"]);
+  propReq.reply({ ok: true, proposal_id: "prop-clean-group" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: groupWorkflow });
+  await submitClick;
+});
+
+test("304 background polls preserve #main node identity, skip /api/audit, recover from 502, and clear ETag on sign-out", async () => {
+  const h = harness({ fakeTimers: true });
+  h.take("/api/session").reply({ authenticated: true, demo: false, csrf: "etag-csrf", authMode: "token" });
+  await settle();
+
+  // Initial foreground refresh omits If-None-Match and stores ETag.
+  const initialReq = h.take("/api/snapshot");
+  assert.equal(initialReq.options.headers["If-None-Match"], undefined);
+  initialReq.reply(JSON.parse(JSON.stringify(privateSnapshot)), 200, { ETag: '"snap-v1"' });
+  await settle();
+  assert.equal(h.run("snapshotETag"), '"snap-v1"');
+
+  // Switch to #machines and record mounted child identity.
+  h.run("location.hash = '#machines'; render();");
+  const machinesRoot = h.element("main").children[0];
+  const initialUpdated = h.element("updated").textContent;
+
+  // Advance 30s: background poll sends If-None-Match and receives 304 Not Modified.
+  await h.advanceTimers(30000);
+  const poll304 = h.take("/api/snapshot");
+  assert.equal(poll304.options.headers["If-None-Match"], '"snap-v1"');
+  poll304.reply(null, 304, { ETag: '"snap-v1"' });
+  await settle();
+
+  assert.equal(h.element("main").children[0], machinesRoot, "304 background poll must not rebuild #main");
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+  assert.equal(h.element("freshness-label").className, "freshness");
+  assert.ok(h.element("updated").textContent.startsWith("Updated "));
+  assert.ok(initialUpdated.startsWith("Updated "));
+
+  // Switch to #audit: initial render fetches /api/audit once, then 304 background polls fire zero /api/audit requests.
+  h.run("location.hash = '#audit'; render();");
+  const initialAudit = h.requests.find((r) => r.path.startsWith("/api/audit"));
+  assert.ok(initialAudit, "initial #audit render loads /api/audit");
+  h.requests.splice(h.requests.indexOf(initialAudit), 1);
+  initialAudit.reply({ events: [], total: 0, offset: 0, limit: 25, actors: [] });
+  await settle();
+  const auditRoot = h.element("main").children[0];
+
+  for (let i = 0; i < 3; i++) {
+    await h.advanceTimers(30000);
+    const auditPoll = h.take("/api/snapshot");
+    assert.equal(auditPoll.options.headers["If-None-Match"], '"snap-v1"');
+    auditPoll.reply(null, 304, { ETag: '"snap-v1"' });
+    await settle();
+  }
+  assert.equal(
+    h.requests.filter((r) => r.path.startsWith("/api/audit")).length,
+    0,
+    "unchanged 304 background polls on #audit must not refetch /api/audit",
+  );
+  assert.equal(h.element("main").children[0], auditRoot, "audit DOM stays mounted across 304 polls");
+
+  // Manual #global-refresh omits If-None-Match, gets 200 OK, updates ETag, and reloads /api/audit.
+  h.element("global-refresh").dispatch("click");
+  const manualReq = h.take("/api/snapshot");
+  assert.equal(manualReq.options.headers["If-None-Match"], undefined, "foreground refresh must omit If-None-Match");
+  manualReq.reply(JSON.parse(JSON.stringify(privateSnapshot)), 200, { ETag: '"snap-v2"' });
+  await settle();
+  assert.equal(h.run("snapshotETag"), '"snap-v2"');
+  const reloadedAudit = h.requests.find((r) => r.path.startsWith("/api/audit"));
+  assert.ok(reloadedAudit, "manual foreground refresh on #audit reloads /api/audit");
+  h.requests.splice(h.requests.indexOf(reloadedAudit), 1);
+  reloadedAudit.reply({ events: [], total: 0, offset: 0, limit: 25, actors: [] });
+  await settle();
+
+  // Background 502 error sets Refresh failed; subsequent 304 clears error and restores Updated just now.
+  await h.advanceTimers(30000);
+  const failedPoll = h.take("/api/snapshot");
+  assert.equal(failedPoll.options.headers["If-None-Match"], '"snap-v2"');
+  failedPoll.reply({ error: "Upstream unavailable" }, 502);
+  await settle();
+  assert.equal(h.element("freshness-label").textContent, "Refresh failed");
+  assert.equal(h.element("freshness-label").className, "freshness error");
+
+  await h.advanceTimers(30000);
+  const recoveryPoll = h.take("/api/snapshot");
+  assert.equal(recoveryPoll.options.headers["If-None-Match"], '"snap-v2"');
+  recoveryPoll.reply(null, 304, { ETag: '"snap-v2"' });
+  await settle();
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+  assert.equal(h.element("freshness-label").className, "freshness");
+  assert.equal(h.requests.filter((r) => r.path.startsWith("/api/audit")).length, 0);
+
+  // Foreground refresh failure after a 304 poll shows #refresh-banner with the 304-updated timestamp
+  // (agreeing with #updated, not the stale 200 payload updatedAt), and a subsequent 304 clears #refresh-banner.
+  await h.advanceTimers(120000);
+  const tsPoll = h.take("/api/snapshot");
+  assert.equal(tsPoll.options.headers["If-None-Match"], '"snap-v2"');
+  tsPoll.reply(null, 304, { ETag: '"snap-v2"' });
+  await settle();
+  const updatedAfter304 = h.element("updated").textContent.replace(/^Updated\s+/, "");
+  const stalePayloadTime = new Date(privateSnapshot.updatedAt).toLocaleTimeString(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  assert.notEqual(updatedAfter304, stalePayloadTime, "test setup expects 304 timestamp to differ from initial 200 payload");
+
+  const failedForeground = h.run("refresh()");
+  h.take("/api/snapshot").reply({ error: "Coordinator unreachable" }, 502);
+  await failedForeground;
+  const staleBanner = h.document.querySelector("#refresh-banner");
+  assert.ok(staleBanner, "foreground refresh failure shows #refresh-banner");
+  assert.ok(
+    staleBanner.textContent.includes(updatedAfter304),
+    `expected #refresh-banner (${staleBanner.textContent}) to include 304-updated time ${updatedAfter304}`,
+  );
+
+  const recoverBannerPoll = h.run("refresh({ background: true })");
+  const recoverBannerReq = h.take("/api/snapshot");
+  assert.equal(recoverBannerReq.options.headers["If-None-Match"], '"snap-v2"');
+  recoverBannerReq.reply(null, 304, { ETag: '"snap-v2"' });
+  await recoverBannerPoll;
+  assert.equal(h.document.querySelector("#refresh-banner"), null, "304 background recovery clears #refresh-banner");
+  assert.equal(h.element("freshness-label").textContent, "Updated just now");
+
+  // In-flight 304 arriving while user is busy defers poll instead of updating freshness immediately.
+  await h.advanceTimers(30000);
+  const busyPoll = h.take("/api/snapshot");
+  h.run("showDialog('Busy', el('p', {}, 'hold'))");
+  busyPoll.reply(null, 304, { ETag: '"snap-v2"' });
+  await settle();
+  assert.equal(h.run("pollDeferred"), true, "304 arriving while modal is open respects isUserBusy deferral");
+  h.element("modal").close();
+  await settle();
+  const resumedPoll = h.take("/api/snapshot");
+  assert.equal(resumedPoll.options.headers["If-None-Match"], '"snap-v2"');
+  resumedPoll.reply(null, 304, { ETag: '"snap-v2"' });
+  await settle();
+  assert.equal(h.run("pollDeferred"), false);
+
+  // Sign-out clears stored snapshotETag.
+  const logout = h.element("signout").dispatch("click");
+  assertSignedOut(h);
+  assert.equal(h.run("snapshotETag"), "");
+  h.take("/api/logout").reply({ ok: true });
+  await logout;
+});
 test("device approval expiry requires confirmation and sends a bounded workflow request", async () => {
   for (const disabled of [false, true]) {
     const h = await signedIn();
@@ -3482,4 +4722,1604 @@ test("Generate pre-auth key omits fake control.example.com when controlURL is un
   assert.equal(modal.textContent.includes(rawSecret), false);
 });
 
+test("Add device Linux server tab reflects read-only keyWrites and recommends --auth-key=file:", async () => {
+  const h = await signedIn();
+  h.run(`data.keyWrites = false; data.settings.controlURL = "https://control.example.com"; addDevice();`);
+  const modal = h.element("modal");
+  const serverTab = modal.querySelectorAll("button.onboarding-tab").find((b) => b.textContent === "Linux server");
+  assert.ok(serverTab, "expected Linux server tab");
+  await serverTab.dispatch("click");
+  assert.match(modal.textContent, /View scoped pre-auth keys in Settings/);
+  assert.doesNotMatch(modal.textContent, /Generate a pre-auth key in Settings/);
+  assert.match(modal.textContent, /--auth-key=file:\/path\/to\/key/);
+});
 
+test("bridge reconciliation strip displays connected, syncing, polling, client_not_ready, offline, and never_seen states", async () => {
+  const h = await signedIn();
+  const nowISO = new Date(Date.now() - 2000).toISOString();
+  const cases = [
+    {
+      name: "connected",
+      telemetry: { status: "connected", last_poll_at: nowISO, served_revision: 4, applied_revision: 4, client_state: "Running", permitted_devices: 3 },
+      patterns: [/Connected · Synced/, /Applied revision 4 of 4/, /Client: Running · 3 permitted devices/, /Heartbeat /],
+    },
+    {
+      name: "syncing",
+      telemetry: { status: "syncing", last_poll_at: nowISO, served_revision: 4, applied_revision: 3, client_state: "Running", permitted_devices: 2 },
+      patterns: [/Syncing/, /Applied revision 3 of 4/],
+    },
+    {
+      name: "polling",
+      telemetry: { status: "polling", last_poll_at: nowISO, served_revision: 4 },
+      patterns: [/Polling/, /Served revision 4 of 4 \(poll-only\)/],
+    },
+    {
+      name: "client_not_ready",
+      telemetry: { status: "client_not_ready", last_poll_at: nowISO, served_revision: 4, applied_revision: 0, client_state: "NeedsLogin", permitted_devices: 0 },
+      patterns: [/Client not ready/, /Client: NeedsLogin · 0 permitted devices/],
+    },
+    {
+      name: "offline",
+      telemetry: { status: "offline", last_poll_at: nowISO, served_revision: 4, applied_revision: 4, client_state: "Running", permitted_devices: 1 },
+      patterns: [/Offline/, /Applied revision 4 of 4/],
+    },
+    {
+      name: "never_seen",
+      telemetry: { status: "never_seen" },
+      patterns: [/Never seen/, /No polls recorded yet/],
+    },
+  ];
+  for (const tc of cases) {
+    const br = {
+      version: 1,
+      revision: 4,
+      writes: true,
+      gateways: { "example-gateway": { enabled: true, allowed_users: ["alice@example.com"] } },
+      telemetry: { "example-gateway": tc.telemetry },
+      audit: [],
+    };
+    h.run(`data.bridge = ${JSON.stringify(br)}; location.hash = "#bridge"; render();`);
+    const strip = h.element("main").querySelector(".bridge-reconciliation-strip");
+    assert.ok(strip, `missing strip for ${tc.name}`);
+    assert.equal(strip.getAttribute("data-status"), tc.name);
+    for (const pat of tc.patterns) {
+      assert.match(strip.textContent, pat, `${tc.name} strip missing ${pat}: ${strip.textContent}`);
+    }
+  }
+});
+
+test("Users view supports column sorting, role/status filters, and Clear filters with focus restoration", async () => {
+  const h = await signedIn();
+  const fixture = structuredClone(directoryFixture);
+  fixture.users = [
+    {id:"u-alice", name:"Alice Chen", email:"alice@example.com", role:"admin", status:"approved", request_id:"req-1", reviewed_at:"2026-03-14T15:00:00Z", reviewer:"ops@example.com", device_ids:["1", "2"], services:[{name:"Satellite", destination_id:"3", port:"tcp:8443"}]},
+    {id:"u-bob", name:"Bob Rivera", email:"bob@example.com", role:"member", status:"approved", request_id:"req-2", reviewed_at:"2026-03-15T15:00:00Z", reviewer:"alice@example.com", device_ids:["1"], services:[]},
+    {id:"invite:inv-1", name:"maya@example.com", email:"maya@example.com", role:"member", status:"invited", invite_id:"inv-1", invited_at:"2026-12-10T10:00:00Z", invited_by:"alice@example.com", expires_at:"2026-12-17T10:00:00Z", device_ids:[], services:[{name:"Satellite", destination_id:"3", port:"tcp:8443"}]},
+    {id:"u-sam", name:"Sam Ortiz", email:"sam@example.com", role:"member", status:"revoked", request_id:"req-3", reviewed_at:"2026-12-10T12:00:00Z", reviewer:"alice@example.com", device_ids:[], services:[]},
+  ];
+  h.run(`data.workflow=${JSON.stringify(fixture)};location.hash="#users";render();`);
+
+  const main = h.element("main");
+  const counts = () => main.querySelector(".counts").textContent;
+  assert.match(counts(), /4 users · 2 approved · 1 invited · 1 revoked/);
+
+  // Role badges rendered in table.
+  const pills = main.querySelectorAll(".pill").map(p => p.textContent);
+  assert.ok(pills.includes("Admin"));
+  assert.ok(pills.includes("Member"));
+  assert.ok(pills.includes("Invited"));
+
+  // Clear filters is hidden initially.
+  const clearBtn = main.querySelector(".clear-filters");
+  assert.equal(clearBtn.hidden, true);
+
+  // Sorting by Devices toggles asc/desc and updates aria-sort.
+  const devicesSortBtn = main.querySelectorAll(".sort-btn").find(b => b.attributes.get("data-sort") === "devices");
+  await devicesSortBtn.dispatch("click");
+  const ths = main.querySelectorAll("thead th");
+  const devicesTh = ths.find(th => th.querySelector(".sort-btn")?.attributes.get("data-sort") === "devices");
+  assert.equal(devicesTh.attributes.get("aria-sort"), "ascending");
+  const firstOrder = main.querySelectorAll("tbody tr").map(r => r.querySelector(".person-link").textContent);
+  assert.equal(firstOrder[firstOrder.length - 1], "Alice Chen");
+
+  await devicesSortBtn.dispatch("click");
+  assert.equal(devicesTh.attributes.get("aria-sort"), "descending");
+  const descOrder = main.querySelectorAll("tbody tr").map(r => r.querySelector(".person-link").textContent);
+  assert.equal(descOrder[0], "Alice Chen");
+
+  // Filtering by Admin role reveals Clear filters.
+  const roleSelect = main.querySelectorAll("select").find(s => s.attributes.get("aria-label") === "Filter by role");
+  roleSelect.value = "admin";
+  await roleSelect.dispatch("change");
+  assert.equal(clearBtn.hidden, false);
+  assert.match(counts(), /1 user · 1 approved/);
+  assert.match(main.textContent, /Alice Chen/);
+  assert.doesNotMatch(main.textContent, /Bob Rivera/);
+
+  // Filtering to an empty result shows Clear filters in the empty state and resets focus to search.
+  const search = main.querySelector('input[type="search"]');
+  search.value = "nonexistent-user";
+  await search.dispatch("input");
+  assert.match(main.textContent, /No matching users/);
+  const emptyReset = main.querySelector(".empty-reset");
+  assert.ok(emptyReset, "empty state includes Clear filters button");
+  await emptyReset.dispatch("click");
+  assert.equal(search.value, "");
+  assert.equal(roleSelect.value, "all");
+  assert.equal(clearBtn.hidden, true);
+  assert.equal(h.document.activeElement, search);
+  assert.match(counts(), /4 users/);
+});
+
+test("User drawer shows role badge, clickable device cards, View in Machines, and Re-approve action", async () => {
+  const h = await signedIn();
+  const fixture = structuredClone(directoryFixture);
+  fixture.users = [
+    {id:"u-sam", name:"Sam Ortiz", email:"sam@example.com", role:"member", status:"revoked", request_id:"req-sam", reviewed_at:"2026-12-10T12:00:00Z", reviewer:"alice@example.com", device_ids:["1"], services:[]},
+  ];
+  fixture.requests = [
+    {id:"req-sam", email:"sam@example.com", reason:"Contractor access", status:"revoked", created_at:"2026-11-01T10:00:00Z", reviewed_at:"2026-12-10T12:00:00Z", reviewer:"alice@example.com"},
+  ];
+  h.run(`data.workflow=${JSON.stringify(fixture)};location.hash="#users";render();`);
+
+  const main = h.element("main");
+  const rowReapprove = main.querySelectorAll("button").find(b => b.textContent === "Re-approve");
+  assert.ok(rowReapprove, "revoked user has Re-approve action in table");
+
+  // Open user drawer.
+  await main.querySelector(".person-link").dispatch("click");
+  const drawer = h.element("drawer");
+  assert.equal(drawer.open, true);
+  assert.match(drawer.textContent, /Member/);
+  assert.match(drawer.textContent, /Revoked/);
+  assert.ok(drawer.querySelector(".drawer-device-card"), "renders device card");
+  assert.ok(drawer.querySelector(".copy-ip"), "renders copyable IP button");
+
+  // Click Re-approve company access in drawer -> sends /api/requests/review with decision approved.
+  const drawerReapprove = drawer.querySelectorAll("button").find(b => b.textContent === "Re-approve company access");
+  assert.ok(drawerReapprove, "drawer shows Re-approve company access button");
+  await drawerReapprove.dispatch("click");
+  const confirm = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Approve company access");
+  const reviewAction = confirm.dispatch("click");
+  const req = h.take("/api/requests/review");
+  assert.deepEqual(JSON.parse(req.options.body), {id:"req-sam", decision:"approved", note:""});
+  req.reply({ok:true});
+  await settle();
+  h.take("/api/snapshot").reply({...privateSnapshot, workflow: fixture});
+  await reviewAction;
+
+  // Re-open user drawer, click device to open showDevice.
+  await h.element("main").querySelector(".person-link").dispatch("click");
+  const deviceBtn = h.element("drawer").querySelector(".device-link");
+  assert.ok(deviceBtn, "device name is clickable button");
+  await deviceBtn.dispatch("click");
+  assert.match(h.element("drawer").textContent, /DNS name/);
+
+  // Re-open user drawer, click View in Machines -> switches to #machines with owner: filter.
+  await h.element("main").querySelector(".person-link").dispatch("click");
+  const viewMachines = h.element("drawer").querySelector(".drawer-machines-link");
+  assert.ok(viewMachines, "drawer includes View in Machines link");
+  await viewMachines.dispatch("click");
+  assert.equal(h.run("location.hash"), "#machines");
+  assert.equal(h.run("query"), "owner:sam@example.com");
+});
+
+test("Invite user dialog creates invite with copyable /start link and Cancel invite calls backend", async () => {
+  const h = await signedIn();
+  const fixture = structuredClone(directoryFixture);
+  fixture.users = [
+    {id:"invite:inv-1", name:"maya@example.com", email:"maya@example.com", role:"member", status:"invited", invite_id:"inv-1", invited_at:"2026-12-10T10:00:00Z", invited_by:"alice@example.com", expires_at:"2026-12-17T10:00:00Z", device_ids:[], services:[]},
+  ];
+  h.run(`data.workflow=${JSON.stringify(fixture)};location.hash="#users";render();`);
+
+  // In token-auth mode, Invite user CTA must not be shown.
+  assert.equal(
+    h.element("main").querySelectorAll("button").find(b => b.textContent === "Invite user"),
+    undefined,
+    "Invite user button is hidden in token-auth mode",
+  );
+
+  // Switch to Google mode and verify Invite user CTA appears and works.
+  h.run(`authMode="google";render();`);
+  const inviteBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Invite user");
+  assert.ok(inviteBtn, "header displays Invite user button in Google mode");
+  await inviteBtn.dispatch("click");
+
+  const modal = h.element("modal");
+  modal.querySelector("#invite-user-email").value = "new.hire@example.com";
+  const submitBtn = modal.querySelectorAll("button").find(b => b.textContent === "Invite user");
+  const inviteAction = submitBtn.dispatch("click");
+  const req = h.take("/api/requests/invite");
+  assert.deepEqual(JSON.parse(req.options.body), {email:"new.hire@example.com", note:""});
+  req.reply({id:"inv-2", email:"new.hire@example.com", expires_at:"2026-12-23T10:00:00Z", start_url:"https://admin.example.com/start"});
+  await settle();
+  h.take("/api/snapshot").reply({...privateSnapshot, workflow: fixture});
+  await inviteAction;
+
+  assert.match(h.element("modal").textContent, /https:\/\/admin\.example\.com\/start/);
+  assert.ok(h.element("modal").querySelectorAll("button").find(b => b.textContent === "Copy link"));
+  h.element("modal").close();
+
+  // Cancel invite from Users table row.
+  const cancelBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Cancel invite");
+  assert.ok(cancelBtn, "invited user row shows Cancel invite button");
+  await cancelBtn.dispatch("click");
+  const confirmCancel = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Cancel invite");
+  const cancelAction = confirmCancel.dispatch("click");
+  const cancelReq = h.take("/api/requests/invite/cancel");
+  assert.deepEqual(JSON.parse(cancelReq.options.body), {id:"inv-1"});
+  cancelReq.reply({ok:true});
+  await settle();
+  h.take("/api/snapshot").reply({...privateSnapshot, workflow: fixture});
+  await cancelAction;
+});
+
+test("Users view hides Invite, Revoke, Re-approve, and Cancel invite when workflow is blocked or writes are paused", async () => {
+  const h = await signedIn();
+  const baseFixture = structuredClone(directoryFixture);
+  baseFixture.users = [
+    {id:"u-approved", name:"Alex Kim", email:"alex@example.com", role:"admin", status:"approved", request_id:"req-alex", reviewed_at:"2026-12-10T10:00:00Z", reviewer:"ops@example.com", device_ids:["1"], services:[]},
+    {id:"u-revoked", name:"Sam Ortiz", email:"sam@example.com", role:"member", status:"revoked", request_id:"req-sam", reviewed_at:"2026-12-10T12:00:00Z", reviewer:"alex@example.com", device_ids:[], services:[]},
+    {id:"invite:inv-1", name:"maya@example.com", email:"maya@example.com", role:"member", status:"invited", invite_id:"inv-1", invited_at:"2026-12-10T10:00:00Z", invited_by:"alex@example.com", expires_at:"2026-12-17T10:00:00Z", device_ids:[], services:[]},
+  ];
+
+  // Baseline: healthy workflow in Google mode shows all four mutation actions.
+  h.run(`authMode="google";data.workflow=${JSON.stringify(baseFixture)};location.hash="#users";render();`);
+  const hasButton = (root, label) => Boolean(root.querySelectorAll("button").find(b => b.textContent === label));
+  assert.equal(hasButton(h.element("main"), "Invite user"), true);
+  assert.equal(hasButton(h.element("main"), "Revoke"), true);
+  assert.equal(hasButton(h.element("main"), "Re-approve"), true);
+  assert.equal(hasButton(h.element("main"), "Cancel invite"), true);
+
+  for (const [label, patch] of [
+    ["blocked", { blocked: "policy drift detected", writes_paused: false }],
+    ["writes_paused", { blocked: "", writes_paused: true }],
+  ]) {
+    const restricted = { ...structuredClone(baseFixture), ...patch };
+    h.run(`data.workflow=${JSON.stringify(restricted)};location.hash="#users";render();`);
+    const main = h.element("main");
+    assert.equal(hasButton(main, "Invite user"), false, `Invite user hidden when ${label}`);
+    assert.equal(hasButton(main, "Revoke"), false, `Revoke hidden when ${label}`);
+    assert.equal(hasButton(main, "Re-approve"), false, `Re-approve hidden when ${label}`);
+    assert.equal(hasButton(main, "Cancel invite"), false, `Cancel invite hidden when ${label}`);
+
+    // Drawer must also omit mutation actions for approved, revoked, and invited users.
+    const personLinks = main.querySelectorAll(".person-link");
+    assert.equal(personLinks.length, 3);
+    for (const link of personLinks) {
+      await link.dispatch("click");
+      const drawer = h.element("drawer");
+      assert.equal(hasButton(drawer, "Revoke company access"), false, `drawer Revoke hidden when ${label}`);
+      assert.equal(hasButton(drawer, "Re-approve company access"), false, `drawer Re-approve hidden when ${label}`);
+      assert.equal(hasButton(drawer, "Cancel invite"), false, `drawer Cancel invite hidden when ${label}`);
+    }
+  }
+});
+
+test("bridge searchable user picker supports autocomplete, normalization, bulk paste, inline validation, and pre-save diff", async () => {
+  const h = await signedIn();
+  const br = {
+    version: 1,
+    revision: 4,
+    writes: true,
+    gateways: {
+      "example-gateway": { enabled: true, allowed_users: ["alice@example.com", "bob@example.com"] },
+    },
+    telemetry: {
+      "example-gateway": {
+        status: "connected",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 4,
+        applied_revision: 4,
+        client_state: "Running",
+        permitted_devices: 3,
+      },
+    },
+    audit: [],
+  };
+  h.run(`
+    data.users = [
+      { id: "1", name: "alice", displayName: "Alice Chen", email: "alice@example.com" },
+      { id: "2", name: "bob", displayName: "Bob Patel", email: "bob@example.com" },
+      { id: "3", name: "carol", displayName: "Carol Lin", email: "carol@example.com" },
+    ];
+    data.bridge = ${JSON.stringify(br)};
+    location.hash = "#bridge";
+    render();
+  `);
+
+  const input = h.element("bridge-users-example-gateway");
+  const listbox = h.element("bridge-listbox-example-gateway");
+
+  // Search for Carol in workspace directory and select from autocomplete using real browser mousedown + click sequence.
+  input.value = "carol";
+  await input.dispatch("input");
+  assert.equal(listbox.hidden, false);
+  const options = listbox.querySelectorAll('[role="option"]');
+  assert.ok(options.length >= 1);
+  assert.match(options[0].textContent, /Carol Lin/);
+  assert.match(options[0].textContent, /carol@example\.com/);
+  let mousedownPrevented = false;
+  await options[0].dispatch("mousedown", { preventDefault() { mousedownPrevented = true; } });
+  assert.equal(mousedownPrevented, true, "mousedown should prevent input blur");
+  assert.equal(h.element("main").querySelectorAll(".bridge-chip").length, 2, "mousedown alone must not commit option");
+  await options[0].dispatch("click");
+  assert.equal(h.element("main").querySelector(".bridge-picker-error").textContent, "", "mousedown+click must not trigger duplicate-email error");
+
+  // Chip added and diff preview updated.
+  const chipsAfterAdd = h.element("main").querySelectorAll(".bridge-chip").map(c => c.getAttribute("data-email"));
+  assert.deepEqual(chipsAfterAdd, ["alice@example.com", "bob@example.com", "carol@example.com"]);
+  assert.match(h.element("main").querySelector(".bridge-diff").textContent, /\+1 added \(carol@example\.com\)/);
+
+  // Mixed-case custom email normalizes to lowercase on Enter.
+  input.value = "  Dave.Ops@Example.COM  ";
+  await input.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.ok(h.element("main").querySelectorAll(".bridge-chip").some(c => c.getAttribute("data-email") === "dave.ops@example.com"));
+
+  // Duplicate email is flagged inline and not added twice.
+  input.value = "Alice@Example.com";
+  await input.dispatch("keydown", { key: "Enter", preventDefault() {} });
+  assert.match(h.element("main").querySelector(".bridge-picker-error").textContent, /already in the list/);
+
+  // Bulk paste splits multiple emails and adds valid ones.
+  await input.dispatch("paste", {
+    preventDefault() {},
+    clipboardData: { getData: () => "eve@example.com\nFrank@Example.com" },
+  });
+  const afterPaste = h.element("main").querySelectorAll(".bridge-chip").map(c => c.getAttribute("data-email"));
+  assert.ok(afterPaste.includes("eve@example.com"));
+  assert.ok(afterPaste.includes("frank@example.com"));
+
+  // Invalid email blocks Save inline before sending network request.
+  input.value = "tag:bridge";
+  const save = h.element("main").querySelectorAll("button").find(b => b.textContent === "Save bridge rules");
+  await save.dispatch("click");
+  assert.equal(h.requests.length, 0);
+  assert.match(h.element("main").querySelector(".bridge-picker-error").textContent, /Invalid email/);
+
+  // Removing a saved chip shows -1 removed in diff preview.
+  input.value = "";
+  const removeBob = h.element("main").querySelectorAll(".bridge-chip-remove").find(b => b.getAttribute("aria-label") === "Remove bob@example.com");
+  assert.ok(removeBob);
+  await removeBob.dispatch("click");
+  assert.match(h.element("main").querySelector(".bridge-diff").textContent, /-1 removed \(bob@example\.com\)/);
+});
+
+test("bridge telemetry updates in-place via updateBridgeTelemetryDOM without disturbing unsaved drafts", async () => {
+  const h = await signedIn();
+  const br = {
+    version: 1,
+    revision: 5,
+    writes: true,
+    gateways: { "example-gateway": { enabled: true, allowed_users: ["alice@example.com"] } },
+    telemetry: {
+      "example-gateway": {
+        status: "syncing",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 5,
+        applied_revision: 4,
+        client_state: "Running",
+        permitted_devices: 1,
+      },
+    },
+    audit: [],
+  };
+  h.run(`data.bridge = ${JSON.stringify(br)}; location.hash = "#bridge"; render();`);
+  const input = h.element("bridge-users-example-gateway");
+  input.value = "draft@example.com";
+  assert.match(h.element("main").querySelector(".bridge-reconciliation-strip").textContent, /Syncing/);
+
+  // Simulate telemetry poll response transitioning to Connected.
+  h.run(`updateBridgeTelemetryDOM({
+    revision: 5,
+    telemetry: {
+      "example-gateway": {
+        status: "connected",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 5,
+        applied_revision: 5,
+        client_state: "Running",
+        permitted_devices: 2
+      }
+    }
+  });`);
+  const strip = h.element("main").querySelector(".bridge-reconciliation-strip");
+  assert.equal(strip.getAttribute("data-status"), "connected");
+  assert.match(strip.textContent, /Connected · Synced/);
+  assert.match(strip.textContent, /Applied revision 5 of 5/);
+  assert.equal(h.element("bridge-users-example-gateway").value, "draft@example.com");
+
+  // External revision advance with an unsaved draft preserves the draft and does not force a re-render.
+  h.run(`updateBridgeTelemetryDOM({
+    revision: 6,
+    telemetry: {
+      "example-gateway": {
+        status: "syncing",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 6,
+        applied_revision: 5,
+        client_state: "Running",
+        permitted_devices: 2
+      }
+    }
+  });`);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.element("bridge-users-example-gateway").value, "draft@example.com");
+
+  // When idle (no unsaved draft), an external revision advance triggers a background refresh so Saved revision stays consistent.
+  input.value = "";
+  h.run(`updateBridgeTelemetryDOM({
+    revision: 6,
+    telemetry: {
+      "example-gateway": {
+        status: "connected",
+        last_poll_at: new Date(Date.now() - 1000).toISOString(),
+        served_revision: 6,
+        applied_revision: 6,
+        client_state: "Running",
+        permitted_devices: 2
+      }
+    }
+  });`);
+  const snapReq = h.take("/api/snapshot");
+  snapReq.reply({
+    ...JSON.parse(JSON.stringify(privateSnapshot)),
+    bridge: {
+      ...br,
+      revision: 6,
+      telemetry: {
+        "example-gateway": {
+          status: "connected",
+          last_poll_at: new Date(Date.now() - 1000).toISOString(),
+          served_revision: 6,
+          applied_revision: 6,
+          client_state: "Running",
+          permitted_devices: 2,
+        },
+      },
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.match(h.element("main").querySelector(".bridge-meta").textContent, /Saved revision 6/);
+  assert.match(h.element("main").querySelector(".bridge-reconciliation-strip").textContent, /Applied revision 6 of 6/);
+});
+
+test("bridge picker options use tabindex=-1 and telemetry revision changes defer /api/snapshot while user is busy", async () => {
+  const h = await signedIn();
+  const br = {
+    version: 1,
+    revision: 4,
+    writes: true,
+    gateways: {
+      "example-gateway": { enabled: true, allowed_users: [] },
+    },
+    telemetry: {
+      "example-gateway": { status: "connected", served_revision: 4, applied_revision: 4, client_state: "Running", permitted_devices: 1 },
+    },
+    audit: [],
+  };
+  h.run(`data.bridge = ${JSON.stringify(br)}; location.hash = "#bridge"; render();`);
+  const input = h.element("main").querySelector(".bridge-picker-input");
+  input.focus();
+  await input.dispatch("focus");
+  const userOptions = h.element("main").querySelectorAll(".bridge-listbox button[role='option']");
+  assert.ok(userOptions.length > 0, "expected autocomplete options");
+  for (const opt of userOptions) {
+    assert.equal(opt.getAttribute("tabindex"), "-1", "listbox options must not enter the Tab order");
+  }
+  input.value = "custom-only@example.com";
+  await input.dispatch("input");
+  const customOption = h.element("main").querySelector(".bridge-listbox button.custom[role='option']");
+  assert.ok(customOption, "expected custom email option");
+  assert.equal(customOption.getAttribute("tabindex"), "-1");
+  input.value = "";
+  await input.dispatch("input");
+
+  // While focus remains in the empty picker input, external revision drift must set pollDeferred
+  // instead of firing /api/snapshot on every 2s telemetry poll.
+  const snapCountBefore = h.requests.filter((r) => r.path === "/api/snapshot").length;
+  h.run(`updateBridgeTelemetryDOM({ revision: 5, telemetry: { "example-gateway": { status: "connected", served_revision: 5, applied_revision: 5, client_state: "Running", permitted_devices: 2 } } });`);
+  h.run(`updateBridgeTelemetryDOM({ revision: 5, telemetry: { "example-gateway": { status: "connected", served_revision: 5, applied_revision: 5, client_state: "Running", permitted_devices: 2 } } });`);
+  assert.equal(h.requests.filter((r) => r.path === "/api/snapshot").length, snapCountBefore, "must not poll /api/snapshot while picker input is focused");
+  assert.equal(h.run("pollDeferred"), true);
+});
+
+test("structured planEditor edits existing teams and grants without Advanced JSON and validates inputs inline", async () => {
+  const h = await signedIn();
+  const structuredFixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [
+        { name: "developers", device_ids: ["1"] },
+        { name: "legacy", device_ids: ["2"] },
+      ],
+      grants: [
+        { team: "developers", destination_ids: ["3"], ports: ["tcp:443", "tcp:22"] },
+      ],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(structuredFixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+
+  // Manual "Update draft from selections" button is removed.
+  assert.equal(modal.querySelectorAll("button").find((b) => b.textContent === "Update draft from selections"), undefined);
+
+  // Switch to Teams tab, edit developers to add device 2, and delete legacy team.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  const editBtns = modal.querySelectorAll("button").filter((b) => b.textContent === "Edit");
+  await editBtns[0].dispatch("click");
+
+  // Invalid team name shows inline error.
+  const nameInput = modal.querySelector("#plan-team-name");
+  nameInput.value = "Bad Name!";
+  await nameInput.dispatch("input");
+  assert.match(modal.querySelector(".inline-field-error").textContent, /lowercase letter/);
+  nameInput.value = "developers";
+  await nameInput.dispatch("input");
+
+  // Check workstation-leo (#2) in developers team.
+  const dev2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dev2Box.checked = true;
+  await dev2Box.dispatch("change");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Save team").dispatch("click");
+
+  // Delete legacy team.
+  const delBtns = modal.querySelectorAll("button").filter((b) => b.textContent === "Delete");
+  await delBtns[1].dispatch("click");
+  assert.equal(teamsTab.textContent, "Teams (1)");
+
+  // Switch to Grants tab, edit developers grant, validate bad port, remove tcp:22 chip, add tcp:5432.
+  const grantsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "grants");
+  await grantsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+
+  const portInput = modal.querySelector("#plan-allowed-ports");
+  portInput.value = "tcp:*";
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Add port").dispatch("click");
+  assert.match(modal.querySelector(".inline-field-error").textContent, /ranges and wildcards are forbidden/);
+
+  portInput.value = "tcp:5432";
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Add port").dispatch("click");
+
+  const removeTcp22 = modal.querySelectorAll("button").find((b) => b.attributes.get("aria-label") === "Remove port tcp:22");
+  assert.ok(removeTcp22, "expected removable chip for tcp:22");
+  await removeTcp22.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Save grant").dispatch("click");
+
+  // Submit for review without opening Advanced JSON.
+  modal.querySelector("#plan-comment").value = "Add Leo to developers and switch port";
+  const submit = modal.querySelectorAll("button").find((b) => b.textContent === "Submit for review");
+  const action = submit.dispatch("click");
+  const req = h.take("/api/workflow/propose");
+  const body = JSON.parse(req.options.body);
+  assert.deepEqual(body.plan, {
+    device_ids: ["1", "2", "3"],
+    teams: [{ name: "developers", device_ids: ["1", "2"] }],
+    grants: [{ team: "developers", destination_ids: ["3"], ports: ["tcp:443", "tcp:5432"] }],
+  });
+  assert.equal(body.comment, "Add Leo to developers and switch port");
+  req.reply({ ok: true, proposal_id: "prop-structured" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: structuredFixture });
+  await action;
+});
+
+test("planEditor Advanced JSON syncs bi-directionally and preserves structured state on invalid JSON", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "relay-eu", email: "", eligible: true, approved: true },
+    ],
+    plan: { device_ids: ["1"], teams: [], grants: [] },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const draft = modal.querySelector("#plan-draft");
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+
+  // Valid JSON edit updates structured state (including transport_grants preservation).
+  draft.value = JSON.stringify({
+    device_ids: ["1", "2"],
+    teams: [{ name: "ops", device_ids: ["1"] }],
+    grants: [],
+    transport_grants: [{ kind: "exit-node", source_ids: ["1"], destination_id: "2" }],
+  });
+  await draft.dispatch("input");
+  assert.equal(teamsTab.textContent, "Teams (1)");
+
+  // Invalid JSON shows inline error without losing structured state.
+  draft.value = "{not valid json";
+  await draft.dispatch("input");
+  const advErr = modal.querySelector(".plan-advanced-body .inline-field-error");
+  assert.equal(advErr.hidden, false);
+  assert.match(advErr.textContent, /valid JSON/);
+  assert.equal(teamsTab.textContent, "Teams (1)");
+});
+
+test("approvals renders structured proposal_diffs with collapsed raw JSON and supports single-device Approve device flow", async () => {
+  const h = await signedIn();
+  const diffWorkflow = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: false },
+    ],
+    proposals: [{
+      id: "prop-diff-1",
+      revision: 4,
+      actor: "maya@example.com",
+      status: "pending",
+      comment: "Add Leo and staging-db grant",
+      created_at: "2026-01-01T12:00:00Z",
+      plan: {
+        device_ids: ["1", "2"],
+        teams: [{ name: "developers", device_ids: ["1", "2"] }],
+        grants: [{ team: "developers", destination_ids: ["1"], ports: ["tcp:5432"] }],
+      },
+    }],
+    proposal_diffs: {
+      "prop-diff-1": {
+        added_devices: ["2"],
+        removed_devices: [],
+        added_teams: [],
+        removed_teams: [],
+        updated_teams: [{ name: "developers", added_devices: ["2"], removed_devices: [] }],
+        added_grants: [{ team: "developers", destination_ids: ["1"], ports: ["tcp:5432"] }],
+        removed_grants: [{ team: "legacy", destination_ids: ["1"], ports: ["tcp:22"] }],
+        added_transport: [],
+        removed_transport: [],
+        updated_transport: [],
+      },
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(diffWorkflow)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+
+  // Pending proposal renders structured diff rows and hides raw JSON in collapsed details.
+  assert.match(main.textContent, /team:developers/);
+  assert.match(main.textContent, /Added workstation-leo \(#2\)/);
+  assert.match(main.textContent, /grant:developers/);
+  assert.match(main.textContent, /tcp:5432/);
+  const details = main.querySelector("details");
+  assert.ok(details, "expected collapsed raw JSON disclosure on pending proposal");
+  assert.equal(details.attributes.has("open"), false);
+  assert.equal(details.querySelector("summary").textContent, "View raw JSON");
+
+  // Review and approve modal also displays structured diff and collapsed raw JSON.
+  await main.querySelectorAll("button").find((b) => b.textContent === "Review and approve").dispatch("click");
+  const modal = h.element("modal");
+  assert.match(modal.textContent, /team:developers/);
+  assert.equal(modal.querySelector("details").attributes.has("open"), false);
+  modal.close();
+
+  // Eligible pending device row has Approve device button (approved row does not).
+  const approveBtns = main.querySelectorAll("button").filter((b) => b.textContent === "Approve device");
+  assert.equal(approveBtns.length, 1);
+
+  // Clicking Approve device calls /api/workflow/device-approve and opens focused confirmation dialog.
+  const startApprove = approveBtns[0].dispatch("click");
+  const devReq = h.take("/api/workflow/device-approve");
+  assert.deepEqual(JSON.parse(devReq.options.body), {
+    id: "2",
+    revision: 4,
+    inventory: diffWorkflow.inventory,
+  });
+  devReq.reply({
+    ok: true,
+    proposal_id: "single-dev-prop",
+    diff: {
+      added_devices: ["2"],
+      removed_devices: [],
+      added_teams: [],
+      removed_teams: [],
+      updated_teams: [],
+      added_grants: [],
+      removed_grants: [],
+      added_transport: [],
+      removed_transport: [],
+      updated_transport: [],
+    },
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: diffWorkflow });
+  await startApprove;
+
+  assert.equal(modal.open, true);
+  assert.match(modal.textContent, /workstation-leo/);
+  assert.match(modal.textContent, /leo@example\.com/);
+  assert.match(modal.textContent, /personal Taildrop/);
+  assert.match(modal.textContent, /Approve workstation-leo \(#2\)/);
+
+  // Cancel proposal rejects the created single-device proposal cleanly.
+  const cancelBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Cancel proposal");
+  assert.ok(cancelBtn, "expected Cancel proposal button");
+  const cancelRun = cancelBtn.dispatch("click");
+  const rejectReq = h.take("/api/workflow/reject");
+  assert.deepEqual(JSON.parse(rejectReq.options.body), { id: "single-dev-prop" });
+  rejectReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: diffWorkflow });
+  await cancelRun;
+  assert.equal(modal.open, false);
+});
+
+test("planDiffCard renders device_grants diffs instead of No plan changes", async () => {
+  const h = await signedIn();
+  const deviceGrantWorkflow = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    proposals: [{
+      id: "prop-dg-1",
+      revision: 4,
+      actor: "maya@example.com",
+      status: "pending",
+      comment: "Update privileged device grants",
+      created_at: "2026-01-01T12:00:00Z",
+      plan: {
+        device_ids: ["1", "2", "3"],
+        teams: [],
+        grants: [],
+        device_grants: [{ destination_id: "3", port: "tcp:22", device_ids: ["2"] }],
+      },
+    }],
+    proposal_diffs: {
+      "prop-dg-1": {
+        added_devices: [],
+        removed_devices: [],
+        added_teams: [],
+        removed_teams: [],
+        updated_teams: [],
+        added_grants: [],
+        removed_grants: [],
+        added_device_grants: [{ destination_id: "3", port: "tcp:5432", device_ids: ["1"] }],
+        removed_device_grants: [{ destination_id: "2", port: "tcp:8443", device_ids: ["3"] }],
+        updated_device_grants: [{ destination_id: "3", port: "tcp:22", added_devices: ["2"], removed_devices: ["1"] }],
+        added_transport: [],
+        removed_transport: [],
+        updated_transport: [],
+      },
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(deviceGrantWorkflow)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+  assert.doesNotMatch(main.textContent, /No plan changes\./);
+  assert.match(main.textContent, /device-grant:tcp:5432 → db-prod-01 \(#3\)/);
+  assert.match(main.textContent, /device-grant:tcp:8443 → workstation-leo \(#2\)/);
+  assert.match(main.textContent, /device-grant:tcp:22 → db-prod-01 \(#3\)/);
+  assert.match(main.textContent, /Added workstation-leo \(#2\) · Removed laptop-maya \(#1\)/);
+});
+
+test("planEditor blocks submission with unsaved new team or grant draft and preserves memberships on device uncheck/recheck", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [{ name: "developers", device_ids: ["1", "2"] }],
+      grants: [{ team: "developers", destination_ids: ["2", "3"], ports: ["tcp:443"] }],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const submit = modal.querySelectorAll("button").find((b) => b.textContent === "Submit for review");
+  const modalErr = modal.querySelector(".modal-error");
+
+  // Uncheck device 2 in Devices tab: draft prunes device 2, warning is shown, and re-checking restores team + grant references.
+  let dev2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dev2Box.checked = false;
+  await dev2Box.dispatch("change");
+  assert.match(modal.textContent, /1 unchecked device is still referenced by teams or grants/);
+  const prunedDraft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(prunedDraft.teams, [{ name: "developers", device_ids: ["1"] }]);
+  assert.deepEqual(prunedDraft.grants, [{ team: "developers", destination_ids: ["3"], ports: ["tcp:443"] }]);
+
+  dev2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dev2Box.checked = true;
+  await dev2Box.dispatch("change");
+  const restoredDraft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(restoredDraft.teams, [{ name: "developers", device_ids: ["1", "2"] }]);
+  assert.deepEqual(restoredDraft.grants, [{ team: "developers", destination_ids: ["2", "3"], ports: ["tcp:443"] }]);
+
+  // Open "+ Add team" draft and click Submit without saving -> blocked with inline error, no API call.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "+ Add team").dispatch("click");
+  modal.querySelector("#plan-team-name").value = "ops";
+  await modal.querySelector("#plan-team-name").dispatch("input");
+  await submit.dispatch("click");
+  assert.equal(modalErr.hidden, false);
+  assert.match(modalErr.textContent, /unsaved new team/i);
+  assert.equal(h.requests.length, 0);
+
+  // Cancel new team clears error.
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(modalErr.hidden, true);
+
+  // Open "+ Add grant" draft and click Submit without saving -> blocked with inline error, no API call.
+  const grantsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "grants");
+  await grantsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "+ Add grant").dispatch("click");
+  await submit.dispatch("click");
+  assert.equal(modalErr.hidden, false);
+  assert.match(modalErr.textContent, /unsaved new grant/i);
+  assert.equal(h.requests.length, 0);
+});
+
+test("Approve device button disables while request is in flight and blocks double-click duplicate proposals", async () => {
+  const h = await signedIn();
+  const wf = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: false },
+    ],
+  };
+  h.run(`data.workflow = ${JSON.stringify(wf)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+  const approveBtn = main.querySelectorAll("button").find((b) => b.textContent === "Approve device");
+  assert.ok(approveBtn);
+  assert.equal(approveBtn.disabled, false);
+
+  // First click disables button immediately; second click while in-flight is ignored.
+  const firstClick = approveBtn.dispatch("click");
+  assert.equal(approveBtn.disabled, true);
+  await approveBtn.dispatch("click");
+  assert.equal(h.requests.filter((r) => r.path === "/api/workflow/device-approve").length, 1);
+
+  const req = h.take("/api/workflow/device-approve");
+  req.reply({ error: "temporary error" }, 503);
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: wf });
+  await firstClick;
+  assert.equal(approveBtn.disabled, false);
+});
+
+test("planEditor drops emptied teams and grants in prunedPlan when unchecking sole member or sole destination", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [
+        { name: "solo-team", device_ids: ["1"] },
+        { name: "ops-team", device_ids: ["2"] },
+      ],
+      grants: [
+        { team: "solo-team", destination_ids: ["3"], ports: ["tcp:443"] },
+        { team: "ops-team", destination_ids: ["3"], ports: ["tcp:5432"] },
+      ],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+
+  // Uncheck device 1 (sole member of solo-team): solo-team and its grant are dropped from pruned draft, while ops-team + grant remain.
+  let dev1Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "1");
+  dev1Box.checked = false;
+  await dev1Box.dispatch("change");
+  let draft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(draft.teams, [{ name: "ops-team", device_ids: ["2"] }]);
+  assert.deepEqual(draft.grants, [{ team: "ops-team", destination_ids: ["3"], ports: ["tcp:5432"] }]);
+
+  // Also uncheck device 3 (sole destination of ops-team grant): ops-team stays, but ops-team grant is dropped.
+  let dev3Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "3");
+  dev3Box.checked = false;
+  await dev3Box.dispatch("change");
+  draft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(draft.teams, [{ name: "ops-team", device_ids: ["2"] }]);
+  assert.deepEqual(draft.grants, []);
+
+  // Re-checking devices 1 and 3 restores both teams and both grants non-destructively.
+  dev1Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "1");
+  dev1Box.checked = true;
+  await dev1Box.dispatch("change");
+  dev3Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "3");
+  dev3Box.checked = true;
+  await dev3Box.dispatch("change");
+  draft = JSON.parse(modal.querySelector("#plan-draft").value);
+  assert.deepEqual(draft.teams, fixture.plan.teams);
+  assert.deepEqual(draft.grants, fixture.plan.grants);
+});
+
+test("planEditor blocks Submit for review when an existing team or grant edit card is open", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "3"],
+      teams: [{ name: "developers", device_ids: ["1"] }],
+      grants: [{ team: "developers", destination_ids: ["3"], ports: ["tcp:443"] }],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const submit = modal.querySelectorAll("button").find((b) => b.textContent === "Submit for review");
+  const modalErr = modal.querySelector(".modal-error");
+
+  // Open existing team edit card and type an invalid team name -> Submit is blocked without sending API request.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+  modal.querySelector("#plan-team-name").value = "INVALID_NAME";
+  await modal.querySelector("#plan-team-name").dispatch("input");
+  await submit.dispatch("click");
+  assert.equal(modalErr.hidden, false);
+  assert.match(modalErr.textContent, /open team editor/i);
+  assert.equal(h.requests.length, 0);
+
+  // Cancel discards edits without deleting the team and clears the error.
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(modalErr.hidden, true);
+  assert.deepEqual(JSON.parse(modal.querySelector("#plan-draft").value).teams, [{ name: "developers", device_ids: ["1"] }]);
+
+  // Open existing grant edit card and type an unadded port -> Submit is blocked without sending API request.
+  const grantsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "grants");
+  await grantsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+  modal.querySelector("#plan-allowed-ports").value = "tcp:8080";
+  await modal.querySelector("#plan-allowed-ports").dispatch("input");
+  await submit.dispatch("click");
+  assert.equal(modalErr.hidden, false);
+  assert.match(modalErr.textContent, /open grant editor/i);
+  assert.equal(h.requests.length, 0);
+
+  // Cancel closes the grant edit card and clears the error.
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(modalErr.hidden, true);
+});
+
+test("planEditor Cancel discards edits to existing team and grant without mutating summary or draft.value", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [
+        { name: "developers", device_ids: ["1"] },
+        { name: "ops", device_ids: ["2"] },
+      ],
+      grants: [{ team: "developers", destination_ids: ["3"], ports: ["tcp:443"] }],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const draft = modal.querySelector("#plan-draft");
+  const initialDraftValue = draft.value;
+
+  // Edit existing team name and members, verify draft.value is not mutated in place, then Cancel.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+
+  const nameInput = modal.querySelector("#plan-team-name");
+  nameInput.value = "platform";
+  await nameInput.dispatch("input");
+  const dev1Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "1");
+  dev1Box.checked = false;
+  await dev1Box.dispatch("change");
+  const dev2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dev2Box.checked = true;
+  await dev2Box.dispatch("change");
+
+  assert.equal(draft.value, initialDraftValue, "editing an existing team must not mutate draft.value before Save");
+
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(draft.value, initialDraftValue, "Cancel must leave draft.value unchanged");
+  const teamSummary = modal.querySelectorAll(".plan-item-summary")[0].textContent;
+  assert.match(teamSummary, /developers/);
+  assert.match(teamSummary, /1 member/);
+  assert.doesNotMatch(teamSummary, /platform/);
+
+  // Edit existing grant team, destinations, and ports, verify draft.value is not mutated in place, then Cancel.
+  const grantsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "grants");
+  await grantsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+
+  const teamSelect = modal.querySelector("#plan-grant-team");
+  teamSelect.value = "ops";
+  await teamSelect.dispatch("change");
+  const dest3Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "3");
+  dest3Box.checked = false;
+  await dest3Box.dispatch("change");
+  const dest2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dest2Box.checked = true;
+  await dest2Box.dispatch("change");
+  await modal.querySelector(".chip-remove").dispatch("click");
+  const portInput = modal.querySelector("#plan-allowed-ports");
+  portInput.value = "tcp:5432";
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Add port").dispatch("click");
+
+  assert.equal(draft.value, initialDraftValue, "editing an existing grant must not mutate draft.value before Save");
+
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(draft.value, initialDraftValue, "Cancel must leave draft.value unchanged");
+  const grantSummary = modal.querySelectorAll(".plan-item-summary")[0].textContent;
+  assert.match(grantSummary, /developers/);
+  assert.match(grantSummary, /db-prod-01/);
+  assert.match(grantSummary, /tcp:443/);
+  assert.doesNotMatch(grantSummary, /ops/);
+  assert.doesNotMatch(grantSummary, /workstation-leo/);
+  assert.doesNotMatch(grantSummary, /tcp:5432/);
+});
+
+test("SSH logins card shows origin badges, hides Edit/Revoke for config-pinned rules, and creates/reviews proposals", async () => {
+  const h = await signedIn();
+  const sshWorkflow = structuredClone(workflowFixture);
+  sshWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: ["1"], status: "approved" },
+  ];
+  sshWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  sshWorkflow.plan = {
+    device_ids: ["1", "2"],
+    teams: [{ name: "ops", device_ids: ["1"] }],
+    grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:22"] }],
+  };
+  sshWorkflow.ssh_rules = [
+    {
+      type: "identity",
+      origin: "ledger",
+      source_user_id: "a".repeat(64),
+      source_email: "alice@example.com",
+      destination_id: "2",
+      user: "deploy",
+      action: "accept",
+      active: true,
+    },
+    {
+      type: "device",
+      origin: "config",
+      source_id: "1",
+      destination_id: "2",
+      user: "reviewer",
+      action: "accept",
+      active: true,
+    },
+  ];
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+
+  const rows = h.element("main").querySelectorAll(".ssh-rule-row");
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].textContent, /alice@example\.com -> prod-bastion \(#2\) as deploy · accept/);
+  assert.ok(rows[0].querySelectorAll("button").some(b => b.textContent === "Edit"));
+  assert.ok(rows[0].querySelectorAll("button").some(b => b.textContent === "Revoke"));
+  assert.match(rows[1].textContent, /dev-laptop \(#1\) -> prod-bastion \(#2\) as reviewer · accept/);
+  assert.match(rows[1].textContent, /Config-pinned/);
+  assert.equal(rows[1].querySelectorAll("button").length, 0);
+
+  // Open Add SSH rule modal and verify segmented toggle + live preview + proposal submit.
+  const addBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule");
+  assert.ok(addBtn);
+  await addBtn.dispatch("click");
+  const modal = h.element("modal");
+  assert.match(modal.textContent, /Add SSH rule/);
+  assert.match(modal.textContent, /Verified user \(identity\)/);
+  assert.match(modal.textContent, /Approved device/);
+
+  const hostInput = modal.querySelector("#ssh-host-account");
+  hostInput.value = "opsuser";
+  await hostInput.dispatch("input");
+  assert.match(modal.querySelector(".ssh-preview-line").textContent, /alice@example\.com -> prod-bastion \(#2\) as opsuser · accept · Active \(tcp:22 granted\)/);
+
+  const createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+  const proposeAction = createBtn.dispatch("click");
+  const req = h.take("/api/workflow/ssh-propose");
+  assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
+  const body = JSON.parse(req.options.body);
+  assert.equal(body.ssh_operation, "add");
+  assert.equal(body.ssh_rule.type, "identity");
+  assert.equal(body.ssh_rule.source_user_id, "a".repeat(64));
+  assert.equal(body.ssh_rule.destination_id, "2");
+  assert.equal(body.ssh_rule.user, "opsuser");
+  assert.equal(body.ssh_rule.action, "accept");
+  assert.equal(body.ssh_rule.check_period, "");
+  req.reply({
+    ok: true,
+    proposal_id: "prop-ssh-1",
+    projected_ssh: [{ source_id: "1", destination_id: "2", user: "opsuser", action: "accept", active: true }],
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: sshWorkflow });
+  await proposeAction;
+  assert.match(h.element("modal").textContent, /Review SSH rule proposal/);
+  assert.ok(h.element("modal").querySelectorAll("button").some(b => b.textContent === "Approve and apply"));
+});
+
+test("SSH add and revoke dialogs refresh workflow state on 409 conflict before retry", async () => {
+  const h = await signedIn();
+  const sshWorkflow = structuredClone(workflowFixture);
+  sshWorkflow.revision = 5;
+  sshWorkflow.inventory = "inv-old";
+  sshWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: ["1"], status: "approved" },
+  ];
+  sshWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  sshWorkflow.ssh_rules = [
+    {
+      type: "identity",
+      origin: "ledger",
+      source_user_id: "a".repeat(64),
+      source_email: "alice@example.com",
+      destination_id: "2",
+      user: "deploy",
+      action: "accept",
+      active: true,
+    },
+  ];
+  const refreshedWorkflow = structuredClone(sshWorkflow);
+  refreshedWorkflow.revision = 6;
+  refreshedWorkflow.inventory = "inv-new";
+
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+
+  // 1. Add dialog refreshes on 409 and sends updated revision/inventory on retry.
+  const addBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule");
+  await addBtn.dispatch("click");
+  const modal = h.element("modal");
+  const hostInput = modal.querySelector("#ssh-host-account");
+  hostInput.value = "opsuser";
+  await hostInput.dispatch("input");
+  const createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+
+  const firstTry = createBtn.dispatch("click");
+  const req1 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(req1.options.body).revision, 5);
+  assert.equal(JSON.parse(req1.options.body).inventory, "inv-old");
+  req1.reply({ error: "stale revision" }, 409);
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await firstTry;
+  assert.equal(createBtn.disabled, false);
+  assert.match(modal.querySelector(".modal-error").textContent, /stale revision/);
+
+  const secondTry = createBtn.dispatch("click");
+  const req2 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(req2.options.body).revision, 6);
+  assert.equal(JSON.parse(req2.options.body).inventory, "inv-new");
+  req2.reply({ ok: true, proposal_id: "prop-ssh-retry", projected_ssh: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await secondTry;
+
+  // 2. Revoke dialog refreshes on 409 and sends updated revision/inventory on retry.
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+  const revokeBtn = h.element("main").querySelectorAll(".ssh-revoke-btn")[0];
+  await revokeBtn.dispatch("click");
+  const revokeModal = h.element("modal");
+  const confirmBtn = revokeModal.querySelectorAll("button").find(b => b.textContent === "Create revoke proposal");
+
+  const revTry1 = confirmBtn.dispatch("click");
+  const rreq1 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(rreq1.options.body).revision, 5);
+  rreq1.reply({ error: "stale revision" }, 409);
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await revTry1;
+  assert.equal(confirmBtn.disabled, false);
+  assert.match(revokeModal.querySelector(".modal-error").textContent, /stale revision/);
+
+  const revTry2 = confirmBtn.dispatch("click");
+  const rreq2 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(rreq2.options.body).revision, 6);
+  assert.equal(JSON.parse(rreq2.options.body).inventory, "inv-new");
+  rreq2.reply({ ok: true, proposal_id: "prop-ssh-rev-retry", projected_ssh: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await revTry2;
+});
+
+test("Revoke SSH rule opens removal confirmation dialog and sends revoke operation", async () => {
+  const h = await signedIn();
+  const sshWorkflow = structuredClone(workflowFixture);
+  sshWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: ["1"], status: "approved" },
+  ];
+  sshWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  sshWorkflow.ssh_rules = [
+    {
+      type: "identity",
+      origin: "ledger",
+      source_user_id: "a".repeat(64),
+      source_email: "alice@example.com",
+      destination_id: "2",
+      user: "deploy",
+      action: "accept",
+      active: true,
+    },
+  ];
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+  const revokeBtn = h.element("main").querySelectorAll(".ssh-revoke-btn")[0];
+  await revokeBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /Revoke SSH rule/);
+  assert.match(h.element("modal").querySelector(".ssh-diff-removed").textContent, /alice@example\.com -> prod-bastion \(#2\) as deploy/);
+
+  const confirmBtn = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Create revoke proposal");
+  const revokeAction = confirmBtn.dispatch("click");
+  const req = h.take("/api/workflow/ssh-propose");
+  const body = JSON.parse(req.options.body);
+  assert.equal(body.ssh_operation, "revoke");
+  assert.equal(body.ssh_rule.user, "deploy");
+  req.reply({ ok: true, proposal_id: "prop-ssh-2", projected_ssh: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: sshWorkflow });
+  await revokeAction;
+  assert.match(h.element("modal").textContent, /Review SSH rule revocation/);
+});
+
+test("SSH rule dialog disables submit with inline message when devices or users are empty and previews effective_plan", async () => {
+  const h = await signedIn();
+
+  // 1. No approved devices: submit disabled with inline message in both tabs.
+  const noDevicesWorkflow = structuredClone(workflowFixture);
+  noDevicesWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: [], status: "approved" },
+  ];
+  noDevicesWorkflow.devices = [
+    { id: "1", name: "pending-laptop", email: "alice@example.com", approved: false, eligible: true },
+  ];
+  noDevicesWorkflow.ssh_rules = [];
+  h.run(`data.workflow = ${JSON.stringify(noDevicesWorkflow)}; location.hash = "#access"; render();`);
+  await h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule").dispatch("click");
+  let modal = h.element("modal");
+  let createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+  assert.equal(createBtn.disabled, true);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, false);
+  assert.match(modal.querySelector(".ssh-availability-notice").textContent, /Approve at least one device/);
+  modal.close();
+
+  // 2. Approved devices exist, no verified users: defaults to device (enabled), switching to identity disables submit with inline notice.
+  const noUsersWorkflow = structuredClone(workflowFixture);
+  noUsersWorkflow.users = [];
+  noUsersWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  noUsersWorkflow.plan = {
+    device_ids: ["1", "2"],
+    teams: [{ name: "ops", device_ids: ["1"] }],
+    grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:22"] }],
+    device_grants: [],
+  };
+  // effective_plan removes the quarantined source device, so preview must show Inactive.
+  noUsersWorkflow.effective_plan = {
+    device_ids: ["2"],
+    teams: [{ name: "ops", device_ids: [] }],
+    grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:22"] }],
+    device_grants: [],
+  };
+  noUsersWorkflow.ssh_rules = [];
+  h.run(`data.workflow = ${JSON.stringify(noUsersWorkflow)}; location.hash = "#access"; render();`);
+  await h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule").dispatch("click");
+  modal = h.element("modal");
+  createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+  assert.equal(createBtn.disabled, false);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, true);
+  assert.match(modal.querySelector(".ssh-preview-line").textContent, /Inactive \(no tcp:22 grant in current plan\)/);
+
+  const identityTab = modal.querySelectorAll("button").find(b => b.textContent === "Verified user (identity)");
+  await identityTab.dispatch("click");
+  assert.equal(createBtn.disabled, true);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, false);
+  assert.match(modal.querySelector(".ssh-availability-notice").textContent, /No verified users/);
+
+  const deviceTab = modal.querySelectorAll("button").find(b => b.textContent === "Approved device");
+  await deviceTab.dispatch("click");
+  assert.equal(createBtn.disabled, false);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, true);
+});
+
+test("Machines shows amber Expires in Xd badges and filters via Expiring soon dropdown and qualifiers", async () => {
+  const now = Date.now();
+  const isoInDays = (days) => new Date(now + days * 86400000).toISOString();
+  const snap = {
+    ...privateSnapshot,
+    nodes: [
+      { id: "1", givenName: "soon-laptop", name: "soon-laptop", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: isoInDays(14) },
+      { id: "2", givenName: "urgent-box", name: "urgent-box", ipAddresses: ["100.64.0.3"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: false, os: "Windows", expiry: isoInDays(5) },
+      { id: "3", givenName: "healthy-phone", name: "healthy-phone", ipAddresses: ["100.64.0.4"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "iOS", expiry: isoInDays(60) },
+      { id: "4", givenName: "no-expiry-srv", name: "no-expiry-srv", ipAddresses: ["100.64.0.5"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: "" },
+      { id: "5", givenName: "expired-host", name: "expired-host", ipAddresses: ["100.64.0.6"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: false, os: "Linux", expiry: isoInDays(-2) },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+  const rows = () => h.element("main").querySelectorAll("tbody tr");
+  const rowByName = (name) => rows().find((r) => r.textContent.includes(name));
+
+  assert.match(rowByName("soon-laptop").textContent, /Expires in 14d/);
+  assert.match(rowByName("urgent-box").textContent, /Expires in 5d/);
+  assert.doesNotMatch(rowByName("healthy-phone").textContent, /Expires in/);
+  assert.match(rowByName("no-expiry-srv").textContent, /No expiry/);
+  assert.doesNotMatch(rowByName("no-expiry-srv").textContent, /Expires in/);
+  assert.match(rowByName("expired-host").textContent, /Expired/);
+  assert.doesNotMatch(rowByName("expired-host").textContent, /Expires in/);
+
+  const statusSelect = h.element("main").querySelector("select");
+  assert.ok(statusSelect.querySelectorAll("option").some((o) => o.getAttribute("value") === "expiring-soon" && o.textContent === "Expiring soon"));
+  statusSelect.value = "expiring-soon";
+  await statusSelect.dispatch("change");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["soon-laptop", "urgent-box"]);
+
+  statusSelect.value = "all";
+  await statusSelect.dispatch("change");
+  const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
+  search.value = "status:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["soon-laptop", "urgent-box"]);
+
+  search.value = "property:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["soon-laptop", "urgent-box"]);
+});
+
+test("Machine key expiry toggle works from row menu and device drawer with confirmation and workflow notice", async () => {
+  const now = Date.now();
+  const soonIso = new Date(now + 14 * 86400000).toISOString();
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: workflowFixture,
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+      { id: "2", givenName: "build-01", name: "build-01", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: "" },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+
+  // Row menu shows Disable key expiry… for expiring node and Enable key expiry… for no-expiry node.
+  const menus = h.element("main").querySelectorAll(".menu");
+  assert.ok(menus[0].querySelectorAll("button").some((b) => b.textContent === "Disable key expiry…"));
+  assert.ok(menus[1].querySelectorAll("button").some((b) => b.textContent === "Enable key expiry…"));
+
+  // Open device drawer for alice-macbook and click Disable key expiry…
+  const openAlice = h.element("main").querySelectorAll(".device-link").find((b) => b.textContent === "alice-macbook");
+  await openAlice.dispatch("click");
+  assert.match(h.element("drawer").textContent, /Key expiry/);
+  assert.match(h.element("drawer").textContent, /\(in 14 days\)/);
+
+  const drawerDisableBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Disable key expiry…");
+  assert.ok(drawerDisableBtn);
+  await drawerDisableBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /Tailgate approval expiry and workload pin deadlines still remain enforced/);
+
+  const confirmInput = h.element("modal").querySelector("#device-change");
+  confirmInput.value = "alice-macbook";
+  const submitDisable = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Disable key expiry");
+  const reqPromise = submitDisable.dispatch("click");
+  const req = h.take("/api/machines/1/expiry");
+  assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
+  assert.deepEqual(JSON.parse(req.options.body), { mode: "disable", confirmation: "alice-macbook" });
+  req.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply({
+    ...snap,
+    nodes: [
+      { ...snap.nodes[0], expiry: "" },
+      snap.nodes[1],
+    ],
+  });
+  await reqPromise;
+
+  // Re-open alice-macbook and verify Enable key expiry… is now offered.
+  const openAlice2 = h.element("main").querySelectorAll(".device-link").find((b) => b.textContent === "alice-macbook");
+  await openAlice2.dispatch("click");
+  const drawerEnableBtn = h.element("drawer").querySelectorAll("button").find((b) => b.textContent === "Enable key expiry…");
+  assert.ok(drawerEnableBtn);
+  await drawerEnableBtn.dispatch("click");
+  const confirmInput2 = h.element("modal").querySelector("#device-change");
+  confirmInput2.value = "alice-macbook";
+  const submitEnable = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Enable key expiry");
+  const reqPromise2 = submitEnable.dispatch("click");
+  const req2 = h.take("/api/machines/1/expiry");
+  assert.deepEqual(JSON.parse(req2.options.body), { mode: "enable", confirmation: "alice-macbook" });
+  req2.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply(snap);
+  await reqPromise2;
+});
+
+test("Machine key expiry toggle is hidden when workflow.writes is false or node is already expired", async () => {
+  const now = Date.now();
+  const soonIso = new Date(now + 14 * 86400000).toISOString();
+  const expiredIso = new Date(now - 2 * 86400000).toISOString();
+
+  // Workflow mode with access writes disabled hides key expiry controls even when device writes=true.
+  const noAccessWritesSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: { ...workflowFixture, writes: false },
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(noAccessWritesSnap)}; location.hash = '#machines'; render();`);
+  const menuButtons = h.element("main").querySelector(".menu").querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(!menuButtons.some((t) => /key expiry/i.test(t)), "row menu hides key expiry when workflow.writes is false");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section when workflow.writes is false");
+  h.element("drawer").close();
+
+  // Expired node hides key expiry controls even when workflow.writes=true.
+  const expiredNodeSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: workflowFixture,
+    nodes: [
+      { id: "1", givenName: "expired-host", name: "expired-host", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: false, os: "Linux", expiry: expiredIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(expiredNodeSnap)}; location.hash = '#machines'; render();`);
+  const expiredMenuButtons = h.element("main").querySelector(".menu").querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(!expiredMenuButtons.some((t) => /key expiry/i.test(t)), "row menu hides key expiry for expired device");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section for expired device");
+  h.element("drawer").close();
+
+  // Blocked workflow hides key expiry controls.
+  const blockedSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: { ...workflowFixture, writes: true, blocked: "reconciliation required" },
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(blockedSnap)}; location.hash = '#machines'; render();`);
+  assert.ok(!h.element("main").querySelector(".menu").querySelectorAll("button").some((b) => /key expiry/i.test(b.textContent)), "row menu hides key expiry when workflow is blocked");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section when workflow is blocked");
+  h.element("drawer").close();
+
+  // Paused workflow writes hides key expiry controls.
+  const pausedSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: { ...workflowFixture, writes: true, writes_paused: true },
+    nodes: [
+      { id: "1", givenName: "alice-macbook", name: "alice-macbook", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: soonIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(pausedSnap)}; location.hash = '#machines'; render();`);
+  assert.ok(!h.element("main").querySelector(".menu").querySelectorAll("button").some((b) => /key expiry/i.test(b.textContent)), "row menu hides key expiry when workflow writes are paused");
+  await h.element("main").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section when workflow writes are paused");
+  h.element("drawer").close();
+
+  // Workload receipt with no Headscale expiry hides "Enable key expiry…", while finite expiry still allows "Disable key expiry…".
+  const workloadSnap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      devices: [
+        { id: "1", approved: true, device_class: "workload" },
+        { id: "2", approved: true, device_class: "workload" },
+      ],
+    },
+    nodes: [
+      { id: "1", givenName: "workload-no-expiry", name: "workload-no-expiry", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: "" },
+      { id: "2", givenName: "workload-finite", name: "workload-finite", ipAddresses: ["100.64.0.11"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: soonIso },
+    ],
+  };
+  h.run(`data = ${JSON.stringify(workloadSnap)}; location.hash = '#machines'; render();`);
+  const wfRows = h.element("main").querySelectorAll("tbody tr");
+  const wfRowByName = (name) => wfRows.find((r) => r.textContent.includes(name));
+  assert.ok(!wfRowByName("workload-no-expiry").querySelector(".menu").querySelectorAll("button").some((b) => /key expiry/i.test(b.textContent)), "row menu hides Enable key expiry for workload with no expiry");
+  assert.ok(wfRowByName("workload-finite").querySelector(".menu").querySelectorAll("button").some((b) => b.textContent === "Disable key expiry…"), "row menu still allows Disable key expiry for workload with finite expiry");
+  await wfRowByName("workload-no-expiry").querySelector(".device-link").dispatch("click");
+  assert.equal(h.element("drawer").querySelector(".drawer-key-expiry-section"), null, "drawer hides Key expiry section for workload with no expiry");
+  h.element("drawer").close();
+  await wfRowByName("workload-finite").querySelector(".device-link").dispatch("click");
+  assert.ok(h.element("drawer").querySelector(".drawer-key-expiry-section"), "drawer shows Key expiry section for workload with finite expiry");
+});
+
+test("Workflow approval_expiry drives Expiring soon badges and filters while keeping Headscale Key expiry accurate", async () => {
+  const now = Date.now();
+  const isoInDays = (days) => new Date(now + days * 86400000).toISOString();
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      devices: [
+        { id: "1", approved: true, device_class: "personal", approval_expiry: isoInDays(10), expiry_disabled: false },
+        { id: "2", approved: true, device_class: "personal", approval_expiry: isoInDays(10), expiry_disabled: true },
+        { id: "3", approved: true, device_class: "personal", approval_expiry: isoInDays(8), expiry_disabled: false },
+        { id: "4", approved: true, device_class: "personal", approval_expiry: isoInDays(60), expiry_disabled: false },
+      ],
+    },
+    nodes: [
+      { id: "1", givenName: "tagged-human", name: "tagged-human", ipAddresses: ["100.64.0.2"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: "" },
+      { id: "2", givenName: "approval-exempt", name: "approval-exempt", ipAddresses: ["100.64.0.3"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "macOS", expiry: "" },
+      { id: "3", givenName: "both-expiries", name: "both-expiries", ipAddresses: ["100.64.0.4"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "Linux", expiry: isoInDays(20) },
+      { id: "4", givenName: "healthy-human", name: "healthy-human", ipAddresses: ["100.64.0.5"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true, os: "iOS", expiry: "" },
+    ],
+  };
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
+  const rows = () => h.element("main").querySelectorAll("tbody tr");
+  const rowByName = (name) => rows().find((r) => r.textContent.includes(name));
+
+  // Approved tagged device with cleared Headscale expiry keeps No expiry badge AND shows Expires in 10d from approval_expiry.
+  assert.match(rowByName("tagged-human").textContent, /No expiry/);
+  assert.match(rowByName("tagged-human").textContent, /Expires in 10d/);
+  // Approval-expiry disabled device does not show Expires in badge.
+  assert.match(rowByName("approval-exempt").textContent, /No expiry/);
+  assert.doesNotMatch(rowByName("approval-exempt").textContent, /Expires in/);
+  // Device with both Headscale (20d) and approval_expiry (8d) shows earlier 8d badge.
+  assert.match(rowByName("both-expiries").textContent, /Expires in 8d/);
+  // Device with >30d approval_expiry does not show Expires in badge.
+  assert.doesNotMatch(rowByName("healthy-human").textContent, /Expires in/);
+
+  // Expiring soon dropdown includes tagged-human and both-expiries only.
+  const statusSelect = h.element("main").querySelector("select");
+  statusSelect.value = "expiring-soon";
+  await statusSelect.dispatch("change");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["both-expiries", "tagged-human"]);
+
+  // status:expiring-soon and property:expiring-soon qualifiers match the same devices.
+  statusSelect.value = "all";
+  await statusSelect.dispatch("change");
+  const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
+  search.value = "status:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["both-expiries", "tagged-human"]);
+
+  search.value = "property:expiring-soon";
+  await search.dispatch("input");
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent).sort(), ["both-expiries", "tagged-human"]);
+
+  // Drawer for tagged-human keeps Headscale Key expiry section tied strictly to Headscale n.expiry (No expiry -> Enable key expiry…).
+  search.value = "";
+  await search.dispatch("input");
+  const openTagged = h.element("main").querySelectorAll(".device-link").find((b) => b.textContent === "tagged-human");
+  await openTagged.dispatch("click");
+  const drawerText = h.element("drawer").textContent;
+  assert.match(drawerText, /Expires in 10d/);
+  assert.match(drawerText, /\(in 10 days\)/);
+  assert.ok(h.element("drawer").querySelectorAll("button").some((b) => b.textContent === "Enable key expiry…"));
+});

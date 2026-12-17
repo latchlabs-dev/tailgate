@@ -437,3 +437,27 @@ func TestPreAuthKeysDemoMode(t *testing.T) {
 		t.Fatalf("demo expire status %d: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestPreAuthKeyClockSkewSlackAndHyphenPrefix(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	// 90 days + 30s (within 1-minute clock skew slack) is accepted.
+	if _, _, err := validatePreAuthKeyRequest([]string{"tag:build"}, now.Add(90*24*time.Hour+30*time.Second).Format(time.RFC3339), now, false); err != nil {
+		t.Fatalf("expected 90d+30s skew slack to pass, got %v", err)
+	}
+	// 90 days + 2m (beyond 1-minute slack) is rejected.
+	if _, _, err := validatePreAuthKeyRequest([]string{"tag:build"}, now.Add(90*24*time.Hour+2*time.Minute).Format(time.RFC3339), now, false); err == nil {
+		t.Fatal("expected 90d+2m expiration to be rejected")
+	}
+
+	// URL-safe base64 12-char prefix containing '-' must preserve all 12 chars
+	// so create response matches Headscale list response (<prefix>-***).
+	rawCreate := "hskey-auth-ab-def123456-supersecretpayloadvalue123456"
+	rawList := "hskey-auth-ab-def123456-***"
+	gotCreate := preAuthKeyPrefix("", rawCreate)
+	gotList := preAuthKeyPrefix("", rawList)
+	want := "hskey-auth-ab-def123456…"
+	if gotCreate != want || gotList != want {
+		t.Fatalf("prefix mismatch with hyphenated base64 prefix: create=%q list=%q want=%q", gotCreate, gotList, want)
+	}
+}

@@ -12,7 +12,8 @@ import (
 )
 
 const (
-	minPreAuthKeyTTL     = time.Hour - time.Minute
+	preAuthKeySkewSlack  = time.Minute
+	minPreAuthKeyTTL     = time.Hour - preAuthKeySkewSlack
 	maxPreAuthKeyTTL     = 90 * 24 * time.Hour
 	maxPreAuthKeyTags    = 16
 	preAuthKeyPrefixKeep = 15
@@ -69,11 +70,15 @@ func preAuthKeyPrefix(prefix, rawKey string) string {
 		}
 		return base + "…"
 	}
-	// Headscale v0.29.7 create responses return "<kind>-auth-<12chars>-<secret>".
-	// Preserve the identifying prefix segment before the secret delimiter without exposing secret bytes.
+	// Headscale v0.29 create responses return "<kind>-auth-<12chars>-<secret>",
+	// where the 12-char prefix is URL-safe base64 and may itself contain '-'.
+	// Check the fixed 12-char boundary first before falling back to first '-'.
 	for _, kind := range []string{"hskey-auth-", "tskey-auth-"} {
 		if strings.HasPrefix(k, kind) {
 			rest := k[len(kind):]
+			if len(rest) > 13 && rest[12] == '-' {
+				return kind + rest[:12] + "…"
+			}
 			if sep := strings.IndexByte(rest, '-'); sep > 0 && sep <= 12 && sep < len(rest)-1 {
 				return kind + rest[:sep] + "…"
 			}
@@ -140,7 +145,7 @@ func validatePreAuthKeyRequest(tags []string, expiration string, now time.Time, 
 	if exp.Before(now.Add(minPreAuthKeyTTL)) {
 		return nil, time.Time{}, errors.New("Expiration must be at least 1 hour from now")
 	}
-	if exp.After(now.Add(maxPreAuthKeyTTL)) {
+	if exp.After(now.Add(maxPreAuthKeyTTL + preAuthKeySkewSlack)) {
 		return nil, time.Time{}, errors.New("Expiration cannot exceed 90 days")
 	}
 	return clean, exp, nil

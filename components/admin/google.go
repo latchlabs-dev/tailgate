@@ -609,6 +609,9 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 		destination := "/"
 		if flow.member {
 			destination = "/start"
+			if _, err := a.redeemCompanyInvite(identity.email, identity.subject); err != nil {
+				log.Printf("company_invite_redeem_error err=%v", err)
+			}
 		}
 		http.Redirect(w, r, destination, http.StatusSeeOther)
 	} else {
