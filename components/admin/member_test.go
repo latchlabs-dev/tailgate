@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -381,6 +382,153 @@ func TestMemberReadProjectionLiveServicesAndTelemetry(t *testing.T) {
 	}
 	if d1.ID != "3" || d1.Name != "alice-iphone" || d1.Status != "waiting" || d1.Online || len(d1.IPs) != 1 || d1.IPs[0] != "100.64.0.51" || d1.OS != "iOS" || d1.OSVersion != "18.0" || d1.Version != "1.102.5" || d1.LastSeen == "" {
 		t.Fatalf("unexpected telemetry for device 3: %+v", d1)
+	}
+}
+
+func TestMemberDeviceReturnsQuarantinedWhenReceiptExpiredOrTagStripped(t *testing.T) {
+	f, _, _, admin, adminCSRF := memberFixture(t)
+	f.cookie, f.csrf = admin, adminCSRF
+	now := time.Now().UTC()
+	id := f.propose(t, fixturePlan())
+	if w := f.request("approve", map[string]string{"id": id}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+	f.a.workflow.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Initial onboarding",
+			Status:     "approved",
+			CreatedAt:  now.Format(time.RFC3339),
+			ReviewedAt: now.Format(time.RFC3339),
+			Reviewer:   "admin@example.com [admin-subject]",
+		},
+	}
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+
+	// 1. Receipt expired while Headscale node expiry is disabled (0001-01-01...).
+	f.nodes[0].Expiry = "0001-01-01T00:00:00Z"
+	receipt := f.a.workflow.state.Receipts["1"]
+	receipt.Expiry = now.Add(-time.Hour).Format(time.RFC3339)
+	f.a.workflow.state.Receipts["1"] = receipt
+
+	w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member (expired receipt): %d %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Devices []memberDevice `json:"devices"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Devices) != 1 || resp.Devices[0].Status != "quarantined" {
+		t.Fatalf("expected quarantined status for expired receipt, got %+v", resp.Devices)
+	}
+
+	// 2. Approval tag stripped (needing tag recovery) while Headscale key expiry is >30 days out.
+	receipt.Expiry = now.Add(90 * 24 * time.Hour).Format(time.RFC3339)
+	f.a.workflow.state.Receipts["1"] = receipt
+	f.nodes[0].Expiry = now.Add(90 * 24 * time.Hour).Format(time.RFC3339)
+	f.nodes[0].Tags = nil
+
+	w = call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/member (stripped tag): %d %s", w.Code, w.Body.String())
+	}
+	resp.Devices = nil
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Devices) != 1 || resp.Devices[0].Status != "quarantined" {
+		t.Fatalf("expected quarantined status for stripped tag, got %+v", resp.Devices)
+	}
+}
+
+func TestMemberDeviceUsesEffectiveReceiptExpiry(t *testing.T) {
+	f, _, _, admin, adminCSRF := memberFixture(t)
+	f.cookie, f.csrf = admin, adminCSRF
+	now := time.Now().UTC().Truncate(time.Second)
+	id := f.propose(t, fixturePlan())
+	if w := f.request("approve", map[string]string{"id": id}); w.Code != 200 {
+		t.Fatalf("approve plan: %d %s", w.Code, w.Body.String())
+	}
+	f.a.workflow.state.Requests = []companyRequest{
+		{
+			ID:         randomToken(),
+			Subject:    "subject-1",
+			Email:      "alice@example.com",
+			Reason:     "Initial onboarding",
+			Status:     "approved",
+			CreatedAt:  now.Format(time.RFC3339),
+			ReviewedAt: now.Format(time.RFC3339),
+			Reviewer:   "admin@example.com [admin-subject]",
+		},
+	}
+	alice, _ := memberSession(t, f.a, "alice@example.com", "subject-1", true)
+
+	fetchExpiry := func(label string) string {
+		t.Helper()
+		w := call(f.a, "GET", "/api/member", "", alice, "", "", "127.0.0.1:18100")
+		if w.Code != 200 {
+			t.Fatalf("GET /api/member (%s): %d %s", label, w.Code, w.Body.String())
+		}
+		var resp struct {
+			Devices []memberDevice `json:"devices"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response (%s): %v", label, err)
+		}
+		if len(resp.Devices) != 1 {
+			t.Fatalf("expected 1 device (%s), got %+v", label, resp.Devices)
+		}
+		return resp.Devices[0].Expiry
+	}
+
+	// 1. Empty n.Expiry with receipt.Expiry 10 days from now -> returns receipt.Expiry.
+	tenDays := now.Add(10 * 24 * time.Hour).Format(time.RFC3339)
+	f.nodes[0].Expiry = ""
+	receipt := f.a.workflow.state.Receipts["1"]
+	receipt.Expiry = tenDays
+	receipt.ExpiryDisabled = false
+	f.a.workflow.state.Receipts["1"] = receipt
+
+	if got := fetchExpiry("empty node expiry"); got != tenDays {
+		t.Fatalf("expected receipt expiry %q when node expiry is empty, got %q", tenDays, got)
+	}
+
+	// 2. Zero n.Expiry (0001-01-01...) with receipt.Expiry 10 days from now -> returns receipt.Expiry.
+	f.nodes[0].Expiry = "0001-01-01T00:00:00Z"
+	if got := fetchExpiry("zero node expiry"); got != tenDays {
+		t.Fatalf("expected receipt expiry %q when node expiry is zero, got %q", tenDays, got)
+	}
+
+	// 3. Earlier n.Expiry (5 days) beats 10-day receipt.Expiry.
+	fiveDays := now.Add(5 * 24 * time.Hour).Format(time.RFC3339)
+	f.nodes[0].Expiry = fiveDays
+	if got := fetchExpiry("earlier node expiry"); got != fiveDays {
+		t.Fatalf("expected earlier node expiry %q, got %q", fiveDays, got)
+	}
+
+	// 4. Later n.Expiry (30 days) loses to earlier 10-day receipt.Expiry.
+	f.nodes[0].Expiry = now.Add(30 * 24 * time.Hour).Format(time.RFC3339)
+	if got := fetchExpiry("later node expiry"); got != tenDays {
+		t.Fatalf("expected earlier receipt expiry %q, got %q", tenDays, got)
+	}
+
+	// 5. receipt.ExpiryDisabled = true with empty n.Expiry -> returns "".
+	f.nodes[0].Expiry = ""
+	receipt.ExpiryDisabled = true
+	f.a.workflow.state.Receipts["1"] = receipt
+	if got := fetchExpiry("expiry disabled + empty node expiry"); got != "" {
+		t.Fatalf("expected empty expiry when receipt.ExpiryDisabled is true and node expiry is empty, got %q", got)
+	}
+
+	// 6. receipt.ExpiryDisabled = true with zero n.Expiry -> returns "".
+	f.nodes[0].Expiry = "0001-01-01T00:00:00Z"
+	if got := fetchExpiry("expiry disabled + zero node expiry"); got != "" {
+		t.Fatalf("expected empty expiry when receipt.ExpiryDisabled is true and node expiry is zero, got %q", got)
 	}
 }
 
@@ -901,4 +1049,278 @@ func TestMemberGoogleErrorPreservesMemberFlowAndRecoveryCopy(t *testing.T) {
 	rec := httptest.NewRecorder()
 	f.a.handler().ServeHTTP(rec, req)
 	assertMemberErrorRedirect(rec, "not-accepted")
+}
+
+func TestUserRoleProjectionFromGoogleAdminsAndDemo(t *testing.T) {
+	demo := demoData()
+	if len(demo.Users) < 2 || demo.Users[0].Role != "admin" || demo.Users[1].Role != "member" {
+		t.Fatalf("unexpected demo user roles: %+v", demo.Users)
+	}
+	f, _, _, admin, _ := memberFixture(t)
+	f.a.workflow.state.Requests = []companyRequest{
+		approvedCompanyRequest("admin@example.com", "admin-subject", nil),
+		approvedCompanyRequest("alice@example.com", "alice-subject", nil),
+	}
+	w := call(f.a, http.MethodGet, "/api/snapshot", "", admin, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("snapshot: %d %s", w.Code, w.Body.String())
+	}
+	var snap snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if snap.Workflow == nil {
+		t.Fatal("missing workflow in snapshot")
+	}
+	roles := map[string]string{}
+	for _, u := range snap.Workflow.Users {
+		roles[u.Email] = u.Role
+	}
+	if roles["admin@example.com"] != "admin" || roles["alice@example.com"] != "member" {
+		t.Fatalf("unexpected workflow user roles: %+v", roles)
+	}
+}
+
+func TestCompanyInviteLifecycleAndSubjectBoundRedemption(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.workflow.state.Services = []serviceDefinition{
+		{Name: "Satellite", Destination: "2", Port: "tcp:8443"},
+		{Name: "RootSSH", Destination: "2", Port: "tcp:22", Privileged: true},
+	}
+
+	// Token-auth mode (a.google == nil) rejects invite creation with 403.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"maya@example.com"}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("invite allowed without Google auth: %d %s", w.Code, w.Body.String())
+	}
+
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	admin, adminCSRF := memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+	member, memberCSRF := memberSession(t, f.a, "alice@example.com", "alice-subject", true)
+
+	// Member cannot invite or cancel.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"maya@example.com"}`, member, memberCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 {
+		t.Fatalf("member invited user: %d", w.Code)
+	}
+	// Non-company domain rejected.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"outsider@other.invalid"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 400 {
+		t.Fatalf("non-company domain accepted: %d %s", w.Code, w.Body.String())
+	}
+	// Privileged service rejected.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"maya@example.com","auto_access":{"service":"RootSSH","destination_id":"2","port":"tcp:22"}}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("privileged service accepted for invite: %d", w.Code)
+	}
+
+	// Valid invite with catalog service succeeds.
+	w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"Maya@Example.COM","note":"Welcome aboard","auto_access":{"service":"Satellite","destination_id":"2","port":"tcp:8443"}}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("invite create: %d %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID        string `json:"id"`
+		Email     string `json:"email"`
+		ExpiresAt string `json:"expires_at"`
+		StartURL  string `json:"start_url"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode invite response: %v", err)
+	}
+	if created.Email != "maya@example.com" || !strings.HasSuffix(created.StartURL, "/start") || created.ID == "" {
+		t.Fatalf("unexpected invite response: %+v", created)
+	}
+
+	// Duplicate active invite rejected.
+	if dup := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"maya@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); dup.Code != 409 {
+		t.Fatalf("duplicate invite accepted: %d", dup.Code)
+	}
+
+	// Unredeemed invite appears in workflow view as invited, but never auto-admits by email alone.
+	view, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundInvited := false
+	for _, u := range view.Users {
+		if u.Email == "maya@example.com" && u.Status == "invited" && u.InviteID == created.ID && len(u.Services) == 1 {
+			foundInvited = true
+		}
+	}
+	if !foundInvited {
+		t.Fatalf("invited user not projected in workflow view: %+v", view.Users)
+	}
+	f.nodes = append(f.nodes, enrolledCompanyNode("3", "maya@example.com", "maya-subject"))
+	runAutomaticAdmission(t, f)
+	if len(f.a.workflow.state.Plan.Devices) != 2 {
+		t.Fatalf("unredeemed invite admitted device by email alone: %+v", f.a.workflow.state.Plan.Devices)
+	}
+
+	// Cancel invite works and records audit event.
+	if cancel := call(f.a, http.MethodPost, "/api/requests/invite/cancel", `{"id":"`+created.ID+`"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); cancel.Code != 200 {
+		t.Fatalf("cancel invite: %d %s", cancel.Code, cancel.Body.String())
+	}
+	if len(f.a.workflow.state.Invites) != 0 {
+		t.Fatalf("cancelled invite remained: %+v", f.a.workflow.state.Invites)
+	}
+
+	// Expired invite is excluded and cannot be redeemed.
+	expiredAt := time.Now().UTC().Add(-time.Hour)
+	f.a.workflow.state.Invites = []companyInvite{{
+		ID:        randomToken(),
+		Email:     "maya@example.com",
+		InvitedBy: "admin@example.com",
+		CreatedAt: expiredAt.Add(-inviteTTL).Format(time.RFC3339),
+		ExpiresAt: expiredAt.Format(time.RFC3339),
+	}}
+	if redeemed, err := f.a.redeemCompanyInvite("maya@example.com", "maya-subject"); redeemed || err != nil {
+		t.Fatalf("expired invite was redeemed or errored: redeemed=%v err=%v", redeemed, err)
+	}
+
+	// Re-invite and redeem through verified Google sign-in at /start.
+	gf := newGoogleFixture(t)
+	gf.a.workflow = f.a.workflow
+	gf.a.google.memberDomains = map[string]bool{"example.com": true}
+	gf.mode = "unapproved-email"
+	w = call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"mallory@example.com","auto_access":{"service":"Satellite","destination_id":"2","port":"tcp:8443"}}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("re-invite: %d %s", w.Code, w.Body.String())
+	}
+	startResp := call(gf.a, "GET", "/auth/google/member/start", "", "", "", "", "admin.example.com")
+	u, _ := url.Parse(startResp.Header().Get("Location"))
+	flow := gf.a.google.flows[u.Query().Get("state")]
+	gf.nonce, gf.verifier = flow.nonce, flow.verifier
+	c := startResp.Result().Cookies()[0]
+	cb := gf.callback(u.Query().Get("state"), c.Name+"="+c.Value)
+	if cb.Code != 303 || cb.Header().Get("Location") != "/start" {
+		t.Fatalf("member google callback: %d %s", cb.Code, cb.Header().Get("Location"))
+	}
+	if len(f.a.workflow.state.Invites) != 0 {
+		t.Fatalf("redeemed invite was not removed: %+v", f.a.workflow.state.Invites)
+	}
+	var redeemed *companyRequest
+	for i := range f.a.workflow.state.Requests {
+		if f.a.workflow.state.Requests[i].Email == "mallory@example.com" && f.a.workflow.state.Requests[i].Status == "approved" {
+			redeemed = &f.a.workflow.state.Requests[i]
+		}
+	}
+	if redeemed == nil || redeemed.Subject == "" || redeemed.AutoAccess == nil || redeemed.AutoAccess.Service != "Satellite" {
+		t.Fatalf("invite was not converted into subject-bound approved request: %+v", f.a.workflow.state.Requests)
+	}
+	lastAudit := f.a.workflow.state.Audit[len(f.a.workflow.state.Audit)-1]
+	if lastAudit.Action != "company-invite-redeemed" {
+		t.Fatalf("expected company-invite-redeemed audit, got %+v", lastAudit)
+	}
+
+	// Only a device with the redeemed Google subject is auto-admitted; an impostor subject with the same email is rejected.
+	f.nodes = append(f.nodes,
+		enrolledCompanyNode("4", "mallory@example.com", redeemed.Subject),
+		enrolledCompanyNode("5", "mallory@example.com", "impostor-subject"),
+	)
+	runAutomaticAdmission(t, f)
+	if !strings.Contains(strings.Join(f.a.workflow.state.Plan.Devices, ","), "4") || strings.Contains(strings.Join(f.a.workflow.state.Plan.Devices, ","), "5") {
+		t.Fatalf("subject pinning violated after invite redemption: %+v", f.a.workflow.state.Plan.Devices)
+	}
+}
+
+func TestCompanyInviteRejectsPendingRevokedAndRequestCap(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	admin, adminCSRF := memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+
+	pendingReq := approvedCompanyRequest("pending@example.com", "pending-subject", nil)
+	pendingReq.Status = "pending"
+	pendingReq.ReviewedAt = ""
+	pendingReq.Reviewer = ""
+	revokedReq := approvedCompanyRequest("revoked@example.com", "revoked-subject", nil)
+	revokedReq.Status = "revoked"
+	f.a.workflow.state.Requests = []companyRequest{pendingReq, revokedReq}
+
+	// Reject inviting an email with an existing pending request.
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"pending@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("invite allowed for pending request: %d %s", w.Code, w.Body.String())
+	}
+	// Reject inviting an email with an existing revoked request (must use Re-approve).
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"revoked@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("invite allowed for revoked request: %d %s", w.Code, w.Body.String())
+	}
+
+	// Create an invite while under the 512-request cap, then fill Requests to 512.
+	w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"capped@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if w.Code != 201 {
+		t.Fatalf("invite before cap: %d %s", w.Code, w.Body.String())
+	}
+	for len(f.a.workflow.state.Requests) < 512 {
+		n := len(f.a.workflow.state.Requests)
+		f.a.workflow.state.Requests = append(f.a.workflow.state.Requests, approvedCompanyRequest(fmt.Sprintf("user%d@example.com", n), fmt.Sprintf("sub-%d", n), nil))
+	}
+
+	// Creating a new invite at the 512-request cap must fail with 429.
+	if capped := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"another@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); capped.Code != 429 {
+		t.Fatalf("invite allowed at 512-request cap: %d %s", capped.Code, capped.Body.String())
+	}
+
+	// Redeeming the existing invite via GET /api/member at the 512-request cap must surface a 429 error and record an audit entry.
+	memberCookie, _ := memberSession(t, f.a, "capped@example.com", "capped-subject", true)
+	resp := call(f.a, http.MethodGet, "/api/member", "", memberCookie, "", "", "127.0.0.1:18100")
+	if resp.Code != 429 || !strings.Contains(resp.Body.String(), "request limit") {
+		t.Fatalf("expected 429 user-visible error on invite redemption at 512-request cap, got %d %s", resp.Code, resp.Body.String())
+	}
+	if len(f.a.workflow.state.Invites) != 1 {
+		t.Fatalf("invite should remain unconsumed when redemption fails at cap: %+v", f.a.workflow.state.Invites)
+	}
+	lastAudit := f.a.workflow.state.Audit[len(f.a.workflow.state.Audit)-1]
+	if lastAudit.Action != "company-invite-redemption-failed" {
+		t.Fatalf("expected company-invite-redemption-failed audit entry, got %+v", lastAudit)
+	}
+}
+
+func TestCompanyInviteRejectedWhileWorkflowPending(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	admin, adminCSRF := memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+
+	// Create an active invite before marking a policy transaction pending.
+	created := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"pending-check@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if created.Code != 201 {
+		t.Fatalf("create invite before pending: %d %s", created.Code, created.Body.String())
+	}
+	var createdBody struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &createdBody); err != nil || createdBody.ID == "" {
+		t.Fatalf("decode created invite: %v %s", err, created.Body.String())
+	}
+
+	// Simulate an in-flight Headscale policy transaction.
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Pending = "prop-in-flight"
+	f.a.workflow.mu.Unlock()
+
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"other@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 for inviteUser while Pending is set, got %d %s", w.Code, w.Body.String())
+	}
+	if w := call(f.a, http.MethodPost, "/api/requests/invite/cancel", fmt.Sprintf(`{"id":%q}`, createdBody.ID), admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 for cancelInvite while Pending is set, got %d %s", w.Code, w.Body.String())
+	}
+	redeemed, err := f.a.redeemCompanyInvite("pending-check@example.com", "pending-check-sub")
+	if err != nil || redeemed {
+		t.Fatalf("expected redeemCompanyInvite to defer (false, nil) while Pending is set, got (%v, %v)", redeemed, err)
+	}
+	if len(f.a.workflow.state.Invites) != 1 {
+		t.Fatalf("invite should remain intact while Pending is set: %+v", f.a.workflow.state.Invites)
+	}
+
+	// Once the in-flight transition finishes, redemption succeeds cleanly on retry.
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Pending = ""
+	f.a.workflow.mu.Unlock()
+
+	redeemed, err = f.a.redeemCompanyInvite("pending-check@example.com", "pending-check-sub")
+	if err != nil || !redeemed {
+		t.Fatalf("expected redeemCompanyInvite to succeed after Pending clears, got (%v, %v)", redeemed, err)
+	}
+	if len(f.a.workflow.state.Invites) != 0 {
+		t.Fatalf("expected invite to be consumed after Pending clears, got %+v", f.a.workflow.state.Invites)
+	}
 }
