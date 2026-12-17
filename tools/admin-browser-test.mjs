@@ -3662,3 +3662,82 @@ test("planEditor blocks Submit for review when an existing team or grant edit ca
   await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
   assert.equal(modalErr.hidden, true);
 });
+
+test("planEditor Cancel discards edits to existing team and grant without mutating summary or draft.value", async () => {
+  const h = await signedIn();
+  const fixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [
+        { name: "developers", device_ids: ["1"] },
+        { name: "ops", device_ids: ["2"] },
+      ],
+      grants: [{ team: "developers", destination_ids: ["3"], ports: ["tcp:443"] }],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(fixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const draft = modal.querySelector("#plan-draft");
+  const initialDraftValue = draft.value;
+
+  // Edit existing team name and members, verify draft.value is not mutated in place, then Cancel.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "teams");
+  await teamsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+
+  const nameInput = modal.querySelector("#plan-team-name");
+  nameInput.value = "platform";
+  await nameInput.dispatch("input");
+  const dev1Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "1");
+  dev1Box.checked = false;
+  await dev1Box.dispatch("change");
+  const dev2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dev2Box.checked = true;
+  await dev2Box.dispatch("change");
+
+  assert.equal(draft.value, initialDraftValue, "editing an existing team must not mutate draft.value before Save");
+
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(draft.value, initialDraftValue, "Cancel must leave draft.value unchanged");
+  const teamSummary = modal.querySelectorAll(".plan-item-summary")[0].textContent;
+  assert.match(teamSummary, /developers/);
+  assert.match(teamSummary, /1 member/);
+  assert.doesNotMatch(teamSummary, /platform/);
+
+  // Edit existing grant team, destinations, and ports, verify draft.value is not mutated in place, then Cancel.
+  const grantsTab = modal.querySelectorAll("button").find((b) => b.attributes.get("data-plan-tab") === "grants");
+  await grantsTab.dispatch("click");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Edit").dispatch("click");
+
+  const teamSelect = modal.querySelector("#plan-grant-team");
+  teamSelect.value = "ops";
+  await teamSelect.dispatch("change");
+  const dest3Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "3");
+  dest3Box.checked = false;
+  await dest3Box.dispatch("change");
+  const dest2Box = modal.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "2");
+  dest2Box.checked = true;
+  await dest2Box.dispatch("change");
+  await modal.querySelector(".chip-remove").dispatch("click");
+  const portInput = modal.querySelector("#plan-allowed-ports");
+  portInput.value = "tcp:5432";
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Add port").dispatch("click");
+
+  assert.equal(draft.value, initialDraftValue, "editing an existing grant must not mutate draft.value before Save");
+
+  await modal.querySelectorAll(".plan-card-actions button").find((b) => b.textContent === "Cancel").dispatch("click");
+  assert.equal(draft.value, initialDraftValue, "Cancel must leave draft.value unchanged");
+  const grantSummary = modal.querySelectorAll(".plan-item-summary")[0].textContent;
+  assert.match(grantSummary, /developers/);
+  assert.match(grantSummary, /db-prod-01/);
+  assert.match(grantSummary, /tcp:443/);
+  assert.doesNotMatch(grantSummary, /ops/);
+  assert.doesNotMatch(grantSummary, /workstation-leo/);
+  assert.doesNotMatch(grantSummary, /tcp:5432/);
+});

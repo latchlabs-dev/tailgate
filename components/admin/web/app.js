@@ -2784,16 +2784,6 @@ function planEditor() {
         titleSpan.textContent = draftName || "New team";
         const msg = validateTeamName(draftName);
         setCardErr(msg);
-        if (!isNew && !msg) {
-          const oldName = planState.teams[idx].name;
-          planState.teams[idx].name = draftName;
-          if (oldName !== draftName) {
-            for (const g of planState.grants) {
-              if (g.team === oldName) g.team = draftName;
-            }
-          }
-          syncDraftFromState();
-        }
       },
     });
 
@@ -2821,10 +2811,6 @@ function planEditor() {
               if (input.checked) memberSet.add(id);
               else memberSet.delete(id);
               countBadge.textContent = `${memberSet.size} ${memberSet.size === 1 ? "member" : "members"} selected`;
-              if (!isNew) {
-                planState.teams[idx].device_ids = Array.from(memberSet);
-                syncDraftFromState();
-              }
               if (memberSet.size > 0 && cardErr.textContent.includes("at least one")) {
                 setCardErr("");
               }
@@ -2992,15 +2978,14 @@ function planEditor() {
       cardErr.hidden = !msg;
     };
 
+    const titleSpan = el("span", { class: "plan-card-title" }, isNew ? "New grant" : `grant:${draftTeam}`);
+
     const teamSelect = el(
       "select",
       {
         onchange: () => {
           draftTeam = teamSelect.value;
-          if (!isNew) {
-            planState.grants[idx].team = draftTeam;
-            syncDraftFromState();
-          }
+          titleSpan.textContent = isNew ? "New grant" : `grant:${draftTeam}`;
         },
       },
       ...planState.teams.map((t) => el("option", { value: t.name }, t.name)),
@@ -3030,9 +3015,8 @@ function planEditor() {
             onchange: () => {
               if (input.checked) destSet.add(id);
               else destSet.delete(id);
-              if (!isNew) {
-                planState.grants[idx].destination_ids = Array.from(destSet);
-                syncDraftFromState();
+              if (destSet.size > 0 && cardErr.textContent.includes("at least one destination")) {
+                setCardErr("");
               }
             },
           });
@@ -3075,10 +3059,6 @@ function planEditor() {
                 "aria-label": `Remove port ${port}`,
                 onclick: () => {
                   portsList = portsList.filter((p) => p !== port);
-                  if (!isNew) {
-                    planState.grants[idx].ports = [...portsList];
-                    syncDraftFromState();
-                  }
                   renderChips();
                 },
               },
@@ -3113,10 +3093,6 @@ function planEditor() {
       portsList.push(raw);
       portInput.value = "";
       setCardErr("");
-      if (!isNew) {
-        planState.grants[idx].ports = [...portsList];
-        syncDraftFromState();
-      }
       renderChips();
     };
     portInput.addEventListener("keydown", (ev) => {
@@ -3182,7 +3158,7 @@ function planEditor() {
     return el(
       "div",
       { class: "plan-item-card plan-item-editing" },
-      el("div", { class: "plan-card-head" }, el("span", { class: "plan-card-title" }, isNew ? "New grant" : `grant:${draftTeam}`)),
+      el("div", { class: "plan-card-head" }, titleSpan),
       el(
         "div",
         { class: "plan-card-body" },
