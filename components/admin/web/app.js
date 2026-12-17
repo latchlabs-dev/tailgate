@@ -5,6 +5,7 @@ const main = document.querySelector("#main"),
 const POLL_INTERVAL_MS = 30000,
   FRESHNESS_INTERVAL_MS = 15000;
 let data = null,
+  snapshotETag = "",
   csrf = "",
   query = "",
   filter = "all",
@@ -248,8 +249,9 @@ function clearRefreshBanner() {
 }
 function showRefreshBanner(message) {
   clearRefreshBanner();
-  const updatedTime = data?.updatedAt
-    ? new Date(data.updatedAt).toLocaleTimeString(undefined, {
+  const updatedSource = lastUpdatedAt || data?.updatedAt;
+  const updatedTime = updatedSource
+    ? new Date(updatedSource).toLocaleTimeString(undefined, {
         hour: "2-digit",
         minute: "2-digit",
       })
@@ -305,6 +307,16 @@ function formatFreshness(timestamp) {
   if (mins < 60) return `Updated ${mins}m ago`;
   if (mins < 1440) return `Updated ${Math.floor(mins / 60)}h ago`;
   return `Updated ${Math.floor(mins / 1440)}d ago`;
+}
+function updateUpdatedTimestamp(timestamp) {
+  const updated = document.querySelector("#updated");
+  if (!updated || !timestamp) return;
+  updated.textContent =
+    "Updated " +
+    new Date(timestamp).toLocaleTimeString(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
 }
 function updateFreshnessLabel() {
   const label = document.querySelector("#freshness-label");
@@ -378,6 +390,7 @@ function clearProtectedState() {
   selectedDevices.clear();
   clearLiveStatusTimers();
   data = null;
+  snapshotETag = "";
   csrf = "";
   query = "";
   filter = "all";
@@ -423,24 +436,34 @@ function clearProtectedState() {
   );
   document.title = "Sign in · Tailgate";
 }
-async function request(path, body, { revokeSession = false } = {}) {
+async function request(
+  path,
+  body,
+  { revokeSession = false, ifNoneMatch = "", returnMeta = false } = {},
+) {
   const epoch = authEpoch,
     controller = new AbortController();
   // The sign-out request must revoke its original cookie after local clearing.
   // All other pending results belong to the current authentication epoch.
   if (!revokeSession) pendingRequests.add(controller);
   try {
+    const headers =
+      body === undefined
+        ? {}
+        : { "Content-Type": "application/json", "X-CSRF-Token": csrf };
+    if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
     const response = await fetch(path, {
       method: body === undefined ? "GET" : "POST",
       credentials: "same-origin",
-      headers:
-        body === undefined
-          ? {}
-          : { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
     if (!revokeSession && epoch !== authEpoch) throw new StaleRequest();
+    const etag = response.headers?.get?.("ETag") || "";
+    if (response.status === 304) {
+      return returnMeta ? { notModified: true, etag, value: null } : null;
+    }
     const value = await response.json();
     if (!revokeSession && epoch !== authEpoch) throw new StaleRequest();
     if (response.status === 401 && path !== "/api/login") {
@@ -448,7 +471,7 @@ async function request(path, body, { revokeSession = false } = {}) {
       throw new Error("Sign in to continue");
     }
     if (!response.ok) throw new Error(value.error || "The request failed");
-    return value;
+    return returnMeta ? { notModified: false, etag, value } : value;
   } finally {
     pendingRequests.delete(controller);
   }
@@ -3455,12 +3478,7 @@ function render() {
   healthLink.className = "local-badge health-summary" + (!data.demo && health.healthy ? " healthy" : !data.demo && (paused || degraded || health.checks.length) ? " attention" : "");
   healthLink.setAttribute("href", paused || degraded ? "#access" : "#settings");
   healthLink.setAttribute("aria-label", healthLink.textContent + (paused || degraded ? ". Review access approvals" : ". View system health"));
-  document.querySelector("#updated").textContent =
-    "Updated " +
-    new Date(data.updatedAt).toLocaleTimeString(undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+  updateUpdatedTimestamp(data.updatedAt);
   updateFreshnessLabel();
   const alerts = operationalAlerts();
   const pending = pendingFocusRestore;
@@ -3485,13 +3503,33 @@ async function refresh({ background = false } = {}) {
   inFlightRefreshes++;
   setRefreshButtonState();
   try {
-    const snapshot = await request("/api/snapshot");
+    const useETag = background && Boolean(data && snapshotETag);
+    const result = await request("/api/snapshot", undefined, {
+      ifNoneMatch: useETag ? snapshotETag : "",
+      returnMeta: true,
+    });
     if (epoch !== authEpoch || currentRefresh !== refreshID) return;
     if (background && isUserBusy()) {
       pollDeferred = true;
       return;
     }
-    data = snapshot;
+    if (result.notModified) {
+      if (result.etag) snapshotETag = result.etag;
+      lastUpdatedAt = Date.now();
+      if (data) data.updatedAt = new Date(lastUpdatedAt).toISOString();
+      lastRefreshFailed = false;
+      pollDeferred = false;
+      clearRefreshBanner();
+      updateUpdatedTimestamp(lastUpdatedAt);
+      updateFreshnessLabel();
+      if (!document.hidden) {
+        schedulePoll();
+        scheduleFreshnessTimer();
+      }
+      return;
+    }
+    data = result.value;
+    snapshotETag = result.etag;
     lastUpdatedAt = Date.now();
     lastRefreshFailed = false;
     pollDeferred = false;
