@@ -16,12 +16,25 @@ type permissionUser struct {
 	ID         string              `json:"id"`
 	Email      string              `json:"email"`
 	Name       string              `json:"name"`
+	Role       string              `json:"role,omitempty"`
 	Devices    []string            `json:"device_ids"`
 	Services   []serviceDefinition `json:"services"`
 	RequestID  string              `json:"request_id,omitempty"`
+	InviteID   string              `json:"invite_id,omitempty"`
 	Status     string              `json:"status,omitempty"`
 	ReviewedAt string              `json:"reviewed_at,omitempty"`
 	Reviewer   string              `json:"reviewer,omitempty"`
+	InvitedAt  string              `json:"invited_at,omitempty"`
+	InvitedBy  string              `json:"invited_by,omitempty"`
+	ExpiresAt  string              `json:"expires_at,omitempty"`
+}
+
+func roleForEmail(admins map[string]bool, email string) string {
+	normalized := strings.ToLower(strings.TrimSpace(email))
+	if normalized != "" && admins != nil && admins[normalized] {
+		return "admin"
+	}
+	return "member"
 }
 
 func permissionIdentity(provider string) string {
@@ -98,7 +111,7 @@ func (w *workflow) permissionUsersWithAccess(nodes []approvalNode, services []se
 			users[id] = &permissionUser{ID: id, Email: receipt.Original.Email, Name: name, Devices: []string{}, Services: []serviceDefinition{}, Status: "legacy"}
 		}
 	}
-	for _, pin := range w.sshIdentityAccess {
+	for _, pin := range w.allSSHIdentityAccess(nil) {
 		id := permissionIdentity("accounts.google.com/" + pin.Subject)
 		if id != "" && users[id] == nil {
 			users[id] = &permissionUser{ID: id, Email: pin.Email, Name: pin.Email, Devices: []string{}, Services: []serviceDefinition{}, Status: "legacy"}
@@ -148,8 +161,36 @@ func (w *workflow) permissionUsersWithAccess(nodes []approvalNode, services []se
 	}
 	result := []permissionUser{}
 	for _, u := range users {
+		if u.Role == "" {
+			u.Role = "member"
+		}
 		slices.Sort(u.Devices)
 		result = append(result, *u)
+	}
+	serviceByKey := make(map[string]serviceDefinition, len(services))
+	for _, s := range services {
+		serviceByKey[serviceKey(s)] = s
+	}
+	for _, inv := range activeCompanyInvites(w.state.Invites, nowUTC()) {
+		invServices := []serviceDefinition{}
+		if inv.AutoAccess != nil {
+			if svc, ok := serviceByKey[inv.AutoAccess.DestinationID+"/"+inv.AutoAccess.Port]; ok {
+				invServices = append(invServices, svc)
+			}
+		}
+		result = append(result, permissionUser{
+			ID:        "invite:" + inv.ID,
+			Email:     inv.Email,
+			Name:      inv.Email,
+			Role:      "member",
+			Devices:   []string{},
+			Services:  invServices,
+			InviteID:  inv.ID,
+			Status:    "invited",
+			InvitedAt: inv.CreatedAt,
+			InvitedBy: inv.InvitedBy,
+			ExpiresAt: inv.ExpiresAt,
+		})
 	}
 	slices.SortFunc(result, func(a, b permissionUser) int { return strings.Compare(a.Email+a.ID, b.Email+b.ID) })
 	return result
@@ -396,7 +437,7 @@ func (w *workflow) withUserService(nodes []approvalNode, prior []userServiceAcce
 	}
 	known := map[string]bool{}
 	for _, u := range w.permissionUsers(nodes) {
-		if u.Status != "revoked" {
+		if u.Status != "revoked" && u.Status != "invited" {
 			known[u.ID] = true
 		}
 	}
