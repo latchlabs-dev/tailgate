@@ -114,11 +114,15 @@ type identityGroupMembershipView struct {
 }
 
 type dynamicRuleMatchView struct {
-	RuleID           string `json:"rule_id"`
-	CompiledGrants   int    `json:"compiled_grants"`
-	SourceDevices    int    `json:"source_devices"`
-	DestinationCount int    `json:"destination_devices"`
-	OwnerCount       int    `json:"owner_count,omitempty"`
+	RuleID                 string `json:"rule_id"`
+	CompiledGrants         int    `json:"compiled_grants"`
+	CompiledSSH            int    `json:"compiled_ssh,omitempty"`
+	SourceDevices          int    `json:"source_devices"`
+	BlockedUnprivilegedSrc int    `json:"blocked_unprivileged_sources,omitempty"`
+	DestinationCount       int    `json:"destination_devices"`
+	OwnerCount             int    `json:"owner_count,omitempty"`
+	Privileged             bool   `json:"privileged,omitempty"`
+	PrivilegedReason       string `json:"privileged_reason,omitempty"`
 }
 
 type dynamicPolicyDiff struct {
@@ -279,6 +283,9 @@ func normalizeDynamicPolicy(p dynamicPolicy) dynamicPolicy {
 		r.Kind = strings.TrimSpace(strings.ToLower(r.Kind))
 		if r.Kind == "" {
 			r.Kind = "app"
+		}
+		if r.Kind == "ssh" {
+			r.Privileged = true
 		}
 		r.Name = strings.TrimSpace(r.Name)
 		r.Description = strings.TrimSpace(r.Description)
@@ -477,11 +484,32 @@ func (p dynamicPolicy) validateStructure() error {
 		if len(r.Description) > 256 || strings.ContainsAny(r.Description, "\x00\r\n") {
 			return fmt.Errorf("dynamic rule %q has an invalid description", r.ID)
 		}
-		if r.Kind != "app" {
-			return fmt.Errorf("dynamic rule %q: only kind \"app\" is supported in this phase (explicit SSH rules arrive in Phase 3)", r.ID)
+		if r.Kind != "app" && r.Kind != "ssh" {
+			return fmt.Errorf("dynamic rule %q: kind must be \"app\" or \"ssh\"", r.ID)
 		}
-		if len(r.SSHUsers) > 0 {
-			return fmt.Errorf("dynamic rule %q: ssh_users is not permitted on kind \"app\" rules", r.ID)
+		if r.Kind == "app" && len(r.SSHUsers) > 0 {
+			return fmt.Errorf("dynamic rule %q: ssh_users is only permitted on kind \"ssh\" rules", r.ID)
+		}
+		if r.Kind == "ssh" {
+			if !r.Privileged {
+				return fmt.Errorf("dynamic rule %q: kind \"ssh\" rules must be marked privileged", r.ID)
+			}
+			if len(r.PortProfiles) > 0 || len(r.Ports) > 0 {
+				return fmt.Errorf("dynamic rule %q: kind \"ssh\" rules only grant TCP 22 (SSH) and cannot include port_profiles or extra ports", r.ID)
+			}
+			if len(r.SSHUsers) > 8 {
+				return fmt.Errorf("dynamic rule %q: at most 8 SSH users are supported per rule", r.ID)
+			}
+			seenSSH := make(map[string]bool, len(r.SSHUsers))
+			for _, u := range r.SSHUsers {
+				if u == "root" {
+					return fmt.Errorf("dynamic rule %q: root host account is forbidden", r.ID)
+				}
+				if !sshAccount.MatchString(u) || seenSSH[u] {
+					return fmt.Errorf("dynamic rule %q: invalid or duplicate SSH account %q", r.ID, u)
+				}
+				seenSSH[u] = true
+			}
 		}
 		validateSelector := func(sel dynamicSelector) error {
 			switch sel.Kind {
@@ -511,23 +539,25 @@ func (p dynamicPolicy) validateStructure() error {
 		if (r.Source.Kind == "builtin_my_devices") != (r.Destination.Kind == "builtin_my_devices") {
 			return fmt.Errorf("dynamic rule %q: my-devices can only target my-devices", r.ID)
 		}
-		if len(r.PortProfiles) == 0 && len(r.Ports) == 0 {
-			return fmt.Errorf("dynamic rule %q requires at least one port profile or port", r.ID)
-		}
-		if len(r.PortProfiles) > 8 || len(r.Ports) > 32 {
-			return fmt.Errorf("dynamic rule %q exceeds port or profile limits", r.ID)
-		}
-		for _, pn := range r.PortProfiles {
-			if pn == builtinAllNonSSHName {
-				continue
+		if r.Kind == "app" {
+			if len(r.PortProfiles) == 0 && len(r.Ports) == 0 {
+				return fmt.Errorf("dynamic rule %q requires at least one port profile or port", r.ID)
 			}
-			if _, ok := profiles[pn]; !ok {
-				return fmt.Errorf("dynamic rule %q references unknown port profile %q", r.ID, pn)
+			if len(r.PortProfiles) > 8 || len(r.Ports) > 32 {
+				return fmt.Errorf("dynamic rule %q exceeds port or profile limits", r.ID)
 			}
-		}
-		for _, spec := range r.Ports {
-			if err := validateNonSSHPortSpec(spec); err != nil {
-				return fmt.Errorf("dynamic rule %q: %w", r.ID, err)
+			for _, pn := range r.PortProfiles {
+				if pn == builtinAllNonSSHName {
+					continue
+				}
+				if _, ok := profiles[pn]; !ok {
+					return fmt.Errorf("dynamic rule %q references unknown port profile %q", r.ID, pn)
+				}
+			}
+			for _, spec := range r.Ports {
+				if err := validateNonSSHPortSpec(spec); err != nil {
+					return fmt.Errorf("dynamic rule %q: %w", r.ID, err)
+				}
 			}
 		}
 	}
@@ -607,6 +637,9 @@ func portListOverlapsExact(specs []string, exact string) bool {
 }
 
 func resolveDynamicRulePorts(r dynamicAccessRule, p dynamicPolicy) []string {
+	if r.Kind == "ssh" {
+		return []string{"tcp:22"}
+	}
 	profiles := make(map[string]portProfile, len(p.PortProfiles))
 	for _, pp := range p.PortProfiles {
 		profiles[pp.Name] = pp
@@ -772,16 +805,34 @@ func (w *workflow) activeDynamicPolicy() dynamicPolicy {
 }
 
 type compiledDynamicResult struct {
-	Grants  []compiledGrant
-	Edges   map[planEdge]bool
-	Matches []dynamicRuleMatchView
+	Grants          []compiledGrant
+	SSH             []compiledSSH
+	SSHStatuses     []sshAccessStatus
+	Edges           map[planEdge]bool
+	PrivilegedEdges map[planEdge]bool
+	Matches         []dynamicRuleMatchView
+}
+
+// isPrivilegedDynamicSource checks whether a source device receipt is allowed
+// to originate traffic under a privileged dynamic rule. Human/personal devices
+// MUST hold explicit PrivilegedApproved=true; shared devices NEVER qualify;
+// pinned server workloads qualify when approved with AssetType == "server".
+func isPrivilegedDynamicSource(rec deviceReceipt) bool {
+	if rec.Workload {
+		return rec.Taxonomy != nil && rec.Taxonomy.AssetType == "server"
+	}
+	if rec.excludesUserGrants() {
+		return false
+	}
+	return rec.PrivilegedApproved && rec.Taxonomy != nil && rec.Taxonomy.AssetType == "personal-device"
 }
 
 // compileDynamicPolicy evaluates all enabled dynamic access rules strictly
 // against effective.Devices and the verified receipts map.
 func (w *workflow) compileDynamicPolicy(effective accessPlan, receipts map[string]deviceReceipt, pol dynamicPolicy) compiledDynamicResult {
 	res := compiledDynamicResult{
-		Edges: map[planEdge]bool{},
+		Edges:           map[planEdge]bool{},
+		PrivilegedEdges: map[planEdge]bool{},
 	}
 	if len(pol.Rules) == 0 {
 		return res
@@ -810,15 +861,48 @@ func (w *workflow) compileDynamicPolicy(effective accessPlan, receipts map[strin
 		return nil
 	}
 
+	type sshStatusKey struct {
+		src, dst, user string
+	}
+	seenSSHStatus := map[sshStatusKey]bool{}
+	recordSSHStatus := func(srcID, dstID, user string) {
+		k := sshStatusKey{src: srcID, dst: dstID, user: user}
+		if seenSSHStatus[k] {
+			return
+		}
+		seenSSHStatus[k] = true
+		res.SSHStatuses = append(res.SSHStatuses, sshAccessStatus{
+			Source:      srcID,
+			Destination: dstID,
+			User:        user,
+			Action:      "accept",
+			Active:      true,
+		})
+	}
+
 	for _, rule := range pol.Rules {
-		if !rule.Enabled || rule.Kind != "app" {
+		if rule.Kind != "app" && rule.Kind != "ssh" {
 			continue
 		}
 		ports := resolveDynamicRulePorts(rule, pol)
 		if len(ports) == 0 {
 			continue
 		}
-		matchView := dynamicRuleMatchView{RuleID: rule.ID}
+		var dstPreview []string
+		if rule.Destination.Kind == "dynamic_group" {
+			dstPreview = resolveSel(rule.Destination)
+		}
+		privReason := dynamicRulePrivilegedReason(rule, pol, dstPreview, receipts, w.state.Services)
+		isPriv := rule.Privileged || rule.Kind == "ssh" || privReason != ""
+		matchView := dynamicRuleMatchView{
+			RuleID:           rule.ID,
+			Privileged:       isPriv,
+			PrivilegedReason: privReason,
+		}
+		if !rule.Enabled {
+			res.Matches = append(res.Matches, matchView)
+			continue
+		}
 
 		if rule.Source.Kind == "builtin_my_devices" && rule.Destination.Kind == "builtin_my_devices" {
 			byOwner := w.resolveMyDevicesByOwner(effective, receipts)
@@ -827,34 +911,73 @@ func (w *workflow) compileDynamicPolicy(effective accessPlan, receipts map[strin
 				owners = append(owners, uid)
 			}
 			slices.Sort(owners)
-			matchView.OwnerCount = len(owners)
 			for _, uid := range owners {
-				ids := byOwner[uid]
-				tags := make([]string, 0, len(ids))
-				for _, id := range ids {
-					if r, ok := receipts[id]; ok && approvalTag.MatchString(r.Tag) {
-						tags = append(tags, r.Tag)
+				allIDs := byOwner[uid]
+				srcIDs := allIDs
+				if isPriv {
+					srcIDs = make([]string, 0, len(allIDs))
+					for _, id := range allIDs {
+						if isPrivilegedDynamicSource(receipts[id]) {
+							srcIDs = append(srcIDs, id)
+						} else {
+							matchView.BlockedUnprivilegedSrc++
+						}
+					}
+					if len(srcIDs) == 0 {
+						continue
 					}
 				}
-				if len(tags) < 2 {
+				srcTags := make([]string, 0, len(srcIDs))
+				for _, id := range srcIDs {
+					if r, ok := receipts[id]; ok && approvalTag.MatchString(r.Tag) {
+						srcTags = append(srcTags, r.Tag)
+					}
+				}
+				dstTags := make([]string, 0, len(allIDs))
+				for _, id := range allIDs {
+					if r, ok := receipts[id]; ok && approvalTag.MatchString(r.Tag) {
+						dstTags = append(dstTags, r.Tag)
+					}
+				}
+				if len(srcTags) == 0 || len(dstTags) < 2 {
 					continue
 				}
-				slices.Sort(tags)
+				slices.Sort(srcTags)
+				slices.Sort(dstTags)
 				res.Grants = append(res.Grants, compiledGrant{
-					Src: tags,
-					Dst: tags,
+					Src: srcTags,
+					Dst: dstTags,
 					IP:  append([]string(nil), ports...),
 				})
+				matchView.OwnerCount++
 				matchView.CompiledGrants++
-				matchView.SourceDevices += len(ids)
-				matchView.DestinationCount += len(ids)
-				for _, srcID := range ids {
-					for _, dstID := range ids {
+				matchView.SourceDevices += len(srcIDs)
+				matchView.DestinationCount += len(allIDs)
+				if rule.Kind == "ssh" && len(rule.SSHUsers) > 0 {
+					res.SSH = append(res.SSH, compiledSSH{
+						Action: "accept",
+						Src:    append([]string(nil), srcTags...),
+						Dst:    append([]string(nil), dstTags...),
+						Users:  append([]string(nil), rule.SSHUsers...),
+					})
+					matchView.CompiledSSH++
+				}
+				for _, srcID := range srcIDs {
+					for _, dstID := range allIDs {
 						if srcID == dstID {
 							continue
 						}
 						for _, port := range ports {
-							res.Edges[planEdge{Source: srcID, Destination: dstID, Port: port}] = true
+							e := planEdge{Source: srcID, Destination: dstID, Port: port}
+							res.Edges[e] = true
+							if isPriv {
+								res.PrivilegedEdges[e] = true
+							}
+						}
+						if rule.Kind == "ssh" {
+							for _, u := range rule.SSHUsers {
+								recordSSHStatus(srcID, dstID, u)
+							}
 						}
 					}
 				}
@@ -863,8 +986,19 @@ func (w *workflow) compileDynamicPolicy(effective accessPlan, receipts map[strin
 			continue
 		}
 
-		srcIDs := resolveSel(rule.Source)
+		rawSrcIDs := resolveSel(rule.Source)
 		dstIDs := resolveSel(rule.Destination)
+		srcIDs := rawSrcIDs
+		if isPriv {
+			srcIDs = make([]string, 0, len(rawSrcIDs))
+			for _, id := range rawSrcIDs {
+				if isPrivilegedDynamicSource(receipts[id]) {
+					srcIDs = append(srcIDs, id)
+				} else {
+					matchView.BlockedUnprivilegedSrc++
+				}
+			}
+		}
 		if len(srcIDs) == 0 || len(dstIDs) == 0 {
 			res.Matches = append(res.Matches, matchView)
 			continue
@@ -895,18 +1029,45 @@ func (w *workflow) compileDynamicPolicy(effective accessPlan, receipts map[strin
 		matchView.CompiledGrants = 1
 		matchView.SourceDevices = len(srcIDs)
 		matchView.DestinationCount = len(dstIDs)
+		if rule.Kind == "ssh" && len(rule.SSHUsers) > 0 {
+			res.SSH = append(res.SSH, compiledSSH{
+				Action: "accept",
+				Src:    append([]string(nil), srcTags...),
+				Dst:    append([]string(nil), dstTags...),
+				Users:  append([]string(nil), rule.SSHUsers...),
+			})
+			matchView.CompiledSSH = 1
+		}
 		for _, srcID := range srcIDs {
 			for _, dstID := range dstIDs {
 				if srcID == dstID {
 					continue
 				}
 				for _, port := range ports {
-					res.Edges[planEdge{Source: srcID, Destination: dstID, Port: port}] = true
+					e := planEdge{Source: srcID, Destination: dstID, Port: port}
+					res.Edges[e] = true
+					if isPriv {
+						res.PrivilegedEdges[e] = true
+					}
+				}
+				if rule.Kind == "ssh" {
+					for _, u := range rule.SSHUsers {
+						recordSSHStatus(srcID, dstID, u)
+					}
 				}
 			}
 		}
 		res.Matches = append(res.Matches, matchView)
 	}
+	slices.SortFunc(res.SSHStatuses, func(a, b sshAccessStatus) int {
+		if c := strings.Compare(a.Source, b.Source); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Destination, b.Destination); c != 0 {
+			return c
+		}
+		return strings.Compare(a.User, b.User)
+	})
 	return res
 }
 
@@ -994,7 +1155,78 @@ func diffDynamicPolicies(before, after dynamicPolicy) dynamicPolicyDiff {
 	return diff
 }
 
-func (w *workflow) validateDynamicPolicyContext(p dynamicPolicy, nodes []approvalNode, allowPrivileged bool) error {
+func mergeSSHStatuses(base, extra []sshAccessStatus) []sshAccessStatus {
+	if len(extra) == 0 {
+		return base
+	}
+	type key struct{ src, dst, user string }
+	seen := make(map[key]bool, len(base)+len(extra))
+	out := make([]sshAccessStatus, 0, len(base)+len(extra))
+	for _, s := range base {
+		k := key{s.Source, s.Destination, s.User}
+		if s.Active {
+			seen[k] = true
+		}
+		out = append(out, s)
+	}
+	for _, s := range extra {
+		k := key{s.Source, s.Destination, s.User}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func privilegedEdgesExpanded(before, after map[planEdge]bool) bool {
+	for e := range after {
+		if !before[e] {
+			return true
+		}
+	}
+	return false
+}
+
+func sshStatusesExpanded(before, after []sshAccessStatus) bool {
+	type key struct{ src, dst, user string }
+	b := make(map[key]bool, len(before))
+	for _, s := range before {
+		if s.Active {
+			b[key{s.Source, s.Destination, s.User}] = true
+		}
+	}
+	for _, s := range after {
+		if s.Active && !b[key{s.Source, s.Destination, s.User}] {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalizeDynamicRulePrivilege enforces Privileged=true on any rule that
+// triggers Tailgate's privileged criteria so the ledger flag is always explicit.
+func (w *workflow) canonicalizeDynamicRulePrivilege(p *dynamicPolicy) {
+	effective := w.effectiveBaselinePlan()
+	dynGroups := make(map[string]dynamicGroup, len(p.DynamicGroups))
+	for _, g := range p.DynamicGroups {
+		dynGroups[g.Name] = g
+	}
+	for i := range p.Rules {
+		var dstIDs []string
+		if p.Rules[i].Destination.Kind == "dynamic_group" {
+			if dg, ok := dynGroups[p.Rules[i].Destination.Name]; ok {
+				dstIDs, _ = w.resolveDynamicGroupDevices(dg, effective, w.state.Receipts)
+			}
+		}
+		if dynamicRulePrivilegedReason(p.Rules[i], *p, dstIDs, w.state.Receipts, w.state.Services) != "" {
+			p.Rules[i].Privileged = true
+		}
+	}
+}
+
+func (w *workflow) validateDynamicPolicyContext(p dynamicPolicy, nodes []approvalNode, privilegedOnly bool) error {
 	if err := p.validateStructure(); err != nil {
 		return err
 	}
@@ -1011,35 +1243,106 @@ func (w *workflow) validateDynamicPolicyContext(p dynamicPolicy, nodes []approva
 			}
 		}
 	}
-	if !allowPrivileged {
-		effective := w.effectiveBaselinePlan()
-		dynGroups := make(map[string]dynamicGroup, len(p.DynamicGroups))
-		for _, g := range p.DynamicGroups {
-			dynGroups[g.Name] = g
-		}
-		for _, rule := range p.Rules {
-			var dstIDs []string
-			if rule.Destination.Kind == "dynamic_group" {
-				if dg, ok := dynGroups[rule.Destination.Name]; ok {
+	current := normalizeDynamicPolicy(w.activeDynamicPolicy())
+	effective := w.effectiveBaselinePlan()
+	dynGroups := make(map[string]dynamicGroup, len(p.DynamicGroups))
+	for _, g := range p.DynamicGroups {
+		dynGroups[g.Name] = g
+	}
+	curRules := make(map[string]dynamicAccessRule, len(current.Rules))
+	for _, r := range current.Rules {
+		curRules[r.ID] = r
+	}
+	nextRules := make(map[string]dynamicAccessRule, len(p.Rules))
+	for _, r := range p.Rules {
+		nextRules[r.ID] = r
+	}
+
+	isRulePriv := func(r dynamicAccessRule, pol dynamicPolicy) (bool, string) {
+		var dstIDs []string
+		if r.Destination.Kind == "dynamic_group" {
+			for _, dg := range pol.DynamicGroups {
+				if dg.Name == r.Destination.Name {
 					dstIDs, _ = w.resolveDynamicGroupDevices(dg, effective, w.state.Receipts)
+					break
 				}
 			}
-			if reason := dynamicRulePrivilegedReason(rule, p, dstIDs, w.state.Receipts, w.state.Services); reason != "" {
-				return fmt.Errorf("dynamic rule %q: %s", rule.ID, reason)
+		}
+		reason := dynamicRulePrivilegedReason(r, pol, dstIDs, w.state.Receipts, w.state.Services)
+		return r.Privileged || r.Kind == "ssh" || reason != "", reason
+	}
+
+	beforeCompiled := w.compileDynamicPolicy(effective, w.state.Receipts, current)
+	afterCompiled := w.compileDynamicPolicy(effective, w.state.Receipts, p)
+	privExpanded := privilegedEdgesExpanded(beforeCompiled.PrivilegedEdges, afterCompiled.PrivilegedEdges) ||
+		sshStatusesExpanded(beforeCompiled.SSHStatuses, afterCompiled.SSHStatuses)
+
+	if !privilegedOnly {
+		for _, rule := range p.Rules {
+			prev, existed := curRules[rule.ID]
+			changed := !existed || digest(prev) != digest(rule)
+			if !changed {
+				continue
+			}
+			// Allow purely disabling an existing privileged rule on the standard lane.
+			if existed && prev.Enabled && !rule.Enabled {
+				prevDisabled := prev
+				prevDisabled.Enabled = false
+				if digest(prevDisabled) == digest(rule) {
+					continue
+				}
+			}
+			if priv, reason := isRulePriv(rule, p); priv {
+				if reason == "" {
+					reason = "requires separate privileged review"
+				}
+				return fmt.Errorf("dynamic rule %q: %s (use separate privileged review)", rule.ID, reason)
 			}
 		}
+		if privExpanded {
+			return errors.New("this change expands privileged dynamic access or SSH and must be reviewed in a separate privileged proposal")
+		}
+		return nil
+	}
+
+	// Privileged lane: reject bundling unrelated non-privileged rule changes.
+	touchedPrivRule := privExpanded
+	for _, rule := range p.Rules {
+		prev, existed := curRules[rule.ID]
+		if existed && digest(prev) == digest(rule) {
+			continue
+		}
+		priv, _ := isRulePriv(rule, p)
+		if !priv {
+			return fmt.Errorf("non-privileged dynamic rule %q cannot be bundled in a privileged proposal", rule.ID)
+		}
+		touchedPrivRule = true
+	}
+	for id, prev := range curRules {
+		if _, stillThere := nextRules[id]; !stillThere {
+			priv, _ := isRulePriv(prev, current)
+			if !priv {
+				return fmt.Errorf("removing non-privileged dynamic rule %q cannot be bundled in a privileged proposal", id)
+			}
+			touchedPrivRule = true
+		}
+	}
+	if !touchedPrivRule {
+		return errors.New("privileged dynamic proposal must modify a privileged rule or privileged access scope")
 	}
 	return nil
 }
 
 type dynamicProposalResult struct {
-	ProposalID   string            `json:"proposal_id"`
-	DynamicDiff  dynamicPolicyDiff `json:"dynamic_diff"`
-	AddedEdges   []planEdge        `json:"added_edges"`
-	RemovedEdges []planEdge        `json:"removed_edges"`
+	ProposalID     string            `json:"proposal_id"`
+	DynamicDiff    dynamicPolicyDiff `json:"dynamic_diff"`
+	AddedEdges     []planEdge        `json:"added_edges"`
+	RemovedEdges   []planEdge        `json:"removed_edges"`
+	ProjectedSSH   []sshAccessStatus `json:"projected_ssh,omitempty"`
+	PrivilegedOnly bool              `json:"privileged_only,omitempty"`
 }
 
-func (a *app) proposeDynamicPolicy(ctx context.Context, rawPolicy *dynamicPolicy, revision uint64, inventory, comment, who string) (dynamicProposalResult, error) {
+func (a *app) proposeDynamicPolicy(ctx context.Context, rawPolicy *dynamicPolicy, privilegedOnly bool, revision uint64, inventory, comment, who string) (dynamicProposalResult, error) {
 	if rawPolicy == nil {
 		return dynamicProposalResult{}, errors.New("dynamic_policy is required")
 	}
@@ -1082,7 +1385,10 @@ func (a *app) proposeDynamicPolicy(ctx context.Context, rawPolicy *dynamicPolicy
 	}
 
 	normalized := normalizeDynamicPolicy(*rawPolicy)
-	if err = w.validateDynamicPolicyContext(normalized, nodes, false); err != nil {
+	if privilegedOnly {
+		w.canonicalizeDynamicRulePrivilege(&normalized)
+	}
+	if err = w.validateDynamicPolicyContext(normalized, nodes, privilegedOnly); err != nil {
 		return dynamicProposalResult{}, err
 	}
 	current := normalizeDynamicPolicy(w.activeDynamicPolicy())
@@ -1095,6 +1401,7 @@ func (a *app) proposeDynamicPolicy(ctx context.Context, rawPolicy *dynamicPolicy
 	afterCompiled := w.compileDynamicPolicy(effective, w.state.Receipts, normalized)
 	addedEdges, removedEdges := diffAllEdges(w.state.Plan, beforeCompiled.Edges, w.state.Plan, afterCompiled.Edges)
 	dynDiff := diffDynamicPolicies(current, normalized)
+	projectedSSH := mergeSSHStatuses(w.sshAccessProjected(w.state.Plan, nodes), afterCompiled.SSHStatuses)
 
 	candidate, err := cloneWorkflowState(w.state)
 	if err != nil {
@@ -1114,22 +1421,31 @@ func (a *app) proposeDynamicPolicy(ctx context.Context, rawPolicy *dynamicPolicy
 	}
 	comment = strings.TrimSpace(comment)
 	if comment == "" {
-		comment = "Update dynamic groups and access rules"
+		if privilegedOnly {
+			comment = "Update privileged dynamic rules / SSH access"
+		} else {
+			comment = "Update dynamic groups and access rules"
+		}
 	}
 	id := randomToken()
 	polCopy := cloneDynamicPolicy(normalized)
 	candidate.Proposals = append(candidate.Proposals, accessProposal{
-		ID:            id,
-		Revision:      candidate.Revision,
-		Inventory:     inventory,
-		Plan:          copyPlan(w.state.Plan),
-		DynamicPolicy: &polCopy,
-		Comment:       comment,
-		Status:        "pending",
-		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
-		Actor:         who,
+		ID:             id,
+		Revision:       candidate.Revision,
+		Inventory:      inventory,
+		Plan:           copyPlan(w.state.Plan),
+		DynamicPolicy:  &polCopy,
+		PrivilegedOnly: privilegedOnly,
+		Comment:        comment,
+		Status:         "pending",
+		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
+		Actor:          who,
 	})
-	recordWorkflowAudit(&candidate, who, "dynamic policy proposed", id)
+	action := "dynamic policy proposed"
+	if privilegedOnly {
+		action = "privileged dynamic policy proposed"
+	}
+	recordWorkflowAudit(&candidate, who, action, id)
 	if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
 		return dynamicProposalResult{}, errors.New("dynamic policy proposal exceeds approval ledger capacity")
 	}
@@ -1138,10 +1454,12 @@ func (a *app) proposeDynamicPolicy(ctx context.Context, rawPolicy *dynamicPolicy
 	}
 	w.state = candidate
 	return dynamicProposalResult{
-		ProposalID:   id,
-		DynamicDiff:  dynDiff,
-		AddedEdges:   addedEdges,
-		RemovedEdges: removedEdges,
+		ProposalID:     id,
+		DynamicDiff:    dynDiff,
+		AddedEdges:     addedEdges,
+		RemovedEdges:   removedEdges,
+		ProjectedSSH:   projectedSSH,
+		PrivilegedOnly: privilegedOnly,
 	}, nil
 }
 

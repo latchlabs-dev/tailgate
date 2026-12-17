@@ -445,12 +445,13 @@ func (w *workflow) simulateTaxonomyChanges(changes []taxonomyChange, basePlan ac
 }
 
 type taxonomyProposalResult struct {
-	ProposalID      string              `json:"proposal_id"`
-	TaxonomyDiffs   []taxonomyDiffEntry `json:"taxonomy_diffs"`
-	AddedEdges      []planEdge          `json:"added_edges"`
-	RemovedEdges    []planEdge          `json:"removed_edges"`
-	ProjectedSSH    []sshAccessStatus   `json:"projected_ssh"`
-	PrivilegedOnly  bool                `json:"privileged_only,omitempty"`
+	ProposalID       string              `json:"proposal_id"`
+	TaxonomyDiffs    []taxonomyDiffEntry `json:"taxonomy_diffs"`
+	AddedEdges       []planEdge          `json:"added_edges"`
+	RemovedEdges     []planEdge          `json:"removed_edges"`
+	ProjectedSSH     []sshAccessStatus   `json:"projected_ssh"`
+	PrivilegedOnly   bool                `json:"privileged_only,omitempty"`
+	PrivilegedImpact bool                `json:"privileged_impact,omitempty"`
 }
 
 func (a *app) proposeTaxonomyChanges(ctx context.Context, rawChanges []taxonomyChange, privilegedOnly bool, revision uint64, inventory, comment, who string) (taxonomyProposalResult, error) {
@@ -596,25 +597,33 @@ func (a *app) proposeTaxonomyChanges(ctx context.Context, rawChanges []taxonomyC
 		afterEffective = withoutDevice(afterEffective, qid)
 	}
 	afterDyn := sim.compileDynamicPolicy(afterEffective, nextReceipts, dynPol)
+	privImpact := privilegedEdgesExpanded(beforeDyn.PrivilegedEdges, afterDyn.PrivilegedEdges) ||
+		sshStatusesExpanded(beforeDyn.SSHStatuses, afterDyn.SSHStatuses)
+	if privImpact && !privilegedOnly && len(resolved) > 1 {
+		return taxonomyProposalResult{}, errors.New("classification changes that expand privileged dynamic access or SSH must be reviewed one device at a time")
+	}
 	addedEdges, removedEdges := diffAllEdges(w.state.Plan, beforeDyn.Edges, nextPlan, afterDyn.Edges)
-	projectedSSH := sim.sshAccessProjected(nextPlan, nodes)
+	projectedSSH := mergeSSHStatuses(sim.sshAccessProjected(nextPlan, nodes), afterDyn.SSHStatuses)
 	taxDiffs := w.taxonomyProposalDiffs(resolved)
 
 	candidate.Proposals = append(candidate.Proposals, accessProposal{
-		ID:              id,
-		Revision:        candidate.Revision,
-		Inventory:       inventory,
-		Plan:            nextPlan,
-		TaxonomyChanges: resolved,
-		PrivilegedOnly:  privilegedOnly,
-		Comment:         comment,
-		Status:          "pending",
-		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
-		Actor:           who,
+		ID:               id,
+		Revision:         candidate.Revision,
+		Inventory:        inventory,
+		Plan:             nextPlan,
+		TaxonomyChanges:  resolved,
+		PrivilegedOnly:   privilegedOnly,
+		PrivilegedImpact: privImpact,
+		Comment:          comment,
+		Status:           "pending",
+		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
+		Actor:            who,
 	})
 	action := "taxonomy proposed"
 	if privilegedOnly {
 		action = "privileged access proposed"
+	} else if privImpact {
+		action = "privileged taxonomy proposed"
 	}
 	recordWorkflowAudit(&candidate, who, action, id)
 	if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
@@ -625,11 +634,12 @@ func (a *app) proposeTaxonomyChanges(ctx context.Context, rawChanges []taxonomyC
 	}
 	w.state = candidate
 	return taxonomyProposalResult{
-		ProposalID:     id,
-		TaxonomyDiffs:  taxDiffs,
-		AddedEdges:     addedEdges,
-		RemovedEdges:   removedEdges,
-		ProjectedSSH:   projectedSSH,
-		PrivilegedOnly: privilegedOnly,
+		ProposalID:       id,
+		TaxonomyDiffs:    taxDiffs,
+		AddedEdges:       addedEdges,
+		RemovedEdges:     removedEdges,
+		ProjectedSSH:     projectedSSH,
+		PrivilegedOnly:   privilegedOnly,
+		PrivilegedImpact: privImpact,
 	}, nil
 }

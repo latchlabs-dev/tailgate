@@ -118,7 +118,7 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 		return nil, err
 	}
 	if request.DynamicPolicy != nil {
-		if len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly || request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
+		if len(request.TaxonomyChanges) > 0 || request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
 			return nil, errors.New("dynamic policy changes must be reviewed separately")
 		}
 		w.mu.RLock()
@@ -131,7 +131,10 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 			return nil, errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 		}
 		normalized := normalizeDynamicPolicy(*request.DynamicPolicy)
-		if err = w.validateDynamicPolicyContext(normalized, nodes, false); err != nil {
+		if request.PrivilegedOnly {
+			w.canonicalizeDynamicRulePrivilege(&normalized)
+		}
+		if err = w.validateDynamicPolicyContext(normalized, nodes, request.PrivilegedOnly); err != nil {
 			w.mu.RUnlock()
 			return nil, err
 		}
@@ -146,24 +149,27 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 		beforeDyn := w.compileDynamicPolicy(effective, w.state.Receipts, current)
 		afterDyn := w.compileDynamicPolicy(effective, w.state.Receipts, normalized)
 		addedEdges, removedEdges := diffAllEdges(w.state.Plan, beforeDyn.Edges, w.state.Plan, afterDyn.Edges)
+		projectedSSH := mergeSSHStatuses(w.sshAccessProjected(w.state.Plan, nodes), afterDyn.SSHStatuses)
 		dynDiff := diffDynamicPolicies(current, normalized)
 		w.mu.RUnlock()
 		inventory := inventoryDigest(nodes)
 		if !apply {
 			return map[string]any{
-				"revision":      revision,
-				"inventory":     inventory,
-				"dynamic_diff":  dynDiff,
-				"added_edges":   addedEdges,
-				"removed_edges": removedEdges,
-				"blocked":       blocked,
-				"apply":         false,
+				"revision":        revision,
+				"inventory":       inventory,
+				"dynamic_diff":    dynDiff,
+				"added_edges":     addedEdges,
+				"removed_edges":   removedEdges,
+				"projected_ssh":   projectedSSH,
+				"privileged_only": request.PrivilegedOnly,
+				"blocked":         blocked,
+				"apply":           false,
 			}, nil
 		}
 		if request.Revision != revision || request.Inventory != inventory {
 			return nil, errors.New("operator request inventory or revision changed; review again")
 		}
-		res, err := a.proposeDynamicPolicy(ctx, &normalized, request.Revision, request.Inventory, request.Comment, request.Actor)
+		res, err := a.proposeDynamicPolicy(ctx, &normalized, request.PrivilegedOnly, request.Revision, request.Inventory, request.Comment, request.Actor)
 		if err != nil {
 			return nil, err
 		}
@@ -175,11 +181,12 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 		finalPolicy := cloneDynamicPolicy(w.activeDynamicPolicy())
 		w.mu.RUnlock()
 		return map[string]any{
-			"revision":       finalRevision,
-			"proposal":       res.ProposalID,
-			"status":         "approved",
-			"dynamic_diff":   res.DynamicDiff,
-			"dynamic_policy": finalPolicy,
+			"revision":        finalRevision,
+			"proposal":        res.ProposalID,
+			"status":          "approved",
+			"privileged_only": request.PrivilegedOnly,
+			"dynamic_diff":    res.DynamicDiff,
+			"dynamic_policy":  finalPolicy,
 		}, nil
 	}
 	if len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly {

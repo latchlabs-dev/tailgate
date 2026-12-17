@@ -100,16 +100,34 @@ func TestDynamicPolicyValidationAndSSHIsolation(t *testing.T) {
 			},
 		},
 		{
-			name: "ssh kind blocked in phase 2",
+			name: "ssh kind rejects root user",
 			pol: dynamicPolicy{
 				DynamicGroups: []dynamicGroup{{Name: "servers", Match: dynamicGroupMatch{AssetTypes: []string{"server"}}}},
 				Rules: []dynamicAccessRule{{
-					ID:          "ssh-rule",
+					ID:          "ssh-root",
 					Kind:        "ssh",
-					Name:        "SSH rule",
+					Name:        "SSH root",
 					Source:      dynamicSelector{Kind: "dynamic_group", Name: "servers"},
 					Destination: dynamicSelector{Kind: "dynamic_group", Name: "servers"},
+					SSHUsers:    []string{"root"},
+					Privileged:  true,
+					Enabled:     true,
+				}},
+			},
+		},
+		{
+			name: "ssh kind rejects extra ports",
+			pol: dynamicPolicy{
+				DynamicGroups: []dynamicGroup{{Name: "servers", Match: dynamicGroupMatch{AssetTypes: []string{"server"}}}},
+				Rules: []dynamicAccessRule{{
+					ID:          "ssh-extra-ports",
+					Kind:        "ssh",
+					Name:        "SSH extra ports",
+					Source:      dynamicSelector{Kind: "dynamic_group", Name: "servers"},
+					Destination: dynamicSelector{Kind: "dynamic_group", Name: "servers"},
+					Ports:       []string{"tcp:443"},
 					SSHUsers:    []string{"devops"},
+					Privileged:  true,
 					Enabled:     true,
 				}},
 			},
@@ -162,6 +180,23 @@ func TestDynamicPolicyValidationAndSSHIsolation(t *testing.T) {
 					Source:      dynamicSelector{Kind: "identity_group", Name: "devs"},
 					Destination: dynamicSelector{Kind: "dynamic_group", Name: "dbs"},
 					Ports:       []string{"tcp:5432"},
+					Enabled:     true,
+				}},
+			},
+		},
+		{
+			name: "explicit ssh rule on standard lane",
+			pol: dynamicPolicy{
+				IdentityGroups: []identityGroup{{Name: "devs", UserIDs: []string{aliceID}}},
+				DynamicGroups:  []dynamicGroup{{Name: "germany-servers", Match: dynamicGroupMatch{AssetTypes: []string{"server"}, Countries: []string{"germany"}}}},
+				Rules: []dynamicAccessRule{{
+					ID:          "devops-ssh",
+					Kind:        "ssh",
+					Name:        "DevOps SSH",
+					Source:      dynamicSelector{Kind: "identity_group", Name: "devs"},
+					Destination: dynamicSelector{Kind: "dynamic_group", Name: "germany-servers"},
+					SSHUsers:    []string{"devops"},
+					Privileged:  true,
 					Enabled:     true,
 				}},
 			},
@@ -528,5 +563,320 @@ func TestOperatorDynamicPolicyPreviewAndApply(t *testing.T) {
 	defer reloaded.store.close()
 	if len(reloaded.state.DynamicRules) != 1 || reloaded.state.DynamicRules[0].ID != "devs-web" || !strings.EqualFold(reloaded.state.PortProfiles[0].Name, "web") {
 		t.Fatalf("reloaded ledger missing dynamic policy: %+v", reloaded.state)
+	}
+}
+
+func TestPrivilegedDynamicSSHRequiresExplicitDeviceOptInAndSeparation(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	addApprovedCompanyMember(t, f, "subject-1", "alice@example.com")
+	addApprovedCompanyMember(t, f, "subject-2", "bob@example.com")
+
+	// Add Alice second personal laptop (#3), Bob personal laptop (#5), and second Germany server (#6).
+	addFixtureNode(f, "3", "alice-new-laptop", "key-alice-3", "subject-1", "alice@example.com")
+	addFixtureNode(f, "5", "bob-laptop", "key-bob-5", "subject-2", "bob@example.com")
+	addFixtureNode(f, "6", "de-server-2", "key-srv-6", "subject-1", "alice@example.com")
+
+	plan := copyPlan(f.a.workflow.state.Plan)
+	plan.Devices = append(plan.Devices, "3", "5", "6")
+	plan.Teams = []accessTeam{}
+	plan.Grants = []accessGrant{}
+	pid := f.propose(t, plan)
+	if r := f.request("approve", map[string]string{"id": pid}); r.Code != 200 {
+		t.Fatalf("approve extra devices failed: %s", r.Body.String())
+	}
+
+	// Classify devices: 1, 3 (Alice personal), 5 (Bob personal), 2 (Germany server), 6 (unclassified server initially).
+	v := wfSnapshot(t, f)
+	tr := f.request("taxonomy-propose", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"taxonomy_changes": []taxonomyChange{
+			{DeviceID: "1", Taxonomy: &deviceTaxonomy{AssetType: "personal-device", AssetRole: "laptop", Hosting: "mobile", Country: "unknown"}},
+			{DeviceID: "3", Taxonomy: &deviceTaxonomy{AssetType: "personal-device", AssetRole: "laptop", Hosting: "mobile", Country: "unknown"}},
+			{DeviceID: "5", Taxonomy: &deviceTaxonomy{AssetType: "personal-device", AssetRole: "laptop", Hosting: "mobile", Country: "unknown"}},
+			{DeviceID: "2", Taxonomy: &deviceTaxonomy{AssetType: "server", AssetRole: "application", Hosting: "hetzner", Country: "germany"}},
+			{DeviceID: "6", Taxonomy: &deviceTaxonomy{AssetType: "server", AssetRole: "application", Hosting: "hetzner", Country: "unknown"}},
+		},
+	})
+	var taxRes taxonomyProposalResult
+	_ = json.Unmarshal(tr.Body.Bytes(), &taxRes)
+	if ar := f.request("approve", map[string]string{"id": taxRes.ProposalID}); ar.Code != 200 {
+		t.Fatalf("approve taxonomy failed: %s", ar.Body.String())
+	}
+
+	// Grant explicit PrivilegedApproved ONLY to Alice's device #1 and Bob's device #5 (NOT Alice's new laptop #3).
+	v = wfSnapshot(t, f)
+	pr := f.request("privileged-propose", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"taxonomy_changes": []taxonomyChange{
+			{DeviceID: "1", PrivilegedApproved: boolPtr(true)},
+			{DeviceID: "5", PrivilegedApproved: boolPtr(true)},
+		},
+		"comment": "Authorize existing laptops for privileged access",
+	})
+	if pr.Code != 200 {
+		t.Fatalf("privileged-propose failed: %d %s", pr.Code, pr.Body.String())
+	}
+	var privRes taxonomyProposalResult
+	_ = json.Unmarshal(pr.Body.Bytes(), &privRes)
+	if ar := f.request("approve", map[string]string{"id": privRes.ProposalID}); ar.Code != 200 {
+		t.Fatalf("approve privileged opt-in failed: %s", ar.Body.String())
+	}
+
+	aliceID := permissionIdentity("accounts.google.com/subject-1")
+	bobID := permissionIdentity("accounts.google.com/subject-2")
+
+	// 1. Seed identity group + dynamic group via standard dynamic-propose.
+	v = wfSnapshot(t, f)
+	basePol := dynamicPolicy{
+		IdentityGroups: []identityGroup{{Name: "devops", UserIDs: []string{aliceID}}},
+		DynamicGroups:  []dynamicGroup{{Name: "germany-servers", Match: dynamicGroupMatch{AssetTypes: []string{"server"}, Countries: []string{"germany"}}}},
+	}
+	dr := f.request("dynamic-propose", map[string]any{
+		"revision":       v.Revision,
+		"inventory":      v.Inventory,
+		"dynamic_policy": basePol,
+	})
+	if dr.Code != 200 {
+		t.Fatalf("seed dynamic groups failed: %d %s", dr.Code, dr.Body.String())
+	}
+	var dynRes dynamicProposalResult
+	_ = json.Unmarshal(dr.Body.Bytes(), &dynRes)
+	if ar := f.request("approve", map[string]string{"id": dynRes.ProposalID}); ar.Code != 200 {
+		t.Fatalf("approve base groups failed: %s", ar.Body.String())
+	}
+
+	// 2. Bundling a non-privileged rule inside privileged-dynamic-propose must be rejected.
+	v = wfSnapshot(t, f)
+	bundled := cloneDynamicPolicy(basePol)
+	bundled.Rules = []dynamicAccessRule{
+		{
+			ID:          "devops-ssh",
+			Kind:        "ssh",
+			Name:        "DevOps SSH",
+			Source:      dynamicSelector{Kind: "identity_group", Name: "devops"},
+			Destination: dynamicSelector{Kind: "dynamic_group", Name: "germany-servers"},
+			SSHUsers:    []string{"devops"},
+			Privileged:  true,
+			Enabled:     true,
+		},
+		{
+			ID:          "ordinary-http",
+			Kind:        "app",
+			Name:        "Ordinary HTTPS",
+			Source:      dynamicSelector{Kind: "identity_group", Name: "devops"},
+			Destination: dynamicSelector{Kind: "dynamic_group", Name: "germany-servers"},
+			Ports:       []string{"tcp:443"},
+			Enabled:     true,
+		},
+	}
+	if r := f.request("privileged-dynamic-propose", map[string]any{
+		"revision":       v.Revision,
+		"inventory":      v.Inventory,
+		"dynamic_policy": bundled,
+	}); r.Code != 409 {
+		t.Fatalf("expected 409 rejecting bundled non-privileged rule, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// 3. Submit explicit SSH rule via separate privileged-dynamic-propose.
+	sshPol := cloneDynamicPolicy(basePol)
+	sshPol.Rules = []dynamicAccessRule{{
+		ID:          "devops-ssh",
+		Kind:        "ssh",
+		Name:        "DevOps SSH to Germany servers",
+		Source:      dynamicSelector{Kind: "identity_group", Name: "devops"},
+		Destination: dynamicSelector{Kind: "dynamic_group", Name: "germany-servers"},
+		SSHUsers:    []string{"devops"},
+		Privileged:  true,
+		Enabled:     true,
+	}}
+	pdr := f.request("privileged-dynamic-propose", map[string]any{
+		"revision":       v.Revision,
+		"inventory":      v.Inventory,
+		"dynamic_policy": sshPol,
+		"comment":        "Enable DevOps SSH to Germany servers",
+	})
+	if pdr.Code != 200 {
+		t.Fatalf("privileged-dynamic-propose SSH failed: %d %s", pdr.Code, pdr.Body.String())
+	}
+	var sshProp dynamicProposalResult
+	_ = json.Unmarshal(pdr.Body.Bytes(), &sshProp)
+	if !sshProp.PrivilegedOnly || len(sshProp.AddedEdges) != 1 || sshProp.AddedEdges[0] != (planEdge{Source: "1", Destination: "2", Port: "tcp:22"}) {
+		t.Fatalf("expected only privileged device #1 -> #2 tcp:22 edge, got %+v", sshProp)
+	}
+	if len(sshProp.ProjectedSSH) != 1 || sshProp.ProjectedSSH[0].Source != "1" || sshProp.ProjectedSSH[0].Destination != "2" || sshProp.ProjectedSSH[0].User != "devops" {
+		t.Fatalf("expected projected SSH for device #1 -> #2 only, got %+v", sshProp.ProjectedSSH)
+	}
+	if ar := f.request("approve", map[string]string{"id": sshProp.ProposalID}); ar.Code != 200 {
+		t.Fatalf("approve SSH dynamic rule failed: %s", ar.Body.String())
+	}
+
+	// Verify live policy: device #1 has tcp:22 + SSH, unprivileged laptop #3 has NEITHER!
+	tag1 := f.a.workflow.state.Receipts["1"].Tag
+	tag2 := f.a.workflow.state.Receipts["2"].Tag
+	tag3 := f.a.workflow.state.Receipts["3"].Tag
+	if !policyHasTagGrant(t, f.policy, tag1, tag2, "tcp:22") || !policyHasSSH(t, f.policy, tag1, tag2, "devops") {
+		t.Fatalf("expected tcp:22 and SSH for privileged device #1 -> #2: %s", f.policy)
+	}
+	if policyHasTagGrant(t, f.policy, tag3, tag2, "tcp:22") || policyHasSSH(t, f.policy, tag3, tag2, "devops") {
+		t.Fatalf("unprivileged new laptop #3 leaked into SSH policy: %s", f.policy)
+	}
+
+	// Verify workflowView reports BlockedUnprivilegedSrc=1 and active dynamic SSH status.
+	v = wfSnapshot(t, f)
+	if len(v.DynamicRuleMatches) != 1 || v.DynamicRuleMatches[0].SourceDevices != 1 || v.DynamicRuleMatches[0].BlockedUnprivilegedSrc != 1 || v.DynamicRuleMatches[0].CompiledSSH != 1 {
+		t.Fatalf("unexpected DynamicRuleMatches: %+v", v.DynamicRuleMatches)
+	}
+	if len(v.SSHAccess) != 1 || v.SSHAccess[0].Source != "1" || !v.SSHAccess[0].Active {
+		t.Fatalf("expected dynamic SSH in workflowView.SSHAccess, got %+v", v.SSHAccess)
+	}
+
+	// 4. Attempting to add Bob (who has privileged device #5) to devops via STANDARD dynamic-propose must be rejected!
+	expandPol := cloneDynamicPolicy(sshPol)
+	expandPol.IdentityGroups[0].UserIDs = []string{aliceID, bobID}
+	if r := f.request("dynamic-propose", map[string]any{
+		"revision":       v.Revision,
+		"inventory":      v.Inventory,
+		"dynamic_policy": expandPol,
+	}); r.Code != 409 {
+		t.Fatalf("expected 409 rejecting sneaky privileged SSH expansion on standard lane, got %d: %s", r.Code, r.Body.String())
+	}
+
+	// 5. Explicitly granting PrivilegedApproved to Alice's new laptop #3 previews new SSH edge & activates SSH on approve.
+	pr3 := f.request("privileged-propose", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"taxonomy_changes": []taxonomyChange{
+			{DeviceID: "3", PrivilegedApproved: boolPtr(true)},
+		},
+		"comment": "Authorize Alice new laptop #3",
+	})
+	if pr3.Code != 200 {
+		t.Fatalf("privileged-propose device 3 failed: %d %s", pr3.Code, pr3.Body.String())
+	}
+	var privRes3 taxonomyProposalResult
+	_ = json.Unmarshal(pr3.Body.Bytes(), &privRes3)
+	if len(privRes3.AddedEdges) != 1 || privRes3.AddedEdges[0].Source != "3" || privRes3.AddedEdges[0].Port != "tcp:22" {
+		t.Fatalf("expected device #3 tcp:22 edge in preview, got %+v", privRes3.AddedEdges)
+	}
+	if ar := f.request("approve", map[string]string{"id": privRes3.ProposalID}); ar.Code != 200 {
+		t.Fatalf("approve device 3 privileged failed: %s", ar.Body.String())
+	}
+	if !policyHasTagGrant(t, f.policy, tag3, tag2, "tcp:22") || !policyHasSSH(t, f.policy, tag3, tag2, "devops") {
+		t.Fatalf("expected tcp:22 and SSH for device #3 after explicit privileged approval: %s", f.policy)
+	}
+
+	// 6. Reclassifying server #6 into Germany flags PrivilegedImpact=true and activates SSH to #6 after approval.
+	v = wfSnapshot(t, f)
+	tr6 := f.request("taxonomy-propose", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"taxonomy_changes": []taxonomyChange{
+			{DeviceID: "6", Taxonomy: &deviceTaxonomy{AssetType: "server", AssetRole: "application", Hosting: "hetzner", Country: "germany"}},
+		},
+	})
+	if tr6.Code != 200 {
+		t.Fatalf("reclassify server 6 failed: %d %s", tr6.Code, tr6.Body.String())
+	}
+	var taxRes6 taxonomyProposalResult
+	_ = json.Unmarshal(tr6.Body.Bytes(), &taxRes6)
+	if !taxRes6.PrivilegedImpact || len(taxRes6.AddedEdges) != 2 {
+		t.Fatalf("expected PrivilegedImpact=true and 2 added tcp:22 edges (1->6, 3->6), got %+v", taxRes6)
+	}
+	if ar := f.request("approve", map[string]string{"id": taxRes6.ProposalID}); ar.Code != 200 {
+		t.Fatalf("approve server 6 reclassification failed: %s", ar.Body.String())
+	}
+	tag6 := f.a.workflow.state.Receipts["6"].Tag
+	if !policyHasSSH(t, f.policy, tag1, tag6, "devops") || !policyHasSSH(t, f.policy, tag3, tag6, "devops") {
+		t.Fatalf("expected SSH activated to newly classified Germany server #6: %s", f.policy)
+	}
+}
+
+func TestPrivilegedDynamicOperatorAndAllNonSSHGroupRule(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	addApprovedCompanyMember(t, f, "subject-1", "alice@example.com")
+	aliceID := permissionIdentity("accounts.google.com/subject-1")
+
+	// Classify 1 as personal, 2 as server, grant PrivilegedApproved on 1.
+	v := wfSnapshot(t, f)
+	tr := f.request("taxonomy-propose", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"taxonomy_changes": []taxonomyChange{
+			{DeviceID: "1", Taxonomy: &deviceTaxonomy{AssetType: "personal-device", AssetRole: "laptop", Hosting: "mobile", Country: "unknown"}},
+			{DeviceID: "2", Taxonomy: &deviceTaxonomy{AssetType: "server", AssetRole: "database", Hosting: "hetzner", Country: "germany"}},
+		},
+	})
+	var taxRes taxonomyProposalResult
+	_ = json.Unmarshal(tr.Body.Bytes(), &taxRes)
+	_ = f.request("approve", map[string]string{"id": taxRes.ProposalID})
+
+	v = wfSnapshot(t, f)
+	pr := f.request("privileged-propose", map[string]any{
+		"revision":         v.Revision,
+		"inventory":        v.Inventory,
+		"taxonomy_changes": []taxonomyChange{{DeviceID: "1", PrivilegedApproved: boolPtr(true)}},
+	})
+	var privRes taxonomyProposalResult
+	_ = json.Unmarshal(pr.Body.Bytes(), &privRes)
+	_ = f.request("approve", map[string]string{"id": privRes.ProposalID})
+
+	// Operator request creates a privileged all-non-ssh group rule + OpenSSH-only (empty SSHUsers) rule.
+	pol := dynamicPolicy{
+		IdentityGroups: []identityGroup{{Name: "devops", UserIDs: []string{aliceID}}},
+		DynamicGroups:  []dynamicGroup{{Name: "all-databases", Match: dynamicGroupMatch{AssetRoles: []string{"database"}}}},
+		Rules: []dynamicAccessRule{
+			{
+				ID:           "db-all-non-ssh",
+				Kind:         "app",
+				Name:         "DevOps broad DB app ports",
+				Source:       dynamicSelector{Kind: "identity_group", Name: "devops"},
+				Destination:  dynamicSelector{Kind: "dynamic_group", Name: "all-databases"},
+				PortProfiles: []string{"all-non-ssh"},
+				Privileged:   true,
+				Enabled:      true,
+			},
+			{
+				ID:          "db-openssh",
+				Kind:        "ssh",
+				Name:        "DevOps OpenSSH TCP 22 only",
+				Source:      dynamicSelector{Kind: "identity_group", Name: "devops"},
+				Destination: dynamicSelector{Kind: "dynamic_group", Name: "all-databases"},
+				Privileged:  true,
+				Enabled:     true,
+			},
+		},
+	}
+	req := operatorRequest{
+		Actor:          "operator:sec-admin",
+		Comment:        "Apply privileged DB dynamic rules",
+		DynamicPolicy:  &pol,
+		PrivilegedOnly: true,
+	}
+	preview, err := f.a.executeOperatorRequest(context.Background(), req, false)
+	if err != nil {
+		t.Fatalf("operator privileged dynamic preview failed: %v", err)
+	}
+	req.Revision = preview["revision"].(uint64)
+	req.Inventory = preview["inventory"].(string)
+	if _, err := f.a.executeOperatorRequest(context.Background(), req, true); err != nil {
+		t.Fatalf("operator privileged dynamic apply failed: %v", err)
+	}
+
+	var compiled compiledPolicy
+	_ = json.Unmarshal([]byte(f.policy), &compiled)
+	if len(compiled.SSH) != 0 {
+		t.Fatalf("expected 0 Tailscale SSH stanzas when SSHUsers is empty (OpenSSH TCP 22 only), got %+v", compiled.SSH)
+	}
+	tag1 := f.a.workflow.state.Receipts["1"].Tag
+	tag2 := f.a.workflow.state.Receipts["2"].Tag
+	if !policyHasTagGrant(t, f.policy, tag1, tag2, "tcp:22") {
+		t.Fatalf("expected explicit tcp:22 OpenSSH grant: %s", f.policy)
+	}
+	if !policyHasTagGrant(t, f.policy, tag1, tag2, "tcp:23-65535") {
+		t.Fatalf("expected all-non-ssh grant on db-all-non-ssh: %s", f.policy)
 	}
 }

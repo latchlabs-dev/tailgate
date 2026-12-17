@@ -634,8 +634,8 @@ func (w *workflow) compileAccessWithDynamicAndServices(plan accessPlan, devicePi
 	if dynOverride != nil {
 		dynPol = *dynOverride
 	}
-	dynGrants := w.compileDynamicPolicy(plan, w.state.Receipts, dynPol).Grants
-	if len(pins) == 0 && len(w.state.InventoryGrants) == 0 && len(dynGrants) == 0 {
+	dynCompiled := w.compileDynamicPolicy(plan, w.state.Receipts, dynPol)
+	if len(pins) == 0 && len(w.state.InventoryGrants) == 0 && len(dynCompiled.Grants) == 0 && len(dynCompiled.SSH) == 0 {
 		return raw, nil
 	}
 	var policy compiledPolicy
@@ -643,7 +643,7 @@ func (w *workflow) compileAccessWithDynamicAndServices(plan accessPlan, devicePi
 		return "", err
 	}
 	policy.Grants = append(policy.Grants, w.activeInventoryGrants(plan)...)
-	policy.Grants = append(policy.Grants, dynGrants...)
+	policy.Grants = append(policy.Grants, dynCompiled.Grants...)
 	for i, s := range sshAccessStatusFor(plan, w.state.Receipts, pins) {
 		if !s.Active {
 			continue
@@ -651,6 +651,7 @@ func (w *workflow) compileAccessWithDynamicAndServices(plan accessPlan, devicePi
 		pin := pins[i]
 		policy.SSH = append(policy.SSH, compiledSSH{Action: s.Action, CheckPeriod: s.CheckPeriod, Src: []string{w.state.Receipts[pin.Source].Tag}, Dst: []string{w.state.Receipts[pin.Destination].Tag}, Users: []string{pin.User}})
 	}
+	policy.SSH = append(policy.SSH, dynCompiled.SSH...)
 	b, err := json.MarshalIndent(policy, "", "  ")
 	return string(b), err
 }

@@ -6808,3 +6808,103 @@ test("Dynamic groups & rules UI supports group: filter, tab switching, my-device
   h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
   await settle();
 });
+
+test("Privileged dynamic rules & SSH tab surfaces opt-in counts and submits separate privileged proposals", async () => {
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      revision: 30,
+      inventory: "inv-digest-30",
+      users: [{ id: "a".repeat(64), email: "alice@example.com", name: "Alice", status: "approved", device_ids: ["1", "3"] }],
+      devices: [
+        { id: "1", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true, device_class: "personal", privileged_approved: true },
+        { id: "2", name: "de-server-1", email: "", approved: true, eligible: true, device_class: "workload", dynamic_groups: ["germany-servers"] },
+        { id: "3", name: "alice-new", email: "alice@example.com", approved: true, eligible: true, device_class: "personal", privileged_approved: false },
+      ],
+      dynamic_policy: {
+        identity_groups: [{ name: "devops", description: "DevOps", user_ids: ["a".repeat(64)] }],
+        dynamic_groups: [{ name: "germany-servers", match: { asset_types: ["server"], countries: ["germany"] } }],
+        port_profiles: [],
+        rules: [{
+          id: "devops-ssh",
+          kind: "ssh",
+          name: "DevOps SSH to Germany",
+          source: { kind: "identity_group", name: "devops" },
+          destination: { kind: "dynamic_group", name: "germany-servers" },
+          ssh_users: ["devops"],
+          privileged: true,
+          enabled: true,
+        }],
+      },
+      identity_group_members: [{ name: "devops", user_ids: ["a".repeat(64)], device_ids: ["1", "3"] }],
+      dynamic_group_members: [{ name: "germany-servers", device_ids: ["2"], excluded_count: 0 }],
+      dynamic_rule_matches: [{
+        rule_id: "devops-ssh",
+        compiled_grants: 1,
+        compiled_ssh: 1,
+        source_devices: 1,
+        blocked_unprivileged_sources: 1,
+        destination_devices: 1,
+        privileged: true,
+      }],
+      proposals: [{
+        id: "prop-priv-dyn-1",
+        revision: 30,
+        status: "pending",
+        actor: "admin@example.com",
+        created_at: "2026-12-17T12:00:00Z",
+        comment: "Add Japan kiosk SSH",
+        privileged_only: true,
+        dynamic_policy: { identity_groups: [], dynamic_groups: [], port_profiles: [], rules: [] },
+        plan: { device_ids: ["1", "2", "3"], teams: [], grants: [] },
+      }],
+      proposal_dynamic_diffs: { "prop-priv-dyn-1": { added_rules: ["japan-ssh"] } },
+      proposal_diffs: {},
+      proposal_edges: { "prop-priv-dyn-1": { added_edges: [], removed_edges: [] } },
+      proposal_ssh_access: { "prop-priv-dyn-1": [{ source_id: "1", destination_id: "2", user: "devops", action: "accept", active: true }] },
+    },
+    nodes: [
+      { id: "1", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+      { id: "2", givenName: "de-server-1", name: "de-server-1", ipAddresses: ["100.64.0.20"], user: { id: "2", name: "srv", email: "" }, online: true },
+      { id: "3", givenName: "alice-new", name: "alice-new", ipAddresses: ["100.64.0.30"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+    ],
+  };
+
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
+  assert.match(h.element("main").textContent, /Privileged dynamic rules & SSH changes/);
+  assert.match(h.element("main").textContent, /Separate privileged review/);
+
+  const privTab = h.element("main").querySelectorAll("button[role='tab']").find((b) => b.dataset.tab === "privileged");
+  assert.ok(privTab, "expected Privileged & SSH tab");
+  await privTab.dispatch("click");
+  const privText = h.element("main").textContent;
+  assert.match(privText, /Explicit SSH/);
+  assert.match(privText, /SSH tcp:22 · users: devops/);
+  assert.match(privText, /1 awaiting privileged opt-in/);
+
+  const addPrivBtn = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Add privileged / SSH rule");
+  assert.ok(addPrivBtn, "expected Add privileged / SSH rule button");
+  await addPrivBtn.dispatch("click");
+  h.element("modal").querySelector("#priv-rule-id").value = "japan-ssh";
+  h.element("modal").querySelector("#priv-rule-name").value = "Japan SSH";
+  h.element("modal").querySelector("#priv-rule-src").value = "identity_group:devops";
+  h.element("modal").querySelector("#priv-rule-dst").value = "dynamic_group:germany-servers";
+  h.element("modal").querySelector("#priv-rule-ssh-users").value = "ops";
+  const submitPrivBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose privileged rule");
+  await submitPrivBtn.dispatch("click");
+  const req = h.take("/api/workflow/privileged-dynamic-propose");
+  const body = JSON.parse(req.options.body);
+  const added = body.dynamic_policy.rules.find((r) => r.id === "japan-ssh");
+  assert.ok(added, "expected japan-ssh rule in payload");
+  assert.equal(added.kind, "ssh");
+  assert.equal(added.privileged, true);
+  assert.deepEqual(added.ssh_users, ["ops"]);
+  req.reply({ ok: true, proposal_id: "p-ssh-2", privileged_only: true });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await settle();
+});
