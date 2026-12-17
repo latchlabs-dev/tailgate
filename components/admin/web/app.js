@@ -7645,14 +7645,23 @@ function approvals() {
               : "Access change"
           );
           const typePills = [];
-          if (p.rollback_from_revision) typePills.push(el("span", { class: "pill amber" }, `Rollback to revision ${p.rollback_from_revision}`));
-          if (isPrivProposal) typePills.push(el("span", { class: "pill amber" }, "Separate privileged review"));
+          if (p.rollback_from_revision) typePills.push(el("span", { class: "pill purple" }, `Rollback to revision ${p.rollback_from_revision}`));
+          if (isPrivProposal) typePills.push(el("span", { class: "pill red" }, "Separate privileged review"));
           if (p.dynamic_policy) typePills.push(el("span", { class: "pill blue" }, "Dynamic rules"));
-          if (p.taxonomy_changes?.length) typePills.push(el("span", { class: "pill blue" }, "Classification"));
+          if (p.taxonomy_changes?.length) typePills.push(el("span", { class: "pill teal" }, "Classification"));
           if (p.inventory_policy) typePills.push(el("span", { class: "pill blue" }, "Inventory policy"));
           if (!p.dynamic_policy && !p.taxonomy_changes?.length && !p.inventory_policy && !p.rollback_from_revision) {
-            typePills.push(el("span", { class: "pill muted" }, "Access plan"));
+            typePills.push(el("span", { class: "pill" }, "Access plan"));
           }
+          const cardToneClass = p.rollback_from_revision
+            ? ("proposal-card-rollback" + (isPrivProposal ? " proposal-card-privileged" : ""))
+            : isPrivProposal
+              ? "proposal-card-privileged"
+              : (p.dynamic_policy || p.inventory_policy)
+                ? "proposal-card-dynamic"
+                : p.taxonomy_changes?.length
+                  ? "proposal-card-taxonomy"
+                  : "proposal-card-plan";
           const modalTitle = p.inventory_policy
             ? "Approve inventory access policy"
             : p.rollback_from_revision && isPrivProposal
@@ -7681,7 +7690,7 @@ function approvals() {
                       : "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity.";
 
           const reviewBtn = canMutate
-            ? button("Review and approve", "primary", () => {
+            ? button("Review and approve", "primary btn-sm", () => {
                 const error = el("div", { class: "modal-error", role: "alert" });
                 error.hidden = true;
                 const approve = button("Approve and apply", "primary", () =>
@@ -7694,17 +7703,21 @@ function approvals() {
                     type: "checkbox",
                     onchange: () => { approve.disabled = !privConfirm.checked; },
                   });
-                  confirmBox = el("label", { class: "route-item" }, privConfirm, el("span", {}, "I have verified the privileged scope, authorized devices, and projected SSH / connection changes."));
+                  confirmBox = el("label", { class: "route-item priv-confirm-box" }, privConfirm, el("span", {}, "I have verified the privileged scope, authorized devices, and projected SSH / connection changes."));
                 }
                 showDialog(modalTitle,
-                  el("p", {}, modalDesc),
-                  taxonomyDiffCard((w.proposal_taxonomy || {})[p.id], isPrivProposal),
-                  dynamicDiffCard((w.proposal_dynamic_diffs || {})[p.id], isPrivProposal, p.dynamic_policy),
-                  rollbackSkippedCard(p, deviceNames),
-                  showPlanDiff ? planDiffCard("Proposed changes", pDiff, deviceNames) : null,
-                  p.inventory_policy ? null : edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
-                  p.inventory_policy ? el("pre", { class: "code" }, JSON.stringify(p.inventory_policy, null, 2)) : p.dynamic_policy ? rawJsonDisclosure(p.dynamic_policy) : rawJsonDisclosure(p.plan),
-                  p.inventory_policy ? null : sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
+                  el("p", { class: "proposal-modal-desc" }, modalDesc),
+                  el("div", { class: "proposal-body" },
+                    taxonomyDiffCard((w.proposal_taxonomy || {})[p.id], isPrivProposal),
+                    dynamicDiffCard((w.proposal_dynamic_diffs || {})[p.id], isPrivProposal, p.dynamic_policy),
+                    rollbackSkippedCard(p, deviceNames),
+                    showPlanDiff ? planDiffCard("Proposed changes", pDiff, deviceNames) : null,
+                    p.inventory_policy
+                      ? el("pre", { class: "code" }, JSON.stringify(p.inventory_policy, null, 2))
+                      : el("div", { class: "proposal-impact-grid" },
+                          edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
+                          sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames)),
+                    p.inventory_policy ? null : (p.dynamic_policy ? rawJsonDisclosure(p.dynamic_policy) : rawJsonDisclosure(p.plan))),
                   confirmBox,
                   error,
                   el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), approve));
@@ -7712,15 +7725,16 @@ function approvals() {
             : null;
           let rejectBtn = null;
           if (w.writes && !w.writes_paused) {
-            rejectBtn = button("Reject", "secondary danger-outline", () =>
+            rejectBtn = button("Reject", "secondary danger-outline btn-sm", () =>
               workflowAction("reject", { id: p.id }, { submitBtn: rejectBtn }), { "data-focus-key": `proposal-reject:${p.id}` });
           }
 
-          return el("article", { class: "proposal-card" + (isPrivProposal ? " proposal-card-privileged" : "") },
+          return el("article", { class: "proposal-card " + cardToneClass },
             el("div", { class: "proposal-head" },
               el("div", { class: "proposal-title-block" },
-                el("div", { class: "proposal-pills" }, ...typePills),
-                el("h3", { class: "proposal-title" }, titleText),
+                el("div", { class: "proposal-title-row" },
+                  el("h3", { class: "proposal-title" }, titleText),
+                  el("div", { class: "proposal-pills" }, ...typePills)),
                 el("p", { class: "proposal-meta" }, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at))),
               (reviewBtn || rejectBtn) ? el("div", { class: "proposal-actions" }, reviewBtn, rejectBtn) : null),
             el("div", { class: "proposal-body" },
@@ -7728,9 +7742,12 @@ function approvals() {
               dynamicDiffCard((w.proposal_dynamic_diffs || {})[p.id], isPrivProposal, p.dynamic_policy),
               rollbackSkippedCard(p, deviceNames),
               showPlanDiff ? planDiffCard("Proposed changes", pDiff, deviceNames) : null,
-              p.inventory_policy ? null : edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
-              p.inventory_policy ? el("pre", { class: "code" }, JSON.stringify(p.inventory_policy, null, 2)) : p.dynamic_policy ? rawJsonDisclosure(p.dynamic_policy) : rawJsonDisclosure(p.plan),
-              p.inventory_policy ? null : sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames)));
+              p.inventory_policy
+                ? el("pre", { class: "code" }, JSON.stringify(p.inventory_policy, null, 2))
+                : el("div", { class: "proposal-impact-grid" },
+                    edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
+                    sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames)),
+              p.inventory_policy ? null : (p.dynamic_policy ? rawJsonDisclosure(p.dynamic_policy) : rawJsonDisclosure(p.plan))));
         })
       : [el("div", { class: "access-empty-inline" }, el("p", {}, "No pending proposals — all changes are applied."))]));
   section.append(proposalsCardEl);
