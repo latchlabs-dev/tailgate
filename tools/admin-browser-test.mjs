@@ -7119,3 +7119,446 @@ test("Dynamic groups & rollback review regressions: privileged rollback modal, s
   assert.ok(!pausedButtons.includes("Review and approve"), "Review and approve must be hidden when writes_paused");
   assert.ok(!pausedButtons.includes("Reject"), "Reject must be hidden when writes_paused");
 });
+
+test("Redesigned #access console renders triage KPIs, top pending queue, inline device filters, direct taxonomy/privileged actions, and compact applied plan", async () => {
+  const aliceID = "a".repeat(64);
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      revision: 12,
+      inventory: "inv-digest-12",
+      users: [{ id: aliceID, email: "alice@example.com", name: "Alice", status: "approved", device_ids: ["1", "2"] }],
+      devices: [
+        {
+          id: "1", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true,
+          device_class: "personal", privileged_approved: false, can_edit_taxonomy: true, can_set_privileged: true,
+          taxonomy: { asset_type: "personal-device", asset_role: "laptop", hosting: "mobile", country: "germany" },
+        },
+        {
+          id: "2", name: "alice-workstation", email: "alice@example.com", approved: true, eligible: true,
+          device_class: "personal", privileged_approved: true, can_edit_taxonomy: true, can_set_privileged: true,
+          taxonomy: { asset_type: "personal-device", asset_role: "workstation", hosting: "office", country: "germany" },
+        },
+        {
+          id: "3", name: "pending-kiosk", email: "bob@example.com", approved: false, eligible: true,
+          device_class: "shared", exclude_user_grants: true,
+        },
+      ],
+      plan: {
+        device_ids: ["1", "2"],
+        teams: [{ name: "ops", device_ids: ["1"] }],
+        grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:443"] }],
+        device_grants: [],
+      },
+      requests: [{ id: "req-1", email: "carol@example.com", reason: "Join engineering", status: "pending", created_at: "2026-12-17T10:00:00Z" }],
+      proposals: [{
+        id: "prop-top-1",
+        revision: 12,
+        status: "pending",
+        actor: "admin@example.com",
+        created_at: "2026-12-17T11:00:00Z",
+        comment: "Allow web access",
+        plan: { device_ids: ["1", "2"], teams: [], grants: [] },
+      }],
+      checkpoints: [
+        { revision: 12, applied_at: "2026-12-17T11:00:00Z", actor: "admin@example.com", action: "approved" },
+        { revision: 11, applied_at: "2026-12-17T10:00:00Z", actor: "admin@example.com", action: "approved" },
+      ],
+      dynamic_policy: { identity_groups: [], dynamic_groups: [], port_profiles: [], rules: [] },
+    },
+    nodes: [
+      { id: "1", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+      { id: "2", givenName: "alice-workstation", name: "alice-workstation", ipAddresses: ["100.64.0.11"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+      { id: "3", givenName: "pending-kiosk", name: "pending-kiosk", ipAddresses: ["100.64.0.12"], user: { id: "2", name: "bob", email: "bob@example.com" }, online: true },
+    ],
+  };
+
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+
+  // 1. Triage KPI strip reflects counts and highlights attention items.
+  const kpiProposals = main.querySelector('[data-kpi="proposals"]');
+  const kpiRequests = main.querySelector('[data-kpi="requests"]');
+  const kpiDevices = main.querySelector('[data-kpi="devices"]');
+  const kpiCheckpoints = main.querySelector('[data-kpi="checkpoints"]');
+  assert.ok(kpiProposals.classList.contains("kpi-attention"));
+  assert.ok(kpiRequests.classList.contains("kpi-attention"));
+  assert.ok(kpiDevices.classList.contains("kpi-attention"));
+  assert.match(kpiProposals.textContent, /1/);
+  assert.match(kpiCheckpoints.textContent, /2/);
+
+  // 2. Pending proposals card appears BEFORE Dynamic groups & rules and BEFORE Devices in DOM order.
+  const cards = main.querySelectorAll("#access-proposals, #access-requests, #access-dynamic, #access-devices");
+  assert.deepEqual(cards.map((c) => c.getAttribute("id")), [
+    "access-proposals",
+    "access-requests",
+    "access-dynamic",
+    "access-devices",
+  ]);
+
+  // 3. Direct Reject button on pending proposal calls /api/workflow/reject immediately.
+  const rejectBtn = main.querySelector('[data-focus-key="proposal-reject:prop-top-1"]');
+  assert.ok(rejectBtn, "expected Reject button with data-focus-key");
+  const rejectAction = rejectBtn.dispatch("click");
+  const rejectReq = h.take("/api/workflow/reject");
+  assert.deepEqual(JSON.parse(rejectReq.options.body), { id: "prop-top-1" });
+  const clearedSnap = JSON.parse(JSON.stringify(snap));
+  clearedSnap.workflow.proposals = [];
+  rejectReq.reply({ ok: true });
+  await settle();
+  h.take("/api/snapshot").reply(clearedSnap);
+  await rejectAction;
+  assert.match(main.querySelector("#access-proposals").textContent, /No pending proposals — all changes are applied/);
+
+  // 4. Inline Devices filter pills & search filter in-place without losing focus.
+  const devSearch = main.querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Filter approval devices");
+  assert.ok(devSearch, "expected inline approval devices search input");
+  devSearch.focus();
+  devSearch.value = "workstation";
+  await devSearch.dispatch("input");
+  assert.equal(h.document.activeElement, devSearch, "device search input must keep focus");
+  const filteredRows = main.querySelectorAll(".access-device-row");
+  assert.equal(filteredRows.length, 1);
+  assert.match(filteredRows[0].textContent, /alice-workstation/);
+  devSearch.value = "";
+  await devSearch.dispatch("input");
+
+  const privFilterBtn = main.querySelector('.filter-pill[data-filter="privileged"]');
+  await privFilterBtn.dispatch("click");
+  assert.equal(main.querySelectorAll(".access-device-row").length, 1);
+  assert.match(main.querySelector(".access-device-row").textContent, /alice-workstation/);
+
+  const pendingFilterBtn = main.querySelector('.filter-pill[data-filter="pending"]');
+  await pendingFilterBtn.dispatch("click");
+  assert.equal(main.querySelectorAll(".access-device-row").length, 1);
+  assert.match(main.querySelector(".access-device-row").textContent, /pending-kiosk/);
+
+  // 5. Direct Edit classification and Grant privileged actions work right from #access.
+  await main.querySelector('.filter-pill[data-filter="all"]').dispatch("click");
+  const taxBtn = main.querySelector('[data-focus-key="approval-device-taxonomy:1"]');
+  assert.ok(taxBtn, "expected Edit classification… button on #access device row");
+  await taxBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /Edit classification for alice-laptop/);
+  h.element("modal").close();
+
+  const privBtn = main.querySelector('[data-focus-key="approval-device-privileged:1"]');
+  assert.ok(privBtn, "expected Grant privileged… button on #access device row");
+  assert.equal(privBtn.textContent, "Grant privileged…");
+  await privBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /Grant privileged access for alice-laptop/);
+  h.element("modal").close();
+
+  // 6. Clicking Checkpoints KPI switches dynamic card to History & rollback tab.
+  await main.querySelector('[data-kpi="checkpoints"]').dispatch("click");
+  const historyTab = main.querySelectorAll("button[role='tab']").find((b) => b.dataset.tab === "history");
+  assert.equal(historyTab.getAttribute("aria-selected"), "true");
+
+  // 7. Applied plan renders summary metrics and collapsed raw JSON disclosure.
+  const appliedMetrics = main.querySelectorAll(".applied-metric");
+  assert.equal(appliedMetrics.length, 4);
+  const appliedDetails = main.querySelectorAll("details").find((d) => d.querySelector("summary")?.textContent === "View applied plan JSON");
+  assert.ok(appliedDetails, "expected collapsible Applied plan JSON disclosure");
+  assert.equal(appliedDetails.attributes.has("open"), false);
+
+  // 8. clearProtectedState resets #access device filter state.
+  h.run("clearProtectedState()");
+  assert.equal(h.run("accessDeviceQuery"), "");
+  assert.equal(h.run("accessDeviceFilter"), "all");
+});
+
+test("One-click Disable / Enable on dynamic rules routes standard and privileged lanes accurately", async () => {
+  const aliceID = "a".repeat(64);
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      revision: 35,
+      inventory: "inv-digest-35",
+      users: [{ id: aliceID, email: "alice@example.com", name: "Alice", status: "approved", device_ids: ["1"] }],
+      devices: [
+        { id: "1", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true, device_class: "personal", privileged_approved: false },
+        { id: "2", name: "de-server-1", email: "", approved: true, eligible: true, device_class: "workload" },
+      ],
+      dynamic_policy: {
+        identity_groups: [{ name: "devops", user_ids: [aliceID] }],
+        dynamic_groups: [{ name: "de-servers", match: { asset_types: ["server"], countries: ["germany"] } }],
+        port_profiles: [],
+        rules: [
+          {
+            id: "std-web",
+            kind: "app",
+            name: "Standard web",
+            source: { kind: "identity_group", name: "devops" },
+            destination: { kind: "dynamic_group", name: "de-servers" },
+            ports: ["tcp:443"],
+            enabled: true,
+          },
+          {
+            id: "std-paused",
+            kind: "app",
+            name: "Paused web",
+            source: { kind: "identity_group", name: "devops" },
+            destination: { kind: "dynamic_group", name: "de-servers" },
+            ports: ["tcp:8443"],
+            enabled: false,
+          },
+          {
+            id: "priv-ssh-on",
+            kind: "ssh",
+            name: "Active SSH",
+            source: { kind: "identity_group", name: "devops" },
+            destination: { kind: "dynamic_group", name: "de-servers" },
+            ssh_users: ["ops"],
+            privileged: true,
+            enabled: true,
+          },
+          {
+            id: "priv-ssh-off",
+            kind: "ssh",
+            name: "Paused SSH",
+            source: { kind: "identity_group", name: "devops" },
+            destination: { kind: "dynamic_group", name: "de-servers" },
+            ssh_users: ["ops"],
+            privileged: true,
+            enabled: false,
+          },
+        ],
+      },
+      dynamic_rule_matches: [
+        { rule_id: "std-web", source_devices: 1, destination_devices: 1 },
+        { rule_id: "priv-ssh-on", privileged: true, source_devices: 0, blocked_unprivileged_sources: 1, destination_devices: 1 },
+        { rule_id: "priv-ssh-off", privileged: true },
+      ],
+      proposals: [],
+    },
+    nodes: [
+      { id: "1", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+      { id: "2", givenName: "de-server-1", name: "de-server-1", ipAddresses: ["100.64.0.20"], user: { id: "2", name: "srv", email: "" }, online: true },
+    ],
+  };
+
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+
+  // 1. Standard enabled rule Disable -> dynamic-propose with enabled: false.
+  const disableStd = main.querySelector('[data-focus-key="dynamic-rule-toggle:std-web"]');
+  assert.equal(disableStd.textContent, "Disable");
+  await disableStd.dispatch("click");
+  const confirmDisableStd = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose disable");
+  const p1 = confirmDisableStd.dispatch("click");
+  const req1 = h.take("/api/workflow/dynamic-propose");
+  assert.equal(JSON.parse(req1.options.body).dynamic_policy.rules.find((r) => r.id === "std-web").enabled, false);
+  req1.reply({ ok: true, proposal_id: "p-dis-std" });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await p1;
+
+  // 2. Disabled standard rule shows muted row and Enable -> dynamic-propose with enabled: true.
+  const enableStd = main.querySelector('[data-focus-key="dynamic-rule-toggle:std-paused"]');
+  assert.equal(enableStd.textContent, "Enable");
+  assert.ok(enableStd.closest("tr").classList.contains("row-disabled"));
+  await enableStd.dispatch("click");
+  const confirmEnableStd = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose enable");
+  const p2 = confirmEnableStd.dispatch("click");
+  const req2 = h.take("/api/workflow/dynamic-propose");
+  assert.equal(JSON.parse(req2.options.body).dynamic_policy.rules.find((r) => r.id === "std-paused").enabled, true);
+  req2.reply({ ok: true, proposal_id: "p-en-std" });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await p2;
+
+  // 3. Switch to Privileged & SSH tab: disabling active SSH rule uses standard lane (dynamic-propose).
+  const privTab = main.querySelectorAll("button[role='tab']").find((b) => b.dataset.tab === "privileged");
+  await privTab.dispatch("click");
+  const disablePriv = main.querySelector('[data-focus-key="dynamic-rule-toggle:priv-ssh-on"]');
+  assert.equal(disablePriv.textContent, "Disable");
+  await disablePriv.dispatch("click");
+  const confirmDisablePriv = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose disable");
+  const p3 = confirmDisablePriv.dispatch("click");
+  const req3 = h.take("/api/workflow/dynamic-propose");
+  assert.equal(JSON.parse(req3.options.body).dynamic_policy.rules.find((r) => r.id === "priv-ssh-on").enabled, false);
+  req3.reply({ ok: true, proposal_id: "p-dis-priv" });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await p3;
+
+  // 4. Re-enabling disabled SSH rule uses separate privileged lane (privileged-dynamic-propose).
+  const enablePriv = main.querySelector('[data-focus-key="dynamic-rule-toggle:priv-ssh-off"]');
+  assert.equal(enablePriv.textContent, "Enable");
+  await enablePriv.dispatch("click");
+  const confirmEnablePriv = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose privileged enable");
+  assert.ok(confirmEnablePriv, "re-enabling privileged rule must use privileged enable button");
+  const p4 = confirmEnablePriv.dispatch("click");
+  const req4 = h.take("/api/workflow/privileged-dynamic-propose");
+  assert.equal(JSON.parse(req4.options.body).dynamic_policy.rules.find((r) => r.id === "priv-ssh-off").enabled, true);
+  req4.reply({ ok: true, proposal_id: "p-en-priv", privileged_only: true });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await p4;
+
+  // 5. Clicking awaiting privileged opt-in pill filters #access Devices to unprivileged personal devices.
+  const optInPill = main.querySelectorAll("button").find((b) => b.textContent === "1 awaiting privileged opt-in");
+  assert.ok(optInPill, "expected clickable awaiting privileged opt-in pill");
+  await optInPill.dispatch("click");
+  assert.equal(h.run("accessDeviceFilter"), "unprivileged");
+  assert.equal(main.querySelectorAll(".access-device-row").length, 1);
+  assert.match(main.querySelector(".access-device-row").textContent, /alice-laptop/);
+});
+
+test("Guided autogroup wizard bundles inline identity group, dynamic group, port profile, and rule with live match previews and automatic lane routing", async () => {
+  const aliceID = "a".repeat(64);
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      revision: 60,
+      inventory: "inv-digest-60",
+      users: [{ id: aliceID, email: "alice@example.com", name: "Alice", status: "approved", device_ids: ["1"] }],
+      devices: [
+        {
+          id: "1", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true,
+          device_class: "personal", privileged_approved: false,
+          taxonomy: { asset_type: "personal-device", asset_role: "laptop", hosting: "mobile", country: "germany" },
+        },
+        {
+          id: "2", name: "alpha-uat-1", email: "", approved: true, eligible: true,
+          device_class: "workload",
+          taxonomy: { asset_type: "server", asset_role: "uat-server", hosting: "hetzner", country: "germany", environment: "uat", projects: ["alpha"] },
+        },
+        {
+          id: "3", name: "prod-db-1", email: "", approved: true, eligible: true,
+          device_class: "workload",
+          taxonomy: { asset_type: "server", asset_role: "database", hosting: "hetzner", country: "germany", environment: "prod", projects: ["alpha"] },
+        },
+      ],
+      dynamic_policy: { identity_groups: [], dynamic_groups: [], port_profiles: [], rules: [] },
+      proposals: [],
+    },
+    nodes: [
+      { id: "1", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+      { id: "2", givenName: "alpha-uat-1", name: "alpha-uat-1", ipAddresses: ["100.64.0.20"], user: { id: "2", name: "srv", email: "" }, online: true },
+      { id: "3", givenName: "prod-db-1", name: "prod-db-1", ipAddresses: ["100.64.0.30"], user: { id: "3", name: "srv", email: "" }, online: true },
+    ],
+  };
+
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+  const modal = h.element("modal");
+
+  // 1. Standard guided flow: inline identity group + inline dynamic group + inline port profile + rule in one proposal.
+  const guidedBtn = main.querySelector('[data-focus-key="dynamic-guided-setup"]');
+  assert.ok(guidedBtn, "expected Guided setup… button");
+  await guidedBtn.dispatch("click");
+  assert.equal(modal.open, true);
+  assert.ok(modal.classList.contains("wide"), "guided wizard opens wide modal");
+
+  // Step 1 defaults to new identity group when none exist; check member and verify live counter.
+  const igSlug = modal.querySelector("#wiz-ig-name");
+  igSlug.value = "alpha-devs";
+  await igSlug.dispatch("input");
+  const aliceCb = modal.querySelector('input[type="checkbox"]');
+  aliceCb.checked = true;
+  await aliceCb.dispatch("change");
+  assert.match(modal.textContent, /1 verified member · 1 eligible personal device/);
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Next").dispatch("click");
+
+  // Step 2: create inline dynamic group matching UAT servers and verify live match preview updates!
+  const dgSlug = modal.querySelector("#wiz-dg-name");
+  dgSlug.value = "alpha-uat-servers";
+  await dgSlug.dispatch("input");
+  const dgEnv = modal.querySelector("#wiz-dg-envs");
+  dgEnv.value = "uat";
+  await dgEnv.dispatch("input");
+  assert.match(modal.textContent, /Matches 1 approved device/);
+  assert.match(modal.textContent, /alpha-uat-1/);
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Next").dispatch("click");
+
+  // Step 3: auto-suggested rule slug, inline port profile, standard lane detection, single submit.
+  assert.equal(modal.querySelector("#wiz-rule-id").value, "alpha-devs-to-alpha-uat-servers");
+  const ppToggle = modal.querySelector("#wiz-new-pp-toggle");
+  ppToggle.checked = true;
+  await ppToggle.dispatch("change");
+  modal.querySelector("#wiz-pp-name").value = "uat-web";
+  await modal.querySelector("#wiz-pp-name").dispatch("input");
+  modal.querySelector("#wiz-pp-ports").value = "tcp:8443, tcp:19100-19102";
+  await modal.querySelector("#wiz-pp-ports").dispatch("input");
+  assert.match(modal.textContent, /Standard review lane/);
+  const submitStd = modal.querySelectorAll("button").find((b) => b.textContent === "Propose autogroup rule");
+  assert.ok(submitStd, "expected Propose autogroup rule button on standard lane");
+  const stdRun = submitStd.dispatch("click");
+  const stdReq = h.take("/api/workflow/dynamic-propose");
+  const stdBody = JSON.parse(stdReq.options.body);
+  assert.equal(stdBody.dynamic_policy.identity_groups.length, 1);
+  assert.equal(stdBody.dynamic_policy.identity_groups[0].name, "alpha-devs");
+  assert.equal(stdBody.dynamic_policy.dynamic_groups.length, 1);
+  assert.equal(stdBody.dynamic_policy.dynamic_groups[0].name, "alpha-uat-servers");
+  assert.equal(stdBody.dynamic_policy.port_profiles.length, 1);
+  assert.equal(stdBody.dynamic_policy.port_profiles[0].name, "uat-web");
+  assert.equal(stdBody.dynamic_policy.rules.length, 1);
+  assert.equal(stdBody.dynamic_policy.rules[0].id, "alpha-devs-to-alpha-uat-servers");
+  assert.deepEqual(stdBody.dynamic_policy.rules[0].port_profiles, ["uat-web"]);
+  stdReq.reply({ ok: true, proposal_id: "p-wiz-std" });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await stdRun;
+
+  // 2. Privileged guided flow: sensitive role (database) automatically routes to privileged-dynamic-propose and warns about unprivileged source device.
+  await main.querySelector('[data-focus-key="dynamic-guided-setup"]').dispatch("click");
+  modal.querySelector("#wiz-ig-name").value = "dba-team";
+  await modal.querySelector("#wiz-ig-name").dispatch("input");
+  const cb2 = modal.querySelector('input[type="checkbox"]');
+  cb2.checked = true;
+  await cb2.dispatch("change");
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Next").dispatch("click");
+
+  modal.querySelector("#wiz-dg-name").value = "prod-dbs";
+  await modal.querySelector("#wiz-dg-name").dispatch("input");
+  modal.querySelector("#wiz-dg-roles").value = "database";
+  await modal.querySelector("#wiz-dg-roles").dispatch("input");
+  assert.match(modal.textContent, /Matches 1 approved device/);
+  assert.match(modal.textContent, /prod-db-1/);
+  assert.match(modal.textContent, /Sensitive role: database/);
+  await modal.querySelectorAll("button").find((b) => b.textContent === "Next").dispatch("click");
+
+  modal.querySelector("#wiz-ports").value = "tcp:5432";
+  await modal.querySelector("#wiz-ports").dispatch("input");
+  assert.match(modal.textContent, /Separate privileged review lane/);
+  assert.match(modal.textContent, /1 source personal device needs privileged opt-in/);
+  const submitPriv = modal.querySelectorAll("button").find((b) => b.textContent === "Propose privileged rule");
+  assert.ok(submitPriv, "expected Propose privileged rule button for sensitive database role");
+  const privRun = submitPriv.dispatch("click");
+  const privReq = h.take("/api/workflow/privileged-dynamic-propose");
+  const privBody = JSON.parse(privReq.options.body);
+  assert.equal(privBody.dynamic_policy.rules[0].privileged, true);
+  assert.equal(privBody.dynamic_policy.dynamic_groups[0].name, "prod-dbs");
+  assert.equal(privBody.dynamic_policy.identity_groups[0].name, "dba-team");
+  privReq.reply({ ok: true, proposal_id: "p-wiz-priv", privileged_only: true });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await privRun;
+
+  // 3. Individual Add group dialog also displays live match preview and quick-pick chips.
+  const addGroupBtn = main.querySelectorAll("button").find((b) => b.textContent === "Add group");
+  await addGroupBtn.dispatch("click");
+  assert.equal(modal.classList.contains("wide"), false, "non-wizard dialogs clear wide modal class");
+  const serverType = modal.querySelector("#dyn-dg-type-server");
+  serverType.checked = true;
+  await serverType.dispatch("change");
+  assert.match(modal.textContent, /Matches 2 approved devices/);
+  const uatChip = modal.querySelectorAll(".quick-pick-chip").find((c) => c.dataset.slug === "uat");
+  assert.ok(uatChip, "expected fleet quick-pick chip for uat");
+  await uatChip.dispatch("click");
+  assert.match(modal.textContent, /Matches 1 approved device/);
+  assert.match(modal.textContent, /alpha-uat-1/);
+  modal.close();
+});
