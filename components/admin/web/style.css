@@ -1942,13 +1942,214 @@ td.select-col {
 .drawer-footer .primary {
   margin-top: 0;
 }
+.inventory-card {
+  padding: 0;
+  overflow: hidden;
+}
+.inventory-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 20px 24px 14px;
+}
+.inventory-card-head h2 {
+  margin: 0;
+  font-size: 20px;
+}
+.inventory-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.inventory-health-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  margin: 0 24px 14px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: #edf5ef;
+  border: 1px solid #cfe3d5;
+  color: #19261d;
+  font-size: 13px;
+}
+.inventory-health-strip.degraded {
+  background: #fff5f5;
+  border-color: #f2ccc8;
+  color: #6e1f1a;
+}
+.inventory-health-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.inventory-health-label {
+  font-weight: 600;
+  color: var(--text-muted-strong);
+}
+.inventory-health-sep {
+  color: #555d4f;
+}
+.inventory-diagnostics {
+  margin: 0 24px 14px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #fff5f5;
+  border: 1px solid #f2ccc8;
+  color: #6e1f1a;
+  font-size: 13px;
+}
+.inventory-diagnostics p {
+  margin: 0 0 6px;
+  color: #6e1f1a;
+}
+.inventory-diagnostics p:last-child {
+  margin-bottom: 0;
+}
+.inventory-diagnostics ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+.inventory-tabs {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+}
+.inventory-tab {
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  padding: 10px 2px;
+  font-size: 14px;
+  font-weight: 560;
+  color: var(--text-muted-strong);
+  white-space: nowrap;
+}
+.inventory-tab:hover {
+  color: #242622;
+}
+.inventory-tab[aria-selected="true"] {
+  color: #19261d;
+  border-bottom-color: #272e28;
+  font-weight: 620;
+}
+.inventory-panel {
+  padding: 0;
+}
+.inventory-panel .table-scroll {
+  border-bottom: 0;
+}
+.inventory-panel th:first-child,
+.inventory-panel td:first-child {
+  padding-left: 24px;
+}
+.inventory-panel th:last-child,
+.inventory-panel td:last-child {
+  padding-right: 24px;
+}
+.inventory-panel th {
+  background: #fafbf8;
+}
+.inventory-actions-col {
+  text-align: right;
+}
+.inventory-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.inventory-edit-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.inventory-remove-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 4px 8px;
+  min-height: 30px;
+  font-size: 12px;
+  font-weight: 560;
+  border-radius: 6px;
+}
+.inventory-remove-btn:hover {
+  color: #8f2d24;
+  background: #fff5f5;
+}
+.port-chip {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: #f3f5f0;
+  border: 1px solid #d7dcd5;
+  color: #242622;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.inventory-empty {
+  padding: 20px 24px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.inventory-footer-note {
+  padding: 12px 24px;
+  background: #fafbf8;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 0;
+}
+.inline-link {
+  color: var(--accent);
+  font-weight: 560;
+  text-decoration: underline;
+}
+.inline-link:hover {
+  color: #19261d;
+}
+.fp-box {
+  margin: 4px 0 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #f6f7f4;
+  border: 1px solid var(--line);
+  color: #242622;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 14px;
+  font-size: 13px;
+  color: #242622;
+  cursor: pointer;
+}
+.checkbox-row input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-height: 16px;
+  margin: 0;
+  flex-shrink: 0;
+}
 .checkbox-field {
   display: flex;
   align-items: flex-start;
   gap: 8px;
   margin-top: 12px;
   font-size: 13px;
-  color: var(--text);
+  color: #242622;
   cursor: pointer;
 }
 .checkbox-field input[type="checkbox"] {
