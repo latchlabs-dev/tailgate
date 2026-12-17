@@ -363,17 +363,22 @@ func (a *app) convergePolicy(ctx context.Context, nodes []approvalNode, restoreF
 	// Perform disk reads for inventory access outside w.mu.
 	now := time.Now()
 	guardOK := false
+	var guardErr *inventoryError
 	var invSnap inventorySnapshot
 	var invLoadErr error
+	var invSnapErr *inventoryError
 	var invLoaded bool
 	if c := w.inventoryAccess; c != nil {
-		guardOK = w.guardReady(now)
+		guardOK, _, guardErr = w.guardStatus(now)
 		if guardOK {
-			invSnap, invLoadErr = c.load(now)
+			invSnap, invSnapErr = c.loadDetailed(now)
 			invLoaded = true
-			if invLoadErr != nil {
-				log.Printf("inventory access: %v", invLoadErr)
+			if invSnapErr != nil {
+				invLoadErr = errors.New(invSnapErr.Message)
+				log.Printf("inventory access: %s", invSnapErr.Message)
 			}
+		} else if guardErr != nil {
+			log.Printf("inventory access: %s", guardErr.Message)
 		}
 	}
 
@@ -385,6 +390,12 @@ func (a *app) convergePolicy(ctx context.Context, nodes []approvalNode, restoreF
 		return a.blockWorkflowWithDetail("Approval tag integrity violation; access withdrawn", evalErr.Error())
 	}
 	nextInv := w.computeInventoryState(effectivePlan, guardOK, invLoaded, invSnap, invLoadErr, now)
+	invLastErr := nextInv.lastErr
+	if !guardOK && guardErr != nil {
+		invLastErr = guardErr
+	} else if invSnapErr != nil {
+		invLastErr = invSnapErr
+	}
 	desiredPolicy, compileErr := w.compileDesiredPolicy(effectivePlan, nextInv.grants, nextInv.expires, guardOK, now)
 	bootstrapEmpty := w.state.PolicyHash == "" && !planHasAccess(effectivePlan) && len(nextInv.grants) == 0 && len(w.state.Receipts) == 0
 	prevInvGrantsDigest := digest(w.state.InventoryGrants)
@@ -410,6 +421,9 @@ func (a *app) convergePolicy(ctx context.Context, nodes []approvalNode, restoreF
 	policyChanged := !bootstrapEmpty && desiredHash != liveHash
 	invChanged := nextInv.metaChanged || digest(nextInv.grants) != prevInvGrantsDigest || digest(nextInv.origins) != prevInvOriginsDigest
 	if !policyChanged && !qChanged && !wasDegraded && !invChanged && !effectiveChanged {
+		w.mu.Lock()
+		w.inventoryLastError = invLastErr
+		w.mu.Unlock()
 		return nil
 	}
 	if policyChanged {
@@ -421,6 +435,7 @@ func (a *app) convergePolicy(ctx context.Context, nodes []approvalNode, restoreF
 
 	// Commit converged state atomically under w.mu.Lock.
 	w.mu.Lock()
+	w.inventoryLastError = invLastErr
 	prevQuarantined := w.state.Quarantined
 	qChanged = !quarantineEqual(prevQuarantined, nextQuarantined)
 	wasDegraded = w.state.Degraded != "" || w.state.WritesPaused

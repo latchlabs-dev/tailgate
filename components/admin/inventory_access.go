@@ -12,23 +12,53 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 // The exporter controls membership labels only. Operators own identity groups,
-// node fingerprints, selectors and allowed protocols in the trusted workflow config.
+// node fingerprints, selectors and allowed protocols in the trusted workflow config
+// or reviewed approval ledger.
+type inventoryBinding struct {
+	ExternalFingerprint string `json:"external_fingerprint"`
+	Node                string `json:"node_id"`
+	Fingerprint         string `json:"fingerprint"`
+}
+
+type inventoryPolicy struct {
+	Groups   map[string][]string         `json:"groups"`
+	Bindings map[string]inventoryBinding `json:"bindings"`
+	Rules    []inventoryAccessRule       `json:"rules"`
+}
+
 type inventoryAccessConfig struct {
-	PublisherUID  *uint32             `json:"publisher_uid,omitempty"`
-	Snapshot      string              `json:"snapshot"`
-	MaxAgeSeconds int                 `json:"max_age_seconds"`
-	Groups        map[string][]string `json:"groups"`
-	Bindings      map[string]struct {
-		ExternalFingerprint string `json:"external_fingerprint"`
-		Node                string `json:"node_id"`
-		Fingerprint         string `json:"fingerprint"`
-	} `json:"bindings"`
-	Rules []inventoryAccessRule `json:"rules"`
+	PublisherUID  *uint32                     `json:"publisher_uid,omitempty"`
+	Snapshot      string                      `json:"snapshot"`
+	MaxAgeSeconds int                         `json:"max_age_seconds"`
+	Groups        map[string][]string         `json:"groups"`
+	Bindings      map[string]inventoryBinding `json:"bindings"`
+	Rules         []inventoryAccessRule       `json:"rules"`
+
+	cacheMu     sync.RWMutex
+	cache       *cachedInventorySnapshot
+	cacheParses atomic.Int64
+}
+
+type inventoryFileKey struct {
+	path    string
+	dev     uint64
+	ino     uint64
+	size    int64
+	modSec  int64
+	modNsec int64
+}
+
+type cachedInventorySnapshot struct {
+	key      inventoryFileKey
+	snapshot inventorySnapshot
+	digest   string
 }
 
 type inventoryAccessRule struct {
@@ -37,22 +67,103 @@ type inventoryAccessRule struct {
 	Ports []string `json:"ports"`
 }
 
-func (c *inventoryAccessConfig) validate() error {
-	if c == nil {
+type inventoryError struct {
+	Category string `json:"category"`
+	Message  string `json:"message"`
+}
+
+type inventoryBindingView struct {
+	ExternalID          string   `json:"external_id"`
+	NodeID              string   `json:"node_id"`
+	NodeName            string   `json:"node_name,omitempty"`
+	Fingerprint         string   `json:"fingerprint"`
+	ExternalFingerprint string   `json:"external_fingerprint"`
+	Status              string   `json:"status"`
+	Detail              string   `json:"detail,omitempty"`
+	Tags                []string `json:"tags,omitempty"`
+}
+
+type inventorySnapshotDevice struct {
+	ExternalID          string   `json:"external_id"`
+	ExternalFingerprint string   `json:"external_fingerprint"`
+	Tags                []string `json:"tags,omitempty"`
+}
+
+type inventoryApprovedNode struct {
+	NodeID      string `json:"node_id"`
+	Name        string `json:"name"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+type inventoryStatusView struct {
+	Configured       bool                      `json:"configured"`
+	Source           string                    `json:"source"`
+	GeneratedAt      string                    `json:"generated_at,omitempty"`
+	MaxAgeSeconds    int                       `json:"max_age_seconds"`
+	ExpiresAt        string                    `json:"expires_at,omitempty"`
+	GuardReady       bool                      `json:"guard_ready"`
+	GuardHeartbeatAt string                    `json:"guard_heartbeat_at,omitempty"`
+	LastError        *inventoryError           `json:"last_error,omitempty"`
+	Bindings         []inventoryBindingView    `json:"bindings,omitempty"`
+	SnapshotDevices  []inventorySnapshotDevice `json:"snapshot_devices,omitempty"`
+	ApprovedNodes    []inventoryApprovedNode   `json:"approved_nodes,omitempty"`
+}
+
+func cloneInventoryPolicy(p inventoryPolicy) inventoryPolicy {
+	out := inventoryPolicy{
+		Groups:   make(map[string][]string, len(p.Groups)),
+		Bindings: make(map[string]inventoryBinding, len(p.Bindings)),
+		Rules:    make([]inventoryAccessRule, len(p.Rules)),
+	}
+	for k, subjects := range p.Groups {
+		cp := append([]string{}, subjects...)
+		if cp == nil {
+			cp = []string{}
+		}
+		out.Groups[k] = cp
+	}
+	for k, b := range p.Bindings {
+		out.Bindings[k] = b
+	}
+	for i, r := range p.Rules {
+		ports := append([]string{}, r.Ports...)
+		if ports == nil {
+			ports = []string{}
+		}
+		out.Rules[i] = inventoryAccessRule{Group: r.Group, Tag: r.Tag, Ports: ports}
+	}
+	return out
+}
+
+func normalizeInventoryPolicy(p inventoryPolicy) inventoryPolicy {
+	out := cloneInventoryPolicy(p)
+	for k, subjects := range out.Groups {
+		slices.Sort(subjects)
+		out.Groups[k] = slices.Compact(subjects)
+	}
+	for i := range out.Rules {
+		slices.Sort(out.Rules[i].Ports)
+		out.Rules[i].Ports = slices.Compact(out.Rules[i].Ports)
+	}
+	return out
+}
+
+func (p *inventoryPolicy) validate() error {
+	if p == nil {
 		return nil
 	}
-	invalid := errors.New("invalid inventory access configuration")
-	if !filepath.IsAbs(c.Snapshot) || c.MaxAgeSeconds < 1 || c.MaxAgeSeconds > 86400 || len(c.Rules) > 128 || len(c.Bindings) > 512 || len(c.Groups) > 128 {
+	invalid := errors.New("invalid inventory access policy")
+	if len(p.Rules) > 128 || len(p.Bindings) > 512 || len(p.Groups) > 128 {
 		return invalid
 	}
 	nodes := map[string]bool{}
-	for id, b := range c.Bindings {
-		if id == "" || !sha256Hex.MatchString(b.ExternalFingerprint) || !idPattern.MatchString(b.Node) || !sha256Hex.MatchString(b.Fingerprint) || nodes[b.Node] {
+	for id, b := range p.Bindings {
+		if id == "" || len(id) > 256 || !sha256Hex.MatchString(b.ExternalFingerprint) || !idPattern.MatchString(b.Node) || !sha256Hex.MatchString(b.Fingerprint) || nodes[b.Node] {
 			return invalid
 		}
 		nodes[b.Node] = true
 	}
-	for group, subjects := range c.Groups {
+	for group, subjects := range p.Groups {
 		if !teamName.MatchString(group) || len(subjects) > 512 {
 			return invalid
 		}
@@ -62,21 +173,150 @@ func (c *inventoryAccessConfig) validate() error {
 			}
 		}
 	}
-	for _, r := range c.Rules {
-		if _, ok := c.Groups[r.Group]; !ok || r.Tag == "" || len(r.Ports) == 0 {
+	for _, r := range p.Rules {
+		if _, ok := p.Groups[r.Group]; !ok || r.Tag == "" || len(r.Tag) > 256 || len(r.Ports) == 0 || len(r.Ports) > 32 {
 			return invalid
 		}
-		for _, p := range r.Ports {
-			if p == "*" && len(r.Ports) == 1 {
+		seenPorts := map[string]bool{}
+		for _, port := range r.Ports {
+			if seenPorts[port] {
+				return invalid
+			}
+			seenPorts[port] = true
+			if port == "*" {
+				if len(r.Ports) != 1 {
+					return invalid
+				}
 				continue
 			}
-			parts := exactPort.FindStringSubmatch(p)
+			parts := exactPort.FindStringSubmatch(port)
 			if len(parts) != 3 {
 				return invalid
 			}
 			n, err := strconv.Atoi(parts[2])
 			if err != nil || n > 65535 {
 				return invalid
+			}
+		}
+	}
+	return nil
+}
+
+func (c *inventoryAccessConfig) validate() error {
+	if c == nil {
+		return nil
+	}
+	invalid := errors.New("invalid inventory access configuration")
+	if !filepath.IsAbs(c.Snapshot) || c.MaxAgeSeconds < 1 || c.MaxAgeSeconds > 86400 {
+		return invalid
+	}
+	p := inventoryPolicy{Groups: c.Groups, Bindings: c.Bindings, Rules: c.Rules}
+	if p.validate() != nil {
+		return invalid
+	}
+	return nil
+}
+
+func (w *workflow) activeInventoryPolicy() inventoryPolicy {
+	if w.state.InventoryPolicy != nil {
+		return cloneInventoryPolicy(*w.state.InventoryPolicy)
+	}
+	if w.inventoryAccess != nil {
+		return cloneInventoryPolicy(inventoryPolicy{
+			Groups:   w.inventoryAccess.Groups,
+			Bindings: w.inventoryAccess.Bindings,
+			Rules:    w.inventoryAccess.Rules,
+		})
+	}
+	return inventoryPolicy{
+		Groups:   map[string][]string{},
+		Bindings: map[string]inventoryBinding{},
+		Rules:    []inventoryAccessRule{},
+	}
+}
+
+func (w *workflow) verifiedGoogleSubjects() map[string]string {
+	latest := map[string]companyRequest{}
+	for _, r := range w.state.Requests {
+		if r.Subject == "" || (r.Status != "approved" && r.Status != "revoked" && r.Status != "rejected") {
+			continue
+		}
+		prev, exists := latest[r.Subject]
+		if exists {
+			tCur, _ := time.Parse(time.RFC3339Nano, r.ReviewedAt)
+			tPrev, _ := time.Parse(time.RFC3339Nano, prev.ReviewedAt)
+			if tCur.Before(tPrev) || (tCur.Equal(tPrev) && prev.Status != "approved") {
+				continue
+			}
+		}
+		latest[r.Subject] = r
+	}
+	out := map[string]string{}
+	for subject, r := range latest {
+		if r.Status == "approved" {
+			out[subject] = r.Email
+		}
+	}
+	return out
+}
+
+func (w *workflow) checkSnapshotFreshness(snapshot *inventorySnapshot, snapErr *inventoryError) (*inventorySnapshot, *inventoryError) {
+	if snapErr != nil || snapshot == nil {
+		return nil, snapErr
+	}
+	prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
+	hash := digest(*snapshot)
+	if snapshot.Generated.Before(prior) {
+		return nil, &inventoryError{Category: "rollback", Message: "Inventory snapshot timestamp rolled back before the accepted generation"}
+	}
+	if snapshot.Generated.Equal(prior) && hash != w.state.InventoryDigest {
+		return nil, &inventoryError{Category: "conflict", Message: "Inventory snapshot conflicts with the accepted generation"}
+	}
+	return snapshot, nil
+}
+
+func (w *workflow) validateInventoryPolicyContext(p *inventoryPolicy, snapshot *inventorySnapshot, snapErr *inventoryError) error {
+	if p == nil {
+		return errors.New("inventory policy is required")
+	}
+	if err := p.validate(); err != nil {
+		return err
+	}
+	verified := w.verifiedGoogleSubjects()
+	for group, subjects := range p.Groups {
+		for _, subject := range subjects {
+			if _, ok := verified[subject]; !ok {
+				return errors.New("group " + group + " contains an unverified or revoked Google subject")
+			}
+		}
+	}
+	planDevices := make(map[string]bool, len(w.state.Plan.Devices))
+	for _, id := range w.state.Plan.Devices {
+		planDevices[id] = true
+	}
+	active := w.activeInventoryPolicy()
+	for external, b := range p.Bindings {
+		if !planDevices[b.Node] {
+			return errors.New("binding " + external + " references a node that is not currently approved")
+		}
+		r, ok := w.state.Receipts[b.Node]
+		if !ok || r.Fingerprint != b.Fingerprint {
+			return errors.New("binding " + external + " does not match the approved node receipt fingerprint")
+		}
+		if expiredAt(r.effectiveExpiry()) {
+			return errors.New("binding " + external + " references an expired node approval")
+		}
+		prev, existed := active.Bindings[external]
+		if !existed || prev != b {
+			if snapshot == nil {
+				if snapErr != nil && snapErr.Message != "" {
+					return errors.New("live inventory snapshot is unavailable; cannot verify device bindings: " + snapErr.Message)
+				}
+				return errors.New("live inventory snapshot is unavailable; cannot verify device bindings")
+			}
+			extFP, exists := snapshot.Identities[external]
+			if !exists || extFP != b.ExternalFingerprint {
+				return errors.New("binding " + external + " does not match the live inventory snapshot identity")
 			}
 		}
 	}
@@ -91,51 +331,109 @@ type inventorySnapshot struct {
 	Devices    map[string][]string `json:"devices"`
 }
 
-func (c *inventoryAccessConfig) load(now time.Time) (inventorySnapshot, error) {
+func (c *inventoryAccessConfig) loadDetailedCached(now time.Time) (inventorySnapshot, string, *inventoryError) {
 	var data inventorySnapshot
 	f, err := os.OpenFile(c.Snapshot, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return data, err
+		if os.IsNotExist(err) {
+			return data, "", &inventoryError{Category: "missing", Message: "Inventory snapshot file is missing"}
+		}
+		return data, "", &inventoryError{Category: "missing", Message: "Inventory snapshot file cannot be opened"}
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return data, err
+		return data, "", &inventoryError{Category: "missing", Message: "Inventory snapshot metadata cannot be read"}
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	publisher := ok && c.PublisherUID != nil && stat.Uid == *c.PublisherUID && info.Mode().IsRegular() && info.Mode().Perm()&0027 == 0
 	if !publisher && !trustedWorkloadConfig(info) {
-		return data, errors.New("untrusted inventory snapshot")
+		return data, "", &inventoryError{Category: "untrusted", Message: "Inventory snapshot ownership or permissions are untrusted"}
+	}
+	var key inventoryFileKey
+	if ok {
+		mod := info.ModTime()
+		key = inventoryFileKey{
+			path:    c.Snapshot,
+			dev:     uint64(stat.Dev),
+			ino:     uint64(stat.Ino),
+			size:    info.Size(),
+			modSec:  mod.Unix(),
+			modNsec: int64(mod.Nanosecond()),
+		}
+		c.cacheMu.RLock()
+		cached := c.cache
+		c.cacheMu.RUnlock()
+		if cached != nil && cached.key == key {
+			if cached.snapshot.Generated.After(now) {
+				return data, "", &inventoryError{Category: "expired", Message: "Inventory snapshot timestamp is in the future"}
+			}
+			if now.Sub(cached.snapshot.Generated) > time.Duration(c.MaxAgeSeconds)*time.Second {
+				return data, "", &inventoryError{Category: "expired", Message: "Inventory snapshot has exceeded its maximum age"}
+			}
+			return cached.snapshot, cached.digest, nil
+		}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxResponse+1))
 	if err != nil || len(raw) > maxResponse || uniqueJSON(raw) != nil {
-		return data, errors.New("invalid inventory snapshot")
+		return data, "", &inventoryError{Category: "invalid", Message: "Inventory snapshot is malformed or exceeds size limit"}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err = decoder.Decode(&data); err != nil || data.Version != 1 || data.Devices == nil || data.Generated.After(now) || now.Sub(data.Generated) > time.Duration(c.MaxAgeSeconds)*time.Second {
-		return data, errors.New("invalid or expired inventory snapshot")
+	if err = decoder.Decode(&data); err != nil || data.Version != 1 || data.Devices == nil {
+		return data, "", &inventoryError{Category: "invalid", Message: "Inventory snapshot format or version is invalid"}
 	}
-	return data, nil
+	if data.Generated.After(now) {
+		return data, "", &inventoryError{Category: "expired", Message: "Inventory snapshot timestamp is in the future"}
+	}
+	if now.Sub(data.Generated) > time.Duration(c.MaxAgeSeconds)*time.Second {
+		return data, "", &inventoryError{Category: "expired", Message: "Inventory snapshot has exceeded its maximum age"}
+	}
+	hash := digest(data)
+	c.cacheParses.Add(1)
+	if ok {
+		c.cacheMu.Lock()
+		c.cache = &cachedInventorySnapshot{
+			key:      key,
+			snapshot: data,
+			digest:   hash,
+		}
+		c.cacheMu.Unlock()
+	}
+	return data, hash, nil
 }
 
-func (w *workflow) inventoryGrants(data inventorySnapshot) ([]compiledGrant, []inventoryAccessRule) {
-	return w.inventoryGrantsFor(w.effectiveBaselinePlan(), data)
+func (c *inventoryAccessConfig) loadDetailed(now time.Time) (inventorySnapshot, *inventoryError) {
+	data, _, invErr := c.loadDetailedCached(now)
+	return data, invErr
+}
+
+func (c *inventoryAccessConfig) loadCached(now time.Time) (inventorySnapshot, string, error) {
+	data, hash, invErr := c.loadDetailedCached(now)
+	if invErr != nil {
+		return data, "", errors.New(invErr.Message)
+	}
+	return data, hash, nil
+}
+
+func (c *inventoryAccessConfig) load(now time.Time) (inventorySnapshot, error) {
+	data, _, err := c.loadCached(now)
+	return data, err
 }
 
 func (w *workflow) inventoryGrantsFor(plan accessPlan, data inventorySnapshot) ([]compiledGrant, []inventoryAccessRule) {
-	c := w.inventoryAccess
+	policy := w.activeInventoryPolicy()
 	var grants []compiledGrant
 	var origins []inventoryAccessRule
-	for _, rule := range c.Rules {
+	for _, rule := range policy.Rules {
 		var src, dst []string
 		for _, id := range plan.Devices {
 			r := w.state.Receipts[id]
-			if !r.excludesUserGrants() && r.Original.Provider == "oidc" && !expiredAt(r.effectiveExpiry()) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(c.Groups[rule.Group], googleSubject(r.ProviderID)) {
+			if !r.excludesUserGrants() && r.Original.Provider == "oidc" && !expiredAt(r.effectiveExpiry()) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(policy.Groups[rule.Group], googleSubject(r.ProviderID)) {
 				src = append(src, r.Tag)
 			}
 		}
-		for external, b := range c.Bindings {
+		for external, b := range policy.Bindings {
 			r := w.state.Receipts[b.Node]
 			if data.Identities[external] == b.ExternalFingerprint && r.Fingerprint == b.Fingerprint && slices.Contains(plan.Devices, b.Node) && !expiredAt(r.effectiveExpiry()) && slices.Contains(data.Devices[external], rule.Tag) {
 				dst = append(dst, r.Tag)
@@ -195,6 +493,7 @@ type inventoryComputedState struct {
 	expires     int64
 	applyMeta   bool
 	metaChanged bool
+	lastErr     *inventoryError
 }
 
 // computeInventoryState computes the next inventory grants and generation
@@ -213,13 +512,17 @@ func (w *workflow) computeInventoryState(effective accessPlan, guardOK, loaded b
 	if loadErr == nil {
 		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
 		hash := digest(data)
-		if data.Generated.Before(prior) || (data.Generated.Equal(prior) && hash != w.state.InventoryDigest) {
-			if data.Generated.Equal(prior) && w.state.InventoryDigest != "conflict" {
+		if data.Generated.Before(prior) {
+			out.lastErr = &inventoryError{Category: "rollback", Message: "Inventory snapshot timestamp rolled back before the accepted generation"}
+			log.Printf("inventory access: %s", out.lastErr.Message)
+		} else if data.Generated.Equal(prior) && hash != w.state.InventoryDigest {
+			if w.state.InventoryDigest != "conflict" {
 				out.digest = "conflict"
 				out.applyMeta = true
 				out.metaChanged = true
 			}
-			log.Printf("inventory access: inventory snapshot rolled back or conflicts with accepted generation")
+			out.lastErr = &inventoryError{Category: "conflict", Message: "Inventory snapshot conflicts with the accepted generation"}
+			log.Printf("inventory access: %s", out.lastErr.Message)
 		} else {
 			deadline := data.Generated.Add(time.Duration(c.MaxAgeSeconds) * time.Second).Unix()
 			next, origins := w.inventoryGrantsFor(effective, data)
@@ -260,6 +563,7 @@ func (w *workflow) computeInventoryState(effective accessPlan, guardOK, loaded b
 		encoded, err := json.MarshalIndent(candidate, "", "  ")
 		if err != nil || len(encoded) > maxResponse-4096 {
 			log.Print("inventory access exceeds ledger capacity; withdrawing derived grants")
+			out.lastErr = &inventoryError{Category: "capacity", Message: "Inventory grants exceed approval ledger capacity; derived grants withdrawn"}
 			out.grants = nil
 			out.origins = nil
 		}
@@ -267,20 +571,31 @@ func (w *workflow) computeInventoryState(effective accessPlan, guardOK, loaded b
 	return out
 }
 
-func (w *workflow) guardReady(now time.Time) bool {
+func (w *workflow) guardStatus(now time.Time) (bool, time.Time, *inventoryError) {
 	// The independent watchdog identifies the exact ledger it is supervising.
 	f, err := os.Open(w.guardHeartbeat)
 	if err != nil {
-		return false
+		return false, time.Time{}, &inventoryError{Category: "guard_unready", Message: "Inventory guard heartbeat is missing"}
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 {
-		return false
+		return false, time.Time{}, &inventoryError{Category: "guard_unready", Message: "Inventory guard heartbeat permissions are invalid"}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil || strings.TrimSpace(string(raw)) != w.store.path {
+		return false, info.ModTime(), &inventoryError{Category: "guard_unready", Message: "Inventory guard heartbeat does not match this approval ledger"}
+	}
 	age := now.Sub(info.ModTime())
-	return err == nil && age >= 0 && age < 45*time.Second && strings.TrimSpace(string(raw)) == w.store.path
+	if age < 0 || age >= 45*time.Second {
+		return false, info.ModTime(), &inventoryError{Category: "guard_unready", Message: "Inventory guard heartbeat is stale"}
+	}
+	return true, info.ModTime(), nil
+}
+
+func (w *workflow) guardReady(now time.Time) bool {
+	ready, _, _ := w.guardStatus(now)
+	return ready
 }
 
 // Project the same persisted grants that were installed. Keep inherited
@@ -291,31 +606,32 @@ type inventoryAudience struct {
 	Destinations []string            `json:"destinations"`
 }
 
-func (a *app) inventoryAudience(ctx context.Context) ([]inventoryAudience, bool) {
-	w := a.workflow
-	w.mu.RLock()
-	hasGrants := len(w.state.InventoryGrants) > 0
-	pending := w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
-	w.mu.RUnlock()
-	if !hasGrants {
-		return nil, pending
-	}
-	raw, err := a.currentPolicy(ctx)
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	return w.inventoryAudienceFromPolicy(raw, err)
+type parsedLivePolicy struct {
+	ok   bool
+	hash string
+	live compiledPolicy
 }
 
-// Caller must hold w.mu (RLock or Lock); performs no network or disk I/O.
-func (w *workflow) inventoryAudienceFromPolicy(raw string, err error) ([]inventoryAudience, bool) {
+func parseLivePolicy(raw string) parsedLivePolicy {
+	hash, err := canonicalPolicy(raw)
+	if err != nil {
+		return parsedLivePolicy{}
+	}
+	var live compiledPolicy
+	if json.Unmarshal([]byte(raw), &live) != nil {
+		return parsedLivePolicy{}
+	}
+	return parsedLivePolicy{ok: true, hash: hash, live: live}
+}
+
+// Caller must hold w.mu (RLock or Lock); performs no network, disk, or JSON/hash work.
+func (w *workflow) inventoryAudience(policy parsedLivePolicy) ([]inventoryAudience, bool) {
 	if len(w.state.InventoryGrants) == 0 {
 		return nil, w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
 	}
-	hash, hashErr := canonicalPolicy(raw)
-	var live compiledPolicy
 	effective := w.effectiveBaselinePlan()
 	base := len(effective.Grants) + len(effective.DeviceGrants) + len(effective.Transport)
-	if err != nil || hashErr != nil || hash != w.state.PolicyHash || json.Unmarshal([]byte(raw), &live) != nil || base > len(live.Grants) {
+	if !policy.ok || policy.hash != w.state.PolicyHash || base > len(policy.live.Grants) {
 		return nil, true
 	}
 	includes := func(all, subset []string) bool {
@@ -327,7 +643,7 @@ func (w *workflow) inventoryAudienceFromPolicy(raw string, err error) ([]invento
 		return true
 	}
 	var out []inventoryAudience
-	for _, g := range live.Grants[base:] {
+	for _, g := range policy.live.Grants[base:] {
 		row := inventoryAudience{Rule: inventoryAccessRule{Ports: g.IP}}
 		for i, saved := range w.state.InventoryGrants {
 			if i < len(w.state.InventoryOrigins) && slices.Equal(g.IP, saved.IP) && includes(saved.Src, g.Src) && includes(saved.Dst, g.Dst) {
@@ -453,4 +769,212 @@ func (a *app) checkInstalledBaseline(ctx context.Context) error {
 		return errors.New("installed policy contains unverified permissions")
 	}
 	return nil
+}
+
+func isGuardOrSnapshotError(category string) bool {
+	switch category {
+	case "guard_unready", "missing", "untrusted", "invalid", "expired", "rollback", "conflict":
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySnapshot, snapDigest string, snapErr *inventoryError, guardOK bool, guardMod time.Time, guardErr *inventoryError) (
+	rules []inventoryAccessRule,
+	groups map[string][]string,
+	bindings []inventoryBindingView,
+	status *inventoryStatusView,
+	unavailable bool,
+	counts map[string]int,
+	tags map[string][]string,
+	labels map[string]string,
+) {
+	c := w.inventoryAccess
+	if c == nil {
+		return nil, nil, nil, nil, false, nil, nil, nil
+	}
+	policy := w.activeInventoryPolicy()
+	rules = policy.Rules
+	groups = policy.Groups
+
+	effectiveErr := snapErr
+	if effectiveErr == nil {
+		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
+		hash := snapDigest
+		if hash == "" {
+			hash = digest(snapshot)
+		}
+		if snapshot.Generated.Before(prior) {
+			effectiveErr = &inventoryError{Category: "rollback", Message: "Inventory snapshot timestamp rolled back before the accepted generation"}
+		} else if snapshot.Generated.Equal(prior) && hash != w.state.InventoryDigest {
+			effectiveErr = &inventoryError{Category: "conflict", Message: "Inventory snapshot conflicts with the accepted generation"}
+		}
+	}
+	unavailable = effectiveErr != nil
+
+	nodeNames := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		name := n.GivenName
+		if name == "" {
+			name = n.Name
+		}
+		nodeNames[n.ID] = name
+	}
+	planDevices := make(map[string]bool, len(w.state.Plan.Devices))
+	for _, id := range w.state.Plan.Devices {
+		planDevices[id] = true
+	}
+
+	effectiveDevices := make(map[string]bool)
+	for _, id := range w.effectiveBaselinePlan().Devices {
+		effectiveDevices[id] = true
+	}
+
+	if !unavailable {
+		tags = make(map[string][]string)
+		labels = snapshot.Labels
+		counts = make(map[string]int)
+		for _, devTags := range snapshot.Devices {
+			for _, tag := range devTags {
+				counts[tag]++
+			}
+		}
+		for external, b := range policy.Bindings {
+			r := w.state.Receipts[b.Node]
+			if snapshot.Identities[external] == b.ExternalFingerprint && r.Fingerprint == b.Fingerprint && effectiveDevices[b.Node] && !expiredAt(r.effectiveExpiry()) {
+				tags[b.Node] = snapshot.Devices[external]
+			}
+		}
+	}
+
+	bindings = make([]inventoryBindingView, 0, len(policy.Bindings))
+	for external, b := range policy.Bindings {
+		bv := inventoryBindingView{
+			ExternalID:          external,
+			NodeID:              b.Node,
+			NodeName:            nodeNames[b.Node],
+			Fingerprint:         b.Fingerprint,
+			ExternalFingerprint: b.ExternalFingerprint,
+			Status:              "matched",
+		}
+		r, hasReceipt := w.state.Receipts[b.Node]
+		_, quarantined := w.state.Quarantined[b.Node]
+		switch {
+		case !hasReceipt:
+			bv.Status = "missing_receipt"
+			bv.Detail = "Node has no approval receipt"
+		case r.Fingerprint != b.Fingerprint:
+			bv.Status = "node_mismatch"
+			bv.Detail = "Bound node fingerprint does not match the approved receipt"
+		case !planDevices[b.Node]:
+			bv.Status = "node_unapproved"
+			bv.Detail = "Bound node is not currently in the approved plan"
+		case expiredAt(r.effectiveExpiry()):
+			bv.Status = "node_expired"
+			bv.Detail = "Bound node approval has expired"
+		case quarantined:
+			bv.Status = "node_quarantined"
+			bv.Detail = "Bound node is currently quarantined"
+		case unavailable:
+			bv.Status = "snapshot_unavailable"
+			bv.Detail = effectiveErr.Message
+		default:
+			extFP, hasExt := snapshot.Identities[external]
+			if !hasExt {
+				bv.Status = "missing_external"
+				bv.Detail = "External device is missing from the latest snapshot"
+			} else if extFP != b.ExternalFingerprint {
+				bv.Status = "external_mismatch"
+				bv.Detail = "External fingerprint in snapshot does not match bound fingerprint"
+			} else {
+				bv.Tags = append([]string{}, snapshot.Devices[external]...)
+			}
+		}
+		bindings = append(bindings, bv)
+	}
+	slices.SortFunc(bindings, func(a, b inventoryBindingView) int {
+		return strings.Compare(a.ExternalID, b.ExternalID)
+	})
+
+	source := "config"
+	if w.state.InventoryPolicy != nil {
+		source = "ledger"
+	}
+	generatedAt := ""
+	if !snapshot.Generated.IsZero() {
+		generatedAt = snapshot.Generated.UTC().Format(time.RFC3339)
+	} else if w.state.InventoryGeneration != "" {
+		generatedAt = w.state.InventoryGeneration
+	}
+	expiresAt := ""
+	if w.state.InventoryExpires > 0 {
+		expiresAt = time.Unix(w.state.InventoryExpires, 0).UTC().Format(time.RFC3339)
+	}
+	guardHeartbeatAt := ""
+	if !guardMod.IsZero() {
+		guardHeartbeatAt = guardMod.UTC().Format(time.RFC3339)
+	}
+	var lastErr *inventoryError
+	if !guardOK && guardErr != nil {
+		lastErr = guardErr
+	} else if effectiveErr != nil {
+		lastErr = effectiveErr
+	} else if w.inventoryLastError != nil && !isGuardOrSnapshotError(w.inventoryLastError.Category) {
+		cp := *w.inventoryLastError
+		lastErr = &cp
+	}
+
+	var snapDevices []inventorySnapshotDevice
+	if !unavailable {
+		snapDevices = make([]inventorySnapshotDevice, 0, len(snapshot.Identities))
+		for extID, extFP := range snapshot.Identities {
+			snapDevices = append(snapDevices, inventorySnapshotDevice{
+				ExternalID:          extID,
+				ExternalFingerprint: extFP,
+				Tags:                append([]string{}, snapshot.Devices[extID]...),
+			})
+		}
+		slices.SortFunc(snapDevices, func(a, b inventorySnapshotDevice) int {
+			return strings.Compare(a.ExternalID, b.ExternalID)
+		})
+	}
+
+	approvedNodes := make([]inventoryApprovedNode, 0, len(w.state.Plan.Devices))
+	for _, id := range w.state.Plan.Devices {
+		r, ok := w.state.Receipts[id]
+		if !ok || expiredAt(r.effectiveExpiry()) {
+			continue
+		}
+		name := nodeNames[id]
+		if name == "" {
+			name = "device #" + id
+		}
+		approvedNodes = append(approvedNodes, inventoryApprovedNode{
+			NodeID:      id,
+			Name:        name,
+			Fingerprint: r.Fingerprint,
+		})
+	}
+	slices.SortFunc(approvedNodes, func(a, b inventoryApprovedNode) int {
+		if c := strings.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return strings.Compare(a.NodeID, b.NodeID)
+	})
+
+	status = &inventoryStatusView{
+		Configured:       true,
+		Source:           source,
+		GeneratedAt:      generatedAt,
+		MaxAgeSeconds:    c.MaxAgeSeconds,
+		ExpiresAt:        expiresAt,
+		GuardReady:       guardOK,
+		GuardHeartbeatAt: guardHeartbeatAt,
+		LastError:        lastErr,
+		Bindings:         bindings,
+		SnapshotDevices:  snapDevices,
+		ApprovedNodes:    approvedNodes,
+	}
+	return rules, groups, bindings, status, unavailable, counts, tags, labels
 }
