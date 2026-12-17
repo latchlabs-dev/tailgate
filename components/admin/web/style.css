@@ -2185,3 +2185,157 @@ td.select-col {
   border-left: 3px solid var(--amber, #d97706);
   padding-left: 8px;
 }
+.ssh-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.ssh-card-head h2 {
+  margin: 0 0 4px;
+}
+.ssh-card-head p {
+  margin: 0;
+  font-size: 12px;
+}
+.ssh-rule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  margin-top: 14px;
+}
+.ssh-rule-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+.ssh-rule-summary {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  color: #242622;
+  background: #fff;
+  overflow-wrap: anywhere;
+}
+.ssh-rule-reason {
+  font-size: 12px;
+  color: var(--text-muted);
+  background: #fff;
+}
+.ssh-rule-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.ssh-rule-actions .secondary,
+.ssh-rule-actions .ssh-revoke-btn {
+  padding: 5px 11px;
+  min-height: 30px;
+  font-size: 12px;
+}
+.ssh-revoke-btn {
+  border: 1px solid var(--control-border);
+  border-radius: 7px;
+  background: #fff;
+  color: #a4352d;
+  font-weight: 570;
+  white-space: nowrap;
+}
+.ssh-revoke-btn:hover {
+  background: #fff5f4;
+  color: #8f2d25;
+}
+.ssh-origin-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-muted);
+  background: #fff;
+  white-space: nowrap;
+}
+.ssh-segmented {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  background: #f3f4f2;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 14px 0;
+}
+.ssh-segmented button {
+  padding: 7px 12px;
+  min-height: 32px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: #f3f4f2;
+  color: #555d4f;
+  font-size: 12px;
+  font-weight: 550;
+}
+.ssh-segmented button:hover {
+  color: #242622;
+  background: #f3f4f2;
+}
+.ssh-segmented button[aria-selected="true"] {
+  background: #fff;
+  color: #242622;
+  border-color: var(--line);
+  box-shadow: 0 1px 2px #1b251914;
+}
+.ssh-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.ssh-grid-2 .form-field {
+  margin: 0;
+}
+.ssh-preview-box {
+  background: #f3f6f1;
+  border: 1px solid #dce4d7;
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin: 16px 0 4px;
+}
+.ssh-preview-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: #3f5949;
+  background: #f3f6f1;
+}
+.ssh-preview-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: #242622;
+  background: #f3f6f1;
+  margin-top: 5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.ssh-diff-removed {
+  border-left: 3px solid #a4352d;
+  background: #fff5f4;
+  color: #8f2d25;
+  padding: 10px 12px;
+  border-radius: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .ssh-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}

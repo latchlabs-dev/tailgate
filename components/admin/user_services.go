@@ -111,7 +111,7 @@ func (w *workflow) permissionUsersWithAccess(nodes []approvalNode, services []se
 			users[id] = &permissionUser{ID: id, Email: receipt.Original.Email, Name: name, Devices: []string{}, Services: []serviceDefinition{}, Status: "legacy"}
 		}
 	}
-	for _, pin := range w.sshIdentityAccess {
+	for _, pin := range w.allSSHIdentityAccess(nil) {
 		id := permissionIdentity("accounts.google.com/" + pin.Subject)
 		if id != "" && users[id] == nil {
 			users[id] = &permissionUser{ID: id, Email: pin.Email, Name: pin.Email, Devices: []string{}, Services: []serviceDefinition{}, Status: "legacy"}

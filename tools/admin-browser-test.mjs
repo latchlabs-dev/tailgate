@@ -4098,6 +4098,280 @@ test("Users view hides Invite, Revoke, Re-approve, and Cancel invite when workfl
   }
 });
 
+test("SSH logins card shows origin badges, hides Edit/Revoke for config-pinned rules, and creates/reviews proposals", async () => {
+  const h = await signedIn();
+  const sshWorkflow = structuredClone(workflowFixture);
+  sshWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: ["1"], status: "approved" },
+  ];
+  sshWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  sshWorkflow.plan = {
+    device_ids: ["1", "2"],
+    teams: [{ name: "ops", device_ids: ["1"] }],
+    grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:22"] }],
+  };
+  sshWorkflow.ssh_rules = [
+    {
+      type: "identity",
+      origin: "ledger",
+      source_user_id: "a".repeat(64),
+      source_email: "alice@example.com",
+      destination_id: "2",
+      user: "deploy",
+      action: "accept",
+      active: true,
+    },
+    {
+      type: "device",
+      origin: "config",
+      source_id: "1",
+      destination_id: "2",
+      user: "reviewer",
+      action: "accept",
+      active: true,
+    },
+  ];
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+
+  const rows = h.element("main").querySelectorAll(".ssh-rule-row");
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].textContent, /alice@example\.com -> prod-bastion \(#2\) as deploy · accept/);
+  assert.ok(rows[0].querySelectorAll("button").some(b => b.textContent === "Edit"));
+  assert.ok(rows[0].querySelectorAll("button").some(b => b.textContent === "Revoke"));
+  assert.match(rows[1].textContent, /dev-laptop \(#1\) -> prod-bastion \(#2\) as reviewer · accept/);
+  assert.match(rows[1].textContent, /Config-pinned/);
+  assert.equal(rows[1].querySelectorAll("button").length, 0);
+
+  // Open Add SSH rule modal and verify segmented toggle + live preview + proposal submit.
+  const addBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule");
+  assert.ok(addBtn);
+  await addBtn.dispatch("click");
+  const modal = h.element("modal");
+  assert.match(modal.textContent, /Add SSH rule/);
+  assert.match(modal.textContent, /Verified user \(identity\)/);
+  assert.match(modal.textContent, /Approved device/);
+
+  const hostInput = modal.querySelector("#ssh-host-account");
+  hostInput.value = "opsuser";
+  await hostInput.dispatch("input");
+  assert.match(modal.querySelector(".ssh-preview-line").textContent, /alice@example\.com -> prod-bastion \(#2\) as opsuser · accept · Active \(tcp:22 granted\)/);
+
+  const createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+  const proposeAction = createBtn.dispatch("click");
+  const req = h.take("/api/workflow/ssh-propose");
+  assert.equal(req.options.headers["X-CSRF-Token"], "original-csrf");
+  const body = JSON.parse(req.options.body);
+  assert.equal(body.ssh_operation, "add");
+  assert.equal(body.ssh_rule.type, "identity");
+  assert.equal(body.ssh_rule.source_user_id, "a".repeat(64));
+  assert.equal(body.ssh_rule.destination_id, "2");
+  assert.equal(body.ssh_rule.user, "opsuser");
+  assert.equal(body.ssh_rule.action, "accept");
+  assert.equal(body.ssh_rule.check_period, "");
+  req.reply({
+    ok: true,
+    proposal_id: "prop-ssh-1",
+    projected_ssh: [{ source_id: "1", destination_id: "2", user: "opsuser", action: "accept", active: true }],
+  });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: sshWorkflow });
+  await proposeAction;
+  assert.match(h.element("modal").textContent, /Review SSH rule proposal/);
+  assert.ok(h.element("modal").querySelectorAll("button").some(b => b.textContent === "Approve and apply"));
+});
+
+test("SSH add and revoke dialogs refresh workflow state on 409 conflict before retry", async () => {
+  const h = await signedIn();
+  const sshWorkflow = structuredClone(workflowFixture);
+  sshWorkflow.revision = 5;
+  sshWorkflow.inventory = "inv-old";
+  sshWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: ["1"], status: "approved" },
+  ];
+  sshWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  sshWorkflow.ssh_rules = [
+    {
+      type: "identity",
+      origin: "ledger",
+      source_user_id: "a".repeat(64),
+      source_email: "alice@example.com",
+      destination_id: "2",
+      user: "deploy",
+      action: "accept",
+      active: true,
+    },
+  ];
+  const refreshedWorkflow = structuredClone(sshWorkflow);
+  refreshedWorkflow.revision = 6;
+  refreshedWorkflow.inventory = "inv-new";
+
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+
+  // 1. Add dialog refreshes on 409 and sends updated revision/inventory on retry.
+  const addBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule");
+  await addBtn.dispatch("click");
+  const modal = h.element("modal");
+  const hostInput = modal.querySelector("#ssh-host-account");
+  hostInput.value = "opsuser";
+  await hostInput.dispatch("input");
+  const createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+
+  const firstTry = createBtn.dispatch("click");
+  const req1 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(req1.options.body).revision, 5);
+  assert.equal(JSON.parse(req1.options.body).inventory, "inv-old");
+  req1.reply({ error: "stale revision" }, 409);
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await firstTry;
+  assert.equal(createBtn.disabled, false);
+  assert.match(modal.querySelector(".modal-error").textContent, /stale revision/);
+
+  const secondTry = createBtn.dispatch("click");
+  const req2 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(req2.options.body).revision, 6);
+  assert.equal(JSON.parse(req2.options.body).inventory, "inv-new");
+  req2.reply({ ok: true, proposal_id: "prop-ssh-retry", projected_ssh: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await secondTry;
+
+  // 2. Revoke dialog refreshes on 409 and sends updated revision/inventory on retry.
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+  const revokeBtn = h.element("main").querySelectorAll(".ssh-revoke-btn")[0];
+  await revokeBtn.dispatch("click");
+  const revokeModal = h.element("modal");
+  const confirmBtn = revokeModal.querySelectorAll("button").find(b => b.textContent === "Create revoke proposal");
+
+  const revTry1 = confirmBtn.dispatch("click");
+  const rreq1 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(rreq1.options.body).revision, 5);
+  rreq1.reply({ error: "stale revision" }, 409);
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await revTry1;
+  assert.equal(confirmBtn.disabled, false);
+  assert.match(revokeModal.querySelector(".modal-error").textContent, /stale revision/);
+
+  const revTry2 = confirmBtn.dispatch("click");
+  const rreq2 = h.take("/api/workflow/ssh-propose");
+  assert.equal(JSON.parse(rreq2.options.body).revision, 6);
+  assert.equal(JSON.parse(rreq2.options.body).inventory, "inv-new");
+  rreq2.reply({ ok: true, proposal_id: "prop-ssh-rev-retry", projected_ssh: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: refreshedWorkflow });
+  await revTry2;
+});
+
+test("Revoke SSH rule opens removal confirmation dialog and sends revoke operation", async () => {
+  const h = await signedIn();
+  const sshWorkflow = structuredClone(workflowFixture);
+  sshWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: ["1"], status: "approved" },
+  ];
+  sshWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  sshWorkflow.ssh_rules = [
+    {
+      type: "identity",
+      origin: "ledger",
+      source_user_id: "a".repeat(64),
+      source_email: "alice@example.com",
+      destination_id: "2",
+      user: "deploy",
+      action: "accept",
+      active: true,
+    },
+  ];
+  h.run(`data.workflow = ${JSON.stringify(sshWorkflow)}; location.hash = "#access"; render();`);
+  const revokeBtn = h.element("main").querySelectorAll(".ssh-revoke-btn")[0];
+  await revokeBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /Revoke SSH rule/);
+  assert.match(h.element("modal").querySelector(".ssh-diff-removed").textContent, /alice@example\.com -> prod-bastion \(#2\) as deploy/);
+
+  const confirmBtn = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Create revoke proposal");
+  const revokeAction = confirmBtn.dispatch("click");
+  const req = h.take("/api/workflow/ssh-propose");
+  const body = JSON.parse(req.options.body);
+  assert.equal(body.ssh_operation, "revoke");
+  assert.equal(body.ssh_rule.user, "deploy");
+  req.reply({ ok: true, proposal_id: "prop-ssh-2", projected_ssh: [] });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: sshWorkflow });
+  await revokeAction;
+  assert.match(h.element("modal").textContent, /Review SSH rule revocation/);
+});
+
+test("SSH rule dialog disables submit with inline message when devices or users are empty and previews effective_plan", async () => {
+  const h = await signedIn();
+
+  // 1. No approved devices: submit disabled with inline message in both tabs.
+  const noDevicesWorkflow = structuredClone(workflowFixture);
+  noDevicesWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: [], status: "approved" },
+  ];
+  noDevicesWorkflow.devices = [
+    { id: "1", name: "pending-laptop", email: "alice@example.com", approved: false, eligible: true },
+  ];
+  noDevicesWorkflow.ssh_rules = [];
+  h.run(`data.workflow = ${JSON.stringify(noDevicesWorkflow)}; location.hash = "#access"; render();`);
+  await h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule").dispatch("click");
+  let modal = h.element("modal");
+  let createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+  assert.equal(createBtn.disabled, true);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, false);
+  assert.match(modal.querySelector(".ssh-availability-notice").textContent, /Approve at least one device/);
+  modal.close();
+
+  // 2. Approved devices exist, no verified users: defaults to device (enabled), switching to identity disables submit with inline notice.
+  const noUsersWorkflow = structuredClone(workflowFixture);
+  noUsersWorkflow.users = [];
+  noUsersWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  noUsersWorkflow.plan = {
+    device_ids: ["1", "2"],
+    teams: [{ name: "ops", device_ids: ["1"] }],
+    grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:22"] }],
+    device_grants: [],
+  };
+  // effective_plan removes the quarantined source device, so preview must show Inactive.
+  noUsersWorkflow.effective_plan = {
+    device_ids: ["2"],
+    teams: [{ name: "ops", device_ids: [] }],
+    grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:22"] }],
+    device_grants: [],
+  };
+  noUsersWorkflow.ssh_rules = [];
+  h.run(`data.workflow = ${JSON.stringify(noUsersWorkflow)}; location.hash = "#access"; render();`);
+  await h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule").dispatch("click");
+  modal = h.element("modal");
+  createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+  assert.equal(createBtn.disabled, false);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, true);
+  assert.match(modal.querySelector(".ssh-preview-line").textContent, /Inactive \(no tcp:22 grant in current plan\)/);
+
+  const identityTab = modal.querySelectorAll("button").find(b => b.textContent === "Verified user (identity)");
+  await identityTab.dispatch("click");
+  assert.equal(createBtn.disabled, true);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, false);
+  assert.match(modal.querySelector(".ssh-availability-notice").textContent, /No verified users/);
+
+  const deviceTab = modal.querySelectorAll("button").find(b => b.textContent === "Approved device");
+  await deviceTab.dispatch("click");
+  assert.equal(createBtn.disabled, false);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, true);
+});
+
 test("Machines shows amber Expires in Xd badges and filters via Expiring soon dropdown and qualifiers", async () => {
   const now = Date.now();
   const isoInDays = (days) => new Date(now + days * 86400000).toISOString();
