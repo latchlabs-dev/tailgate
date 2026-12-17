@@ -25,8 +25,11 @@ let data = null,
   showAllRequests = false,
   auditQuery = "",
   auditCategory = "all",
+  auditAction = "all",
   auditActor = "all",
   auditRange = "30d",
+  auditFrom = "",
+  auditTo = "",
   auditOffset = 0,
   auditLimit = 25,
   auditResult = null,
@@ -447,8 +450,11 @@ function clearProtectedState() {
   showAllRequests = false;
   auditQuery = "";
   auditCategory = "all";
+  auditAction = "all";
   auditActor = "all";
   auditRange = "30d";
+  auditFrom = "";
+  auditTo = "";
   auditOffset = 0;
   auditResult = null;
   auditReqSeq++;
@@ -6015,8 +6021,14 @@ function buildAuditParams({ includePagination = true, format = "" } = {}) {
   if (format) push("format", format);
   if (auditQuery.trim()) push("q", auditQuery.trim());
   if (auditCategory && auditCategory !== "all") push("category", auditCategory);
+  if (auditAction && auditAction !== "all") push("action", auditAction);
   if (auditActor && auditActor !== "all") push("actor", auditActor);
-  if (auditRange && auditRange !== "all") push("range", auditRange);
+  if (auditRange === "custom") {
+    if (auditFrom) push("from", auditFrom);
+    if (auditTo) push("to", auditTo);
+  } else if (auditRange && auditRange !== "all") {
+    push("range", auditRange);
+  }
   if (includePagination) {
     push("limit", auditLimit);
     push("offset", auditOffset);
@@ -6027,10 +6039,15 @@ function auditCategoryLabel(category) {
   return { access: "Access", bridge: "Bridge", device: "Device" }[category] || category || "Event";
 }
 function auditPage() {
+  const hasInvalidDateRange = () =>
+    auditRange === "custom" && Boolean(auditFrom && auditTo && auditFrom > auditTo);
+
   const exportCSV = button("Export CSV", "secondary", () => {
+    if (hasInvalidDateRange()) return;
     location.assign("/api/audit/export?" + buildAuditParams({ includePagination: false, format: "csv" }));
   });
   const exportJSON = button("Export JSON", "secondary", () => {
+    if (hasInvalidDateRange()) return;
     location.assign("/api/audit/export?" + buildAuditParams({ includePagination: false, format: "json" }));
   });
   const exportActions = el("div", { class: "audit-export-actions" }, exportCSV, exportJSON);
@@ -6051,6 +6068,11 @@ function auditPage() {
   );
   categorySelect.value = auditCategory;
 
+  const actionSelect = el(
+    "select",
+    { "aria-label": "Filter by action" },
+    el("option", { value: "all" }, "All actions"),
+  );
   const actorSelect = el(
     "select",
     { "aria-label": "Filter by actor" },
@@ -6063,8 +6085,72 @@ function auditPage() {
     el("option", { value: "7d" }, "Last 7 days"),
     el("option", { value: "24h" }, "Last 24 hours"),
     el("option", { value: "all" }, "All time"),
+    el("option", { value: "custom" }, "Custom range"),
   );
   rangeSelect.value = auditRange;
+
+  const fromInput = el("input", {
+    type: "date",
+    id: "audit-date-from",
+    value: auditFrom,
+  });
+  const toInput = el("input", {
+    type: "date",
+    id: "audit-date-to",
+    value: auditTo,
+  });
+  const dateRangeRow = el(
+    "div",
+    { class: "audit-date-range" },
+    el("div", { class: "audit-date-field" }, el("label", { for: "audit-date-from" }, "From"), fromInput),
+    el("div", { class: "audit-date-field" }, el("label", { for: "audit-date-to" }, "To"), toInput),
+  );
+
+  const hasActiveFilters = () =>
+    Boolean(
+      auditQuery.trim() ||
+        auditCategory !== "all" ||
+        auditAction !== "all" ||
+        auditActor !== "all" ||
+        auditRange !== "30d" ||
+        auditFrom ||
+        auditTo,
+    );
+
+  const secondaryRow = el("div", { class: "audit-toolbar-secondary" });
+  const clearBtn = button("Clear filters", "secondary clear-filters", () => {
+    auditQuery = "";
+    auditCategory = "all";
+    auditAction = "all";
+    auditActor = "all";
+    auditRange = "30d";
+    auditFrom = "";
+    auditTo = "";
+    auditOffset = 0;
+    searchInput.value = "";
+    categorySelect.value = "all";
+    actionSelect.value = "all";
+    actorSelect.value = "all";
+    rangeSelect.value = "30d";
+    fromInput.value = "";
+    toInput.value = "";
+    syncFilterControls();
+    loadAudit();
+    searchInput.focus();
+  });
+  secondaryRow.append(dateRangeRow, clearBtn);
+
+  const syncFilterControls = () => {
+    const isCustom = auditRange === "custom";
+    const active = hasActiveFilters();
+    const invalidRange = hasInvalidDateRange();
+    dateRangeRow.hidden = !isCustom;
+    clearBtn.hidden = !active;
+    secondaryRow.hidden = !isCustom && !active;
+    exportCSV.disabled = invalidRange;
+    exportJSON.disabled = invalidRange;
+  };
+  syncFilterControls();
 
   const body = el("tbody");
   const statusContainer = el("div", { class: "audit-status" });
@@ -6090,11 +6176,20 @@ function auditPage() {
     );
     actorSelect.value = auditActor;
   };
+  const populateActions = (actions) => {
+    const list = [...new Set([...(actions || []), ...(auditAction !== "all" ? [auditAction] : [])])];
+    actionSelect.replaceChildren(
+      el("option", { value: "all" }, "All actions"),
+      ...list.map((a) => el("option", { value: a }, a)),
+    );
+    actionSelect.value = auditAction;
+  };
 
   const renderRows = (res) => {
     statusContainer.replaceChildren();
     body.replaceChildren();
     populateActors(res.actors);
+    populateActions(res.actions);
     const events = res.events || [];
     const total = res.total || 0;
     if (!events.length) {
@@ -6133,6 +6228,16 @@ function auditPage() {
   const loadAudit = async () => {
     const epoch = authEpoch;
     const seq = ++auditReqSeq;
+    if (hasInvalidDateRange()) {
+      body.replaceChildren();
+      statusContainer.replaceChildren(
+        el("div", { class: "error", role: "alert" }, "From date must not be after To date."),
+      );
+      summary.textContent = "Invalid date range";
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      return;
+    }
     try {
       const res = await request("/api/audit?" + buildAuditParams({ includePagination: true }));
       if (epoch !== authEpoch || seq !== auditReqSeq) return;
@@ -6151,21 +6256,49 @@ function auditPage() {
   searchInput.addEventListener("input", () => {
     auditQuery = searchInput.value;
     auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   categorySelect.addEventListener("change", () => {
     auditCategory = categorySelect.value;
     auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  actionSelect.addEventListener("change", () => {
+    auditAction = actionSelect.value;
+    auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   actorSelect.addEventListener("change", () => {
     auditActor = actorSelect.value;
     auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   rangeSelect.addEventListener("change", () => {
     auditRange = rangeSelect.value;
+    if (auditRange !== "custom") {
+      auditFrom = "";
+      auditTo = "";
+      fromInput.value = "";
+      toInput.value = "";
+    }
     auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  fromInput.addEventListener("change", () => {
+    auditFrom = fromInput.value;
+    auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  toInput.addEventListener("change", () => {
+    auditTo = toInput.value;
+    auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
 
@@ -6194,8 +6327,13 @@ function auditPage() {
     el(
       "div",
       { class: "audit-toolbar" },
-      el("div", { class: "search audit-search" }, el("span", { "aria-hidden": "true" }, "⌕"), searchInput),
-      el("div", { class: "audit-filters" }, categorySelect, actorSelect, rangeSelect),
+      el(
+        "div",
+        { class: "audit-toolbar-primary" },
+        el("div", { class: "search audit-search" }, el("span", { "aria-hidden": "true" }, "⌕"), searchInput),
+        el("div", { class: "audit-filters" }, categorySelect, actionSelect, actorSelect, rangeSelect),
+      ),
+      secondaryRow,
     ),
     statusContainer,
     el("div", { class: "table-scroll audit-table-scroll" }, table),
@@ -6207,7 +6345,10 @@ function auditPage() {
     ),
   );
 
-  if (auditResult) populateActors(auditResult.actors);
+  if (auditResult) {
+    populateActors(auditResult.actors);
+    populateActions(auditResult.actions);
+  }
   loadAudit();
 
   return el(

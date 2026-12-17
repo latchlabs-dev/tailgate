@@ -233,7 +233,7 @@ installed with `--config-service-file` and `--allow-config-changes`.
 
 ## Audit logs and durable device audit persistence
 
-The **Audit logs** tab merges access approval (`workflow`), migration bridge (`bridge`), and device lifecycle (`rename`, `expire`, `delete`) audit events with search, filtering, pagination, and CSV/JSON export. Add `--device-audit-file /var/lib/tailgate-admin/device-audit.json` to persist device lifecycle events across restarts in an owner-only, fsynced, bounded JSON store (up to 512 entries); provision its parent directory with mode `0700` owned by the service user. Without `--device-audit-file`, device audit entries live only in memory and reset on restart.
+The **Audit logs** tab merges access approval (`workflow`, including member self-service requests), migration bridge (`bridge`), and device lifecycle and route-update (`device-renamed`, `device-expired`, `device-deleted`, `device-routes-updated`) audit events with search, category/action/actor/date-range (`from`/`to`) filtering, pagination, and CSV/JSON export. Route-change approvals are recorded in the device audit store (`category=device`) with structured added/removed CIDR diffs rather than in the workflow ledger (`approvals.json`). Add `--device-audit-file /var/lib/tailgate-admin/device-audit.json` to persist device lifecycle and route-update events across restarts in an owner-only, fsynced, bounded JSON store (up to 512 entries); provision its parent directory with mode `0700` owned by the service user. Without `--device-audit-file`, device audit entries (including `device-routes-updated`, even when `--workflow-config-file` is configured) live only in memory and reset on restart.
 
 ## Device model and operating-system metadata
 

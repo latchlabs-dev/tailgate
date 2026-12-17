@@ -20,12 +20,14 @@ const (
 )
 
 type deviceAudit struct {
-	At       string `json:"at"`
-	Actor    string `json:"actor"`
-	Action   string `json:"action"`
-	DeviceID string `json:"device_id"`
-	Device   string `json:"device"`
-	NewName  string `json:"new_name,omitempty"`
+	At            string   `json:"at"`
+	Actor         string   `json:"actor"`
+	Action        string   `json:"action"`
+	DeviceID      string   `json:"device_id"`
+	Device        string   `json:"device"`
+	NewName       string   `json:"new_name,omitempty"`
+	AddedRoutes   []string `json:"added_routes,omitempty"`
+	RemovedRoutes []string `json:"removed_routes,omitempty"`
 }
 
 type deviceAuditState struct {
@@ -56,6 +58,8 @@ type auditEvent struct {
 	DeviceID        string   `json:"device_id,omitempty"`
 	DeviceName      string   `json:"device_name,omitempty"`
 	NewName         string   `json:"new_name,omitempty"`
+	AddedRoutes     []string `json:"added_routes,omitempty"`
+	RemovedRoutes   []string `json:"removed_routes,omitempty"`
 }
 
 type auditQuery struct {
@@ -255,6 +259,18 @@ func formatDeviceDetails(e deviceAudit) string {
 		return fmt.Sprintf("Enabled key expiry for %s (#%s)", name, e.DeviceID)
 	case "device-deleted":
 		return fmt.Sprintf("Deleted %s (#%s)", name, e.DeviceID)
+	case "device-routes-updated":
+		var diffs []string
+		for _, r := range e.AddedRoutes {
+			diffs = append(diffs, "+"+r)
+		}
+		for _, r := range e.RemovedRoutes {
+			diffs = append(diffs, "-"+r)
+		}
+		if len(diffs) > 0 {
+			return fmt.Sprintf("Updated routes for %s (#%s) · %s", name, e.DeviceID, strings.Join(diffs, ", "))
+		}
+		return fmt.Sprintf("Updated routes for %s (#%s) · no changes", name, e.DeviceID)
 	default:
 		return fmt.Sprintf("%s %s (#%s)", e.Action, name, e.DeviceID)
 	}
@@ -296,12 +312,42 @@ func (a *app) collectAuditEvents() []auditEvent {
 	if a.workflow != nil {
 		a.workflow.mu.RLock()
 		wfAudit := append([]workflowAudit{}, a.workflow.state.Audit...)
+		wfMemberAudit := append([]workflowAudit{}, a.workflow.state.MemberAudit...)
 		a.workflow.mu.RUnlock()
 		for i, e := range wfAudit {
 			seq++
+			category := "access"
+			details := formatWorkflowDetails(e)
+			deviceID := ""
+			if e.Action == "device-routes-updated" {
+				category = "device"
+				deviceID = e.Proposal
+				if e.Detail != "" {
+					details = e.Detail
+				}
+			}
 			items = append(items, sortableAuditEvent{
 				event: auditEvent{
 					ID:       fmt.Sprintf("access-%d-%d", e.Revision, i),
+					At:       e.At,
+					Category: category,
+					Action:   e.Action,
+					Actor:    e.Actor,
+					Target:   e.Proposal,
+					Details:  details,
+					Revision: e.Revision,
+					Proposal: e.Proposal,
+					DeviceID: deviceID,
+				},
+				ts:  parseAuditTime(e.At),
+				seq: seq,
+			})
+		}
+		for i, e := range wfMemberAudit {
+			seq++
+			items = append(items, sortableAuditEvent{
+				event: auditEvent{
+					ID:       fmt.Sprintf("member-access-%d-%d", e.Revision, i),
 					At:       e.At,
 					Category: "access",
 					Action:   e.Action,
@@ -362,9 +408,11 @@ func (a *app) collectAuditEvents() []auditEvent {
 				Actor:      e.Actor,
 				Target:     e.Device,
 				Details:    formatDeviceDetails(e),
-				DeviceID:   e.DeviceID,
-				DeviceName: e.Device,
-				NewName:    e.NewName,
+				DeviceID:      e.DeviceID,
+				DeviceName:    e.Device,
+				NewName:       e.NewName,
+				AddedRoutes:   e.AddedRoutes,
+				RemovedRoutes: e.RemovedRoutes,
 			},
 			ts:  parseAuditTime(e.At),
 			seq: seq,
@@ -473,6 +521,9 @@ func parseAuditQuery(r *http.Request) (auditQuery, error) {
 		}
 		res.To = &t
 	}
+	if res.From != nil && res.To != nil && res.From.After(*res.To) {
+		return res, errors.New("from date must not be after to date")
+	}
 	if limitRaw := strings.TrimSpace(q.Get("limit")); limitRaw != "" {
 		v, err := strconv.Atoi(limitRaw)
 		if err != nil || v < 1 || v > maxAuditRetention {
@@ -527,6 +578,8 @@ func matchesAuditQuery(e auditEvent, f auditQuery) bool {
 			e.NewName,
 			strings.Join(e.AddedAccounts, " "),
 			strings.Join(e.RemovedAccounts, " "),
+			strings.Join(e.AddedRoutes, " "),
+			strings.Join(e.RemovedRoutes, " "),
 		}, " "))
 		if !strings.Contains(haystack, needle) {
 			return false
@@ -686,6 +739,14 @@ func seedDemoAudit(a *app) {
 					Device:   "build-01",
 					NewName:  "build-prod-01",
 				},
+				{
+					At:          now.Add(-20 * time.Minute).Format(time.RFC3339),
+					Actor:       "alice@example.com",
+					Action:      "device-routes-updated",
+					DeviceID:    "4",
+					Device:      "exit-london",
+					AddedRoutes: []string{"10.30.0.0/16"},
+				},
 			},
 		},
 	}
@@ -727,6 +788,13 @@ func seedDemoAudit(a *app) {
 			Actor:    "alice@example.com",
 			Action:   "approved",
 			Proposal: "prop-42",
+			Revision: 19,
+		},
+		{
+			At:       now.Add(-30 * time.Minute).Format(time.RFC3339),
+			Actor:    "carol@example.com",
+			Action:   "company-requested",
+			Proposal: "req-14",
 			Revision: 19,
 		},
 	}
