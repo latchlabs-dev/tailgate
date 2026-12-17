@@ -1,6 +1,7 @@
 "use strict";
 (() => {
   const PLATFORMS = ["macOS", "Windows", "Linux", "iOS", "Android"];
+  const LINUX_SERVER_PLATFORM = "Linux server";
   let panelCounter = 0;
 
   const el = (tag, attrs = {}, ...children) => {
@@ -29,6 +30,17 @@
     if (/Macintosh|Mac OS X|MacPPC|Mac68K/i.test(ua)) return "macOS";
     if (/Linux|X11|CrOS/i.test(ua)) return "Linux";
     return "macOS";
+  }
+
+  function platformForDevice(os, userAgent) {
+    const raw = typeof os === "string" ? os.trim() : "";
+    if (!raw) return detectPlatform(userAgent);
+    if (/^(ios|iphone|ipad|ipados|tvos)\b|iPhone|iPad|iPod|\biOS\b/i.test(raw)) return "iOS";
+    if (/android/i.test(raw)) return "Android";
+    if (/windows|\bwin(32|64)?\b/i.test(raw)) return "Windows";
+    if (/macos|darwin|mac\s*os|osx/i.test(raw)) return "macOS";
+    if (/linux|ubuntu|debian|fedora|centos|rhel|arch|alpine|nixos|chrome\s*os|cros/i.test(raw)) return "Linux";
+    return detectPlatform(userAgent);
   }
 
   function selectElementText(targetElement) {
@@ -81,7 +93,65 @@
     }
   }
 
-  function platformSpec(platform, controlURL) {
+  function platformSpec(platform, controlURL, mode = "setup") {
+    if (mode === "reauth") {
+      switch (platform) {
+        case "Windows":
+          return {
+            guidance:
+              "Open PowerShell or Command Prompt and run this command (if you use multiple Tailscale accounts, switch to your company profile first):",
+            command: "tailscale up --force-reauth",
+            copyLabel: "Copy command",
+            copiedName: "Windows command",
+            mobile: false,
+          };
+        case "Linux":
+          return {
+            guidance:
+              "Open your terminal and run this command (if you use multiple Tailscale accounts, switch to your company profile first):",
+            command: "sudo tailscale up --force-reauth",
+            copyLabel: "Copy command",
+            copiedName: "Linux command",
+            mobile: false,
+          };
+        case "iOS":
+          return {
+            guidance: "Re-authenticate this device in the Tailscale app on your iPhone or iPad:",
+            steps: [
+              "Open Tailscale on your iPhone or iPad.",
+              "Tap the expired-key prompt or open Settings → Accounts and select Re-authenticate (or Sign in again).",
+              "Confirm the company server URL below and sign in with your company Google account.",
+            ],
+            command: controlURL,
+            copyLabel: "Copy server URL",
+            copiedName: "Server URL",
+            mobile: true,
+          };
+        case "Android":
+          return {
+            guidance: "Re-authenticate this device in the Tailscale app on your Android device:",
+            steps: [
+              "Open Tailscale on your Android device.",
+              "Tap the expired-key prompt or open Settings → Accounts and select Re-authenticate (or Sign in again).",
+              "Confirm the company server URL below and sign in with your company Google account.",
+            ],
+            command: controlURL,
+            copyLabel: "Copy server URL",
+            copiedName: "Server URL",
+            mobile: true,
+          };
+        case "macOS":
+        default:
+          return {
+            guidance:
+              "Open Terminal on your Mac and run this command (if you use multiple Tailscale accounts, switch to your company profile first):",
+            command: "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth",
+            copyLabel: "Copy command",
+            copiedName: "macOS command",
+            mobile: false,
+          };
+      }
+    }
     switch (platform) {
       case "Windows":
         return {
@@ -100,6 +170,16 @@
           copyLabel: "Copy command",
           copiedName: "Linux command",
           mobile: false,
+        };
+      case "Linux server":
+        return {
+          guidance:
+            "Enroll an unattended Linux server using a scoped pre-auth key from Settings.",
+          command: `sudo tailscale up --login-server=${controlURL} --auth-key=<pre-auth-key>`,
+          copyLabel: "Copy command",
+          copiedName: "Linux server command",
+          mobile: false,
+          headless: true,
         };
       case "iOS":
         return {
@@ -143,11 +223,21 @@
   function renderOnboardingPanel(options = {}) {
     const {
       controlURL = "",
+      mode = "setup",
       onStatus = null,
       onPlatformChange = null,
       userAgent,
       initialPlatform,
+      includeLinuxServer = false,
+      workflowActive = false,
+      keyWrites = true,
+      onNavigateSettings = null,
     } = options;
+    const panelMode = mode === "reauth" ? "reauth" : "setup";
+    const availablePlatforms =
+      includeLinuxServer && panelMode !== "reauth"
+        ? [...PLATFORMS, LINUX_SERVER_PLATFORM]
+        : PLATFORMS;
     const prefix = `onboarding-${++panelCounter}`;
     const panelId = `${prefix}-panel`;
 
@@ -205,7 +295,7 @@
     const guidanceEl = el("p", { class: "onboarding-guidance" });
     const mobileStepsEl = el("ol", { class: "onboarding-mobile-steps" });
     const commandCode = el("code", { class: "onboarding-command" });
-    let activeSpec = platformSpec("macOS", controlURL);
+    let activeSpec = platformSpec("macOS", controlURL, panelMode);
 
     const copyCommandButton = el(
       "button",
@@ -230,6 +320,48 @@
       el("div", { class: "onboarding-command-actions" }, copyCommandButton),
     );
 
+    const settingsLink = el(
+      "a",
+      {
+        href: "#settings",
+        class: "onboarding-settings-link",
+        onclick: (event) => {
+          if (typeof onNavigateSettings === "function") {
+            event.preventDefault();
+            onNavigateSettings();
+          }
+        },
+      },
+      keyWrites
+        ? "Generate a pre-auth key in Settings"
+        : "View scoped pre-auth keys in Settings",
+    );
+    const serverNoteEl = el(
+      "div",
+      { class: "onboarding-server-note", hidden: true },
+      el(
+        "p",
+        {},
+        keyWrites
+          ? "Need a scoped enrollment key? "
+          : "Pre-auth key generation is read-only here. ",
+        settingsLink,
+        ".",
+      ),
+      el(
+        "p",
+        {},
+        "On shared hosts, store the key in a 0600 file and pass --auth-key=file:/path/to/key instead of exposing it in shell history or process lists.",
+      ),
+      workflowActive
+        ? el(
+            "p",
+            { class: "onboarding-workflow-note" },
+            "Approval workflow is active: pre-tagged servers also require a workload pin before they can be reviewed and granted access.",
+          )
+        : null,
+    );
+
     const tabpanel = el(
       "div",
       {
@@ -240,17 +372,18 @@
       guidanceEl,
       mobileStepsEl,
       commandBox,
+      serverNoteEl,
     );
 
     const tabButtons = [];
     let activePlatform =
-      initialPlatform && PLATFORMS.includes(initialPlatform)
+      initialPlatform && availablePlatforms.includes(initialPlatform)
         ? initialPlatform
         : detectPlatform(userAgent);
 
     const selectPlatform = (platform, { focus = false, notify = false } = {}) => {
-      activePlatform = PLATFORMS.includes(platform) ? platform : "macOS";
-      activeSpec = platformSpec(activePlatform, controlURL);
+      activePlatform = availablePlatforms.includes(platform) ? platform : "macOS";
+      activeSpec = platformSpec(activePlatform, controlURL, panelMode);
       let activeTabId = "";
       for (const item of tabButtons) {
         const selected = item.platform === activePlatform;
@@ -272,6 +405,7 @@
         mobileStepsEl.hidden = true;
         mobileStepsEl.replaceChildren();
       }
+      serverNoteEl.hidden = !activeSpec.headless;
       commandCode.textContent = activeSpec.command;
       copyCommandButton.textContent = activeSpec.copyLabel;
       if (notify && typeof onPlatformChange === "function") {
@@ -279,8 +413,8 @@
       }
     };
 
-    PLATFORMS.forEach((platform, index) => {
-      const tabId = `${prefix}-tab-${platform.toLowerCase()}`;
+    availablePlatforms.forEach((platform, index) => {
+      const tabId = `${prefix}-tab-${platform.toLowerCase().replace(/\s+/g, "-")}`;
       const tabButton = el(
         "button",
         {
@@ -295,14 +429,21 @@
           onclick: () => selectPlatform(platform, { notify: true }),
           onkeydown: (event) => {
             let nextIndex = null;
-            if (event.key === "ArrowRight") nextIndex = (index + 1) % PLATFORMS.length;
+            if (event.key === "ArrowRight")
+              nextIndex = (index + 1) % availablePlatforms.length;
             else if (event.key === "ArrowLeft")
-              nextIndex = (index - 1 + PLATFORMS.length) % PLATFORMS.length;
+              nextIndex =
+                (index - 1 + availablePlatforms.length) %
+                availablePlatforms.length;
             else if (event.key === "Home") nextIndex = 0;
-            else if (event.key === "End") nextIndex = PLATFORMS.length - 1;
+            else if (event.key === "End")
+              nextIndex = availablePlatforms.length - 1;
             if (nextIndex !== null) {
               event.preventDefault();
-              selectPlatform(PLATFORMS[nextIndex], { focus: true, notify: true });
+              selectPlatform(availablePlatforms[nextIndex], {
+                focus: true,
+                notify: true,
+              });
             }
           },
         },
@@ -327,6 +468,7 @@
   globalThis.TailgateOnboarding = {
     PLATFORMS,
     detectPlatform,
+    platformForDevice,
     copyText,
     renderOnboardingPanel,
   };

@@ -33,7 +33,7 @@ Supply a separately generated administrator login token of at least 32 character
   --config-file /private/path/headscale.json
 ```
 
-Defaults to read-only connected mode. Add `--allow-device-changes` only when intentionally enabling rename, expire and remove. The UI requires the current device name as confirmation before expiring/removing. Headscale remains authoritative and can reject an operation. The adapter is qualified against **Headscale 0.29.7**; do not assume other API versions are interchangeable.
+Defaults to read-only connected mode. Add `--allow-device-changes` only when intentionally enabling rename, expire and remove. Add `--allow-key-changes` only when intentionally enabling scoped pre-auth key creation and revocation in Settings. The UI requires the current device name as confirmation before expiring/removing. Headscale remains authoritative and can reject an operation. The adapter is qualified against **Headscale 0.29.7**; do not assume other API versions are interchangeable.
 
 The config reader supports the renderer's **JSON** configuration, not arbitrary YAML. It projects only DNS, control URL, relay-map source and file-backed policy information. The config and its policy/record files must be readable by the process. Missing configuration is shown as unavailable. Config changes are displayed on refresh; this UI does not apply or reload them. REST does not expose client hardware or OS/version in this pinned node representation. Configure the optional device metadata collector below to display these fields for live devices.
 
@@ -233,7 +233,7 @@ installed with `--config-service-file` and `--allow-config-changes`.
 
 ## Audit logs and durable device audit persistence
 
-The **Audit logs** tab merges access approval (`workflow`), migration bridge (`bridge`), and device lifecycle (`rename`, `expire`, `delete`) audit events with search, filtering, pagination, and CSV/JSON export. Add `--device-audit-file /var/lib/tailgate-admin/device-audit.json` to persist device lifecycle events across restarts in an owner-only, fsynced, bounded JSON store (up to 512 entries); provision its parent directory with mode `0700` owned by the service user. Without `--device-audit-file`, device audit entries live only in memory and reset on restart.
+The **Audit logs** tab merges access approval (`workflow`, including member self-service requests), migration bridge (`bridge`), and device lifecycle and route-update (`device-renamed`, `device-expired`, `device-deleted`, `device-routes-updated`) audit events with search, category/action/actor/date-range (`from`/`to`) filtering, pagination, and CSV/JSON export. Route-change approvals are recorded in the device audit store (`category=device`) with structured added/removed CIDR diffs rather than in the workflow ledger (`approvals.json`). Add `--device-audit-file /var/lib/tailgate-admin/device-audit.json` to persist device lifecycle and route-update events across restarts in an owner-only, fsynced, bounded JSON store (up to 512 entries); provision its parent directory with mode `0700` owned by the service user. Without `--device-audit-file`, device audit entries (including `device-routes-updated`, even when `--workflow-config-file` is configured) live only in memory and reset on restart.
 
 ## Device model and operating-system metadata
 
@@ -306,7 +306,7 @@ An exporter publishes this format with its actual UTC collection time. Place the
 }
 ```
 
-The normal approval monitor checks the snapshot every 30 seconds. Membership and binding changes in private configuration take effect after the administrator service reloads its configuration on restart. Expiry, an unreadable snapshot, deletion, or a fingerprint mismatch withdraws the affected inventory-derived grants. The controller checks and reads back policy updates through its existing single-writer workflow. Removing this configuration withdraws its saved grants on reconciliation. A stopped controller cannot push revocations.
+The normal approval monitor checks the snapshot every 30 seconds. Administrators with `--allow-access-changes` can also add, edit, and remove inventory groups, device bindings, and tag rules directly from the Inventory access card on `#access` through reviewed approval proposals without restarting `tailgate-admin` or dropping active sessions. When a console-approved policy is saved in `approvals.json` (`inventory_policy`), it takes precedence over the seed groups, bindings, and rules in `workflow.json`, while `snapshot`, `max_age_seconds`, and `publisher_uid` remain host-managed in private `workflow.json`. Expiry, an unreadable snapshot, deletion, or a fingerprint mismatch withdraws the affected inventory-derived grants and surfaces diagnostics in `#access`. The controller checks and reads back policy updates through its existing single-writer workflow. Removing this configuration withdraws its saved grants on reconciliation. A stopped controller cannot push revocations.
 
 ### Independent inventory expiry
 
