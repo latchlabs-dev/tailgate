@@ -695,6 +695,55 @@ func (a *app) config() (settings, string, bool) {
 	}
 	return s, policy, true
 }
+func snapshotETag(s snapshot) string {
+	s.UpdatedAt = ""
+	b, err := json.Marshal(s)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return fmt.Sprintf(`"%x"`, sum)
+}
+
+func stripWeakETag(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if strings.HasPrefix(tag, "W/") {
+		return strings.TrimSpace(tag[2:])
+	}
+	return tag
+}
+
+func etagMatches(values []string, etag string) bool {
+	if etag == "" {
+		return false
+	}
+	target := stripWeakETag(etag)
+	for _, header := range values {
+		for _, part := range strings.Split(header, ",") {
+			candidate := strings.TrimSpace(part)
+			if candidate == "" {
+				continue
+			}
+			if candidate == "*" || stripWeakETag(candidate) == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func respondSnapshot(w http.ResponseWriter, r *http.Request, data snapshot) {
+	etag := snapshotETag(data)
+	if etag != "" {
+		w.Header().Set("ETag", etag)
+		if etagMatches(r.Header.Values("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	respond(w, 200, data)
+}
+
 func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	if a.o.demo {
 		a.mu.Lock()
@@ -702,7 +751,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		data := a.demo
 		data.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		data.Bridge = a.bridgeSnapshot()
-		respond(w, 200, data)
+		respondSnapshot(w, r, data)
 		return
 	}
 	s, p, ok := a.config()
@@ -803,7 +852,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	for i := range users.Users {
 		users.Users[i].Role = a.userRole(users.Users[i].Email)
 	}
-	respond(w, 200, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
+	respondSnapshot(w, r, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
 }
 
 var idPattern = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
