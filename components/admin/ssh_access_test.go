@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -513,5 +514,162 @@ func TestResolveVerifiedGoogleUserChecksLatestReviewedRequest(t *testing.T) {
 	email, subj, ok := w.resolveVerifiedGoogleUser(nil, userID)
 	if !ok || email != "carol@example.com" || subj != subject {
 		t.Fatalf("expected user with latest approved request to resolve, got ok=%v email=%q subj=%q", ok, email, subj)
+	}
+}
+
+func TestSSHProposeFailedStoreWriteLeavesStateUnchanged(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	aliceID := permissionIdentity("accounts.google.com/subject-1")
+	v, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proposalsBefore := len(w.state.Proposals)
+	auditBefore := len(w.state.Audit)
+	origPath := w.store.path
+	w.store.path = filepath.Join(t.TempDir(), "nonexistent-dir", "state.json")
+	defer func() { w.store.path = origPath }()
+
+	r := f.request("ssh-propose", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule": map[string]any{
+			"type":           "identity",
+			"source_user_id": aliceID,
+			"destination_id": "2",
+			"user":           "deploy",
+			"action":         "accept",
+		},
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+	})
+	if r.Code != 409 {
+		t.Fatalf("expected 409 on store.write failure, got %d: %s", r.Code, r.Body.String())
+	}
+	if len(w.state.Proposals) != proposalsBefore {
+		t.Fatalf("w.state.Proposals mutated on failed write: before=%d after=%d", proposalsBefore, len(w.state.Proposals))
+	}
+	if len(w.state.Audit) != auditBefore {
+		t.Fatalf("w.state.Audit mutated on failed write: before=%d after=%d", auditBefore, len(w.state.Audit))
+	}
+}
+
+func TestSSHProposeRejectsQuarantinedAndExpiredDevices(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	aliceID := permissionIdentity("accounts.google.com/subject-1")
+	v, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertRejected := func(name string, rule map[string]any, wantSubstr string) {
+		t.Helper()
+		r := f.request("ssh-propose", map[string]any{
+			"ssh_operation": "add",
+			"ssh_rule":      rule,
+			"revision":      v.Revision,
+			"inventory":     v.Inventory,
+		})
+		if r.Code != 409 {
+			t.Fatalf("%s: expected 409, got %d: %s", name, r.Code, r.Body.String())
+		}
+		if !strings.Contains(strings.ToLower(r.Body.String()), strings.ToLower(wantSubstr)) {
+			t.Fatalf("%s: expected error containing %q, got %s", name, wantSubstr, r.Body.String())
+		}
+	}
+
+	// Quarantined destination rejects both identity and device SSH rules.
+	w.state.Quarantined = map[string]quarantinedDevice{"2": {Reason: "key drift"}}
+	assertRejected("quarantined destination (identity)", map[string]any{
+		"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "accept",
+	}, "quarantined")
+	assertRejected("quarantined destination (device)", map[string]any{
+		"type": "device", "source_id": "1", "destination_id": "2", "user": "deploy", "action": "accept",
+	}, "quarantined")
+
+	// Quarantined source rejects device SSH rules.
+	w.state.Quarantined = map[string]quarantinedDevice{"1": {Reason: "key drift"}}
+	assertRejected("quarantined source (device)", map[string]any{
+		"type": "device", "source_id": "1", "destination_id": "2", "user": "deploy", "action": "accept",
+	}, "quarantined")
+	w.state.Quarantined = nil
+
+	// Expired destination receipt rejects both identity and device SSH rules.
+	origDst := w.state.Receipts["2"]
+	expiredDst := origDst
+	expiredDst.Expiry = "2020-01-01T00:00:00Z"
+	w.state.Receipts["2"] = expiredDst
+	assertRejected("expired destination (identity)", map[string]any{
+		"type": "identity", "source_user_id": aliceID, "destination_id": "2", "user": "deploy", "action": "accept",
+	}, "expired")
+	assertRejected("expired destination (device)", map[string]any{
+		"type": "device", "source_id": "1", "destination_id": "2", "user": "deploy", "action": "accept",
+	}, "expired")
+	w.state.Receipts["2"] = origDst
+
+	// Expired source receipt rejects device SSH rules.
+	origSrc := w.state.Receipts["1"]
+	expiredSrc := origSrc
+	expiredSrc.Expiry = "2020-01-01T00:00:00Z"
+	w.state.Receipts["1"] = expiredSrc
+	assertRejected("expired source (device)", map[string]any{
+		"type": "device", "source_id": "1", "destination_id": "2", "user": "deploy", "action": "accept",
+	}, "expired")
+	w.state.Receipts["1"] = origSrc
+}
+
+func TestSSHProposeRejectsPrivilegedTCP22IdentityRuleAllowsDeviceRule(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Services = []serviceDefinition{
+		{Name: "Bastion SSH", Destination: "2", Port: "tcp:22", Privileged: true},
+	}
+	aliceID := permissionIdentity("accounts.google.com/subject-1")
+	v, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Identity SSH rule targeting a privileged tcp:22 destination must be rejected.
+	r := f.request("ssh-propose", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule": map[string]any{
+			"type":           "identity",
+			"source_user_id": aliceID,
+			"destination_id": "2",
+			"user":           "deploy",
+			"action":         "accept",
+		},
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+	})
+	if r.Code != 409 {
+		t.Fatalf("expected 409 for privileged tcp:22 identity rule, got %d: %s", r.Code, r.Body.String())
+	}
+	bodyLower := strings.ToLower(r.Body.String())
+	if !strings.Contains(bodyLower, "privileged") || !strings.Contains(bodyLower, "device") {
+		t.Fatalf("expected error directing admin to use per-device SSH rule, got %s", r.Body.String())
+	}
+
+	// Explicit per-device SSH rule targeting the same privileged tcp:22 destination must succeed.
+	r = f.request("ssh-propose", map[string]any{
+		"ssh_operation": "add",
+		"ssh_rule": map[string]any{
+			"type":           "device",
+			"source_id":      "1",
+			"destination_id": "2",
+			"user":           "deploy",
+			"action":         "accept",
+		},
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+	})
+	if r.Code != 200 {
+		t.Fatalf("expected 200 for per-device SSH rule on privileged tcp:22 destination, got %d: %s", r.Code, r.Body.String())
 	}
 }

@@ -3396,3 +3396,66 @@ test("Revoke SSH rule opens removal confirmation dialog and sends revoke operati
   assert.match(h.element("modal").textContent, /Review SSH rule revocation/);
 });
 
+test("SSH rule dialog disables submit with inline message when devices or users are empty and previews effective_plan", async () => {
+  const h = await signedIn();
+
+  // 1. No approved devices: submit disabled with inline message in both tabs.
+  const noDevicesWorkflow = structuredClone(workflowFixture);
+  noDevicesWorkflow.users = [
+    { id: "a".repeat(64), email: "alice@example.com", name: "Alice", device_ids: [], status: "approved" },
+  ];
+  noDevicesWorkflow.devices = [
+    { id: "1", name: "pending-laptop", email: "alice@example.com", approved: false, eligible: true },
+  ];
+  noDevicesWorkflow.ssh_rules = [];
+  h.run(`data.workflow = ${JSON.stringify(noDevicesWorkflow)}; location.hash = "#access"; render();`);
+  await h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule").dispatch("click");
+  let modal = h.element("modal");
+  let createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+  assert.equal(createBtn.disabled, true);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, false);
+  assert.match(modal.querySelector(".ssh-availability-notice").textContent, /Approve at least one device/);
+  modal.close();
+
+  // 2. Approved devices exist, no verified users: defaults to device (enabled), switching to identity disables submit with inline notice.
+  const noUsersWorkflow = structuredClone(workflowFixture);
+  noUsersWorkflow.users = [];
+  noUsersWorkflow.devices = [
+    { id: "1", name: "dev-laptop", email: "alice@example.com", approved: true, eligible: true },
+    { id: "2", name: "prod-bastion", email: "ops@example.com", approved: true, eligible: true },
+  ];
+  noUsersWorkflow.plan = {
+    device_ids: ["1", "2"],
+    teams: [{ name: "ops", device_ids: ["1"] }],
+    grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:22"] }],
+    device_grants: [],
+  };
+  // effective_plan removes the quarantined source device, so preview must show Inactive.
+  noUsersWorkflow.effective_plan = {
+    device_ids: ["2"],
+    teams: [{ name: "ops", device_ids: [] }],
+    grants: [{ team: "ops", destination_ids: ["2"], ports: ["tcp:22"] }],
+    device_grants: [],
+  };
+  noUsersWorkflow.ssh_rules = [];
+  h.run(`data.workflow = ${JSON.stringify(noUsersWorkflow)}; location.hash = "#access"; render();`);
+  await h.element("main").querySelectorAll("button").find(b => b.textContent === "Add SSH rule").dispatch("click");
+  modal = h.element("modal");
+  createBtn = modal.querySelectorAll("button").find(b => b.textContent === "Create proposal");
+  assert.equal(createBtn.disabled, false);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, true);
+  assert.match(modal.querySelector(".ssh-preview-line").textContent, /Inactive \(no tcp:22 grant in current plan\)/);
+
+  const identityTab = modal.querySelectorAll("button").find(b => b.textContent === "Verified user (identity)");
+  await identityTab.dispatch("click");
+  assert.equal(createBtn.disabled, true);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, false);
+  assert.match(modal.querySelector(".ssh-availability-notice").textContent, /No verified users/);
+
+  const deviceTab = modal.querySelectorAll("button").find(b => b.textContent === "Approved device");
+  await deviceTab.dispatch("click");
+  assert.equal(createBtn.disabled, false);
+  assert.equal(modal.querySelector(".ssh-availability-notice").hidden, true);
+});
+
+

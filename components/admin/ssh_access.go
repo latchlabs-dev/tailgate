@@ -320,6 +320,12 @@ func (w *workflow) resolveSSHRule(nodes []approvalNode, req sshRuleRequest) (dev
 	if !dstOK || !slices.Contains(w.state.Plan.Devices, req.Destination) {
 		return nil, nil, errors.New("destination device must be approved")
 	}
+	if _, quarantined := w.state.Quarantined[req.Destination]; quarantined {
+		return nil, nil, errors.New("destination device is quarantined")
+	}
+	if expiredAt(dstReceipt.effectiveExpiry()) {
+		return nil, nil, errors.New("destination device authorization has expired")
+	}
 	switch req.Type {
 	case "device":
 		if !idPattern.MatchString(req.SourceID) {
@@ -331,6 +337,12 @@ func (w *workflow) resolveSSHRule(nodes []approvalNode, req sshRuleRequest) (dev
 		srcReceipt, srcOK := w.state.Receipts[req.SourceID]
 		if !srcOK || !slices.Contains(w.state.Plan.Devices, req.SourceID) {
 			return nil, nil, errors.New("source device must be approved")
+		}
+		if _, quarantined := w.state.Quarantined[req.SourceID]; quarantined {
+			return nil, nil, errors.New("source device is quarantined")
+		}
+		if expiredAt(srcReceipt.effectiveExpiry()) {
+			return nil, nil, errors.New("source device authorization has expired")
 		}
 		pin := sshAccessPin{
 			Source:                 req.SourceID,
@@ -349,6 +361,9 @@ func (w *workflow) resolveSSHRule(nodes []approvalNode, req sshRuleRequest) (dev
 		}
 		return &pin, nil, nil
 	case "identity":
+		if isPrivilegedService(w.state.Services, req.Destination, "tcp:22") {
+			return nil, nil, errors.New("destination tcp:22 service is marked privileged; use an explicit per-device (device) SSH rule instead")
+		}
 		email, subject, ok := w.resolveVerifiedGoogleUser(nodes, req.SourceUserID)
 		if !ok {
 			return nil, nil, errors.New("choose a verified user")

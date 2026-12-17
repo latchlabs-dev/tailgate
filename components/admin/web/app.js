@@ -2557,9 +2557,19 @@ function openSSHRuleDialog(existing) {
     el("div", { class: "ssh-preview-label" }, "Projected SSH login"),
     previewLine);
 
+  const availabilityNotice = el("p", { class: "secondary-text ssh-availability-notice", role: "status" });
+  availabilityNotice.hidden = true;
+
   const error = el("div", { class: "modal-error", role: "alert" });
   error.hidden = true;
 
+  const missingSelectionReason = () => {
+    if (approvedDevices.length === 0) return "Approve at least one device before creating an SSH rule.";
+    if (ruleType === "identity" && users.length === 0) return "No verified users are available for an identity rule; switch to Approved device or approve a user first.";
+    return "";
+  };
+
+  let submit;
   const syncMode = () => {
     tabIdentity.setAttribute("aria-selected", ruleType === "identity" ? "true" : "false");
     tabDevice.setAttribute("aria-selected", ruleType === "device" ? "true" : "false");
@@ -2568,6 +2578,10 @@ function openSSHRuleDialog(existing) {
     optCheck.disabled = true;
     actionSelect.value = "accept";
     checkPeriod.disabled = true;
+    const missingReason = missingSelectionReason();
+    availabilityNotice.textContent = missingReason;
+    availabilityNotice.hidden = !missingReason;
+    if (submit) submit.disabled = Boolean(missingReason);
     updatePreview();
   };
 
@@ -2587,7 +2601,7 @@ function openSSHRuleDialog(existing) {
       srcText = sid ? `${names[sid] || "device"} (#${sid})` : "device";
       srcDevices = sid ? [sid] : [];
     }
-    const granted = planGrantsTCP22(w.plan, srcDevices, dstID);
+    const granted = planGrantsTCP22(w.effective_plan || w.plan, srcDevices, dstID);
     const statusText = granted ? "Active (tcp:22 granted)" : "Inactive (no tcp:22 grant in current plan)";
     previewLine.textContent = `${srcText} -> ${dstText} as ${acct} · ${act} · ${statusText}`;
   };
@@ -2601,8 +2615,10 @@ function openSSHRuleDialog(existing) {
   actionSelect.addEventListener("change", syncMode);
   checkPeriod.addEventListener("input", updatePreview);
 
-  const submit = button("Create proposal", "primary", async () => {
+  submit = button("Create proposal", "primary", async () => {
     const epoch = authEpoch;
+    const missingReason = missingSelectionReason();
+    if (missingReason) { error.textContent = missingReason; error.hidden = false; return; }
     const acct = hostAccount.value.trim();
     if (!acct) { error.textContent = "Enter a non-root host account name."; error.hidden = false; return; }
     const act = "accept";
@@ -2651,7 +2667,7 @@ function openSSHRuleDialog(existing) {
       error.textContent = e.message;
       error.hidden = false;
       await refresh();
-      if (epoch === authEpoch) submit.disabled = false;
+      if (epoch === authEpoch) submit.disabled = Boolean(missingSelectionReason());
     }
   });
 
@@ -2665,6 +2681,7 @@ function openSSHRuleDialog(existing) {
     labeledField("ssh-host-account", "Host account", hostAccount, "Non-root Linux account name."),
     actionRow,
     previewBox,
+    availabilityNotice,
     error,
     el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit));
 }

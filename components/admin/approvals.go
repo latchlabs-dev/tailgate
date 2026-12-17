@@ -1510,16 +1510,18 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			w.mu.Unlock()
 			break
 		}
+		candidate := w.state
+		proposals := make([]accessProposal, 0, len(w.state.Proposals)+1)
 		if len(w.state.Proposals) >= 128 {
-			pruned := []accessProposal{}
 			for _, p := range w.state.Proposals {
 				if p.Status == "pending" {
-					pruned = append(pruned, p)
+					proposals = append(proposals, p)
 				}
 			}
-			w.state.Proposals = pruned
+		} else {
+			proposals = append(proposals, w.state.Proposals...)
 		}
-		if len(w.state.Proposals) >= 128 {
+		if len(proposals) >= 128 {
 			err = errors.New("pending proposal limit reached")
 			w.mu.Unlock()
 			break
@@ -1527,9 +1529,28 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		id := randomToken()
 		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, in.Plan)
 		projectedSSH := w.sshAccessProjectedFor(in.Plan, nodes, sshAccess, sshIdentityAccess)
-		w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, SSHAccess: sshAccess, SSHIdentityAccess: sshIdentityAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
-		w.record(actor(s), "proposed", id)
-		err = w.store.write(w.state)
+		candidate.Proposals = append(proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, SSHAccess: sshAccess, SSHIdentityAccess: sshIdentityAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
+		audit := make([]workflowAudit, 0, len(w.state.Audit)+1)
+		audit = append(audit, w.state.Audit...)
+		audit = append(audit, workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: actor(s), Action: "proposed", Proposal: id, Revision: candidate.Revision})
+		if len(audit) > 512 {
+			audit = audit[len(audit)-512:]
+		}
+		candidate.Audit = audit
+		encoded, marshalErr := json.MarshalIndent(candidate, "", "  ")
+		if marshalErr != nil {
+			err = marshalErr
+			w.mu.Unlock()
+			break
+		}
+		if len(encoded) > maxResponse-4096 {
+			err = errors.New("workflow ledger capacity exceeded")
+			w.mu.Unlock()
+			break
+		}
+		if err = w.store.write(candidate); err == nil {
+			w.state = candidate
+		}
 		w.mu.Unlock()
 		response["proposal_id"] = id
 		response["added_edges"] = addedEdges
