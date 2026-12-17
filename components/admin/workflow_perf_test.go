@@ -399,6 +399,9 @@ func refPermissionUsers(w *workflow, nodes []approvalNode) []permissionUser {
 	}
 	result := []permissionUser{}
 	for _, u := range users {
+		if u.Role == "" {
+			u.Role = "member"
+		}
 		slices.Sort(u.Devices)
 		result = append(result, *u)
 	}

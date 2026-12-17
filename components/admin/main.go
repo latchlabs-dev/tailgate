@@ -57,6 +57,7 @@ type user struct {
 	Name        string `json:"name"`
 	DisplayName string `json:"displayName"`
 	Email       string `json:"email"`
+	Role        string `json:"role,omitempty"`
 	Provider    string `json:"provider"`
 	CreatedAt   string `json:"createdAt"`
 }
@@ -432,6 +433,14 @@ func (a *app) handler() http.Handler {
 			}
 			if r.URL.Path == "/api/requests/review" {
 				a.reviewRequest(w, r, s)
+				return
+			}
+			if r.URL.Path == "/api/requests/invite" {
+				a.inviteUser(w, r, s)
+				return
+			}
+			if r.URL.Path == "/api/requests/invite/cancel" {
+				a.cancelInvite(w, r, s)
 				return
 			}
 			if r.URL.Path == "/api/snapshot" && r.Method == "GET" {
@@ -839,6 +848,9 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	if users.Users == nil {
 		users.Users = []user{}
+	}
+	for i := range users.Users {
+		users.Users[i].Role = a.userRole(users.Users[i].Email)
 	}
 	respondSnapshot(w, r, snapshot{Bridge: a.bridgeSnapshot(), Nodes: publicNodes, Users: users.Users, Settings: s, Policy: p, ConfigAvailable: ok, Writes: a.o.writes, UpdatedAt: time.Now().UTC().Format(time.RFC3339), Workflow: workflowData, Operations: readOperations(a.o.operationsFile)})
 }
@@ -1440,10 +1452,17 @@ func (a *app) machineRoutes(w http.ResponseWriter, r *http.Request, s session, i
 	log.Printf("device_action action=routes id=%s routes=%d result=success demo=%t", id, len(clean), a.o.demo)
 	respond(w, 200, map[string]bool{"ok": true})
 }
+func (a *app) userRole(email string) string {
+	if a == nil || a.google == nil {
+		return "member"
+	}
+	return roleForEmail(a.google.admins, email)
+}
+
 func demoData() snapshot {
 	now := time.Now().UTC()
-	alice := user{ID: "1", Name: "alice", DisplayName: "Alice Chen", Email: "alice@example.com", Provider: "oidc", CreatedAt: now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)}
-	bob := user{ID: "2", Name: "bob", DisplayName: "Bob Rivera", Email: "bob@example.com", Provider: "oidc", CreatedAt: alice.CreatedAt}
+	alice := user{ID: "1", Name: "alice", DisplayName: "Alice Chen", Email: "alice@example.com", Role: "admin", Provider: "oidc", CreatedAt: now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)}
+	bob := user{ID: "2", Name: "bob", DisplayName: "Bob Rivera", Email: "bob@example.com", Role: "member", Provider: "oidc", CreatedAt: alice.CreatedAt}
 	nodes := []node{
 		{ID: "1", GivenName: "alice-macbook", Name: "Alice’s MacBook", IPs: []string{"100.64.0.2"}, User: alice, Online: true, OS: "macOS", Version: "1.102.5"},
 		{ID: "2", GivenName: "build-01", Name: "build-01", IPs: []string{"100.64.0.10"}, User: alice, Online: true, OS: "Linux", Version: "1.102.5", Tags: []string{"tag:build"}, Routes: []string{}, AvailableRoutes: []string{"0.0.0.0/0", "::/0", "10.40.0.0/16"}},

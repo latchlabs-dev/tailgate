@@ -711,6 +711,11 @@ tbody tr:hover {
   background: #fffbeb;
   border-color: #fde68a;
 }
+.pill.blue {
+  color: var(--badge-blue-text);
+  background: #eef4fa;
+  border-color: #cfe0f2;
+}
 .diag-pills {
   display: flex;
   flex-wrap: wrap;
@@ -1510,7 +1515,17 @@ dialog.drawer {
 .drawer-status { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); }
 .drawer-status .secondary-text { margin-top: 0; }
 .drawer-offboard { margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--line); }
-.drawer-offboard .danger { margin-top: 12px; width: 100%; }
+.drawer-offboard .danger,
+.drawer-offboard .primary { margin-top: 12px; width: 100%; }
+.drawer-offboard .secondary-text { margin-top: 8px; }
+.drawer-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 28px; margin-bottom: 10px; }
+.drawer-section-head h3 { margin: 0; }
+.drawer-machines-link { font-size: 13px; font-weight: 550; color: var(--accent); text-decoration: none; }
+.drawer-machines-link:hover { text-decoration: underline; }
+.drawer-device-card { padding: 12px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 8px; background: #fafbf8; }
+.drawer-device-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.invite-link-box { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 12px; margin: 14px 0; border: 1px solid var(--line); border-radius: 8px; background: #fafbf8; }
+.invite-link-url { font-size: 13px; color: #242622; background: #fafbf8; overflow-wrap: anywhere; }
 .reviewed-toolbar { margin-top: 18px; }
 .reviewed-toggle-row { margin-top: 16px; }
 .refresh-banner {

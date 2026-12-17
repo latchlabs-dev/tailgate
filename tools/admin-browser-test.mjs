@@ -1207,7 +1207,10 @@ test("Users falls back cleanly in non-workflow mode without status filters or re
   const h = await signedIn();
   h.run(`data.workflow = null; location.hash = "#users"; render();`);
   assert.match(h.element("main").textContent, /alice@example\.com/);
-  assert.equal(h.element("main").querySelector("select"), null);
+  assert.equal(
+    h.element("main").querySelectorAll("select").some(s => s.attributes.get("aria-label") === "Filter by status"),
+    false,
+  );
   assert.equal(h.element("main").querySelectorAll("button").filter(b => b.textContent === "Revoke").length, 0);
 });
 test("overlay close buttons expose accessible labels and hide decorative glyph", async () => {
@@ -2306,26 +2309,26 @@ test("machines(), users(), and dns() tables render scope='col' and non-empty hea
   );
   h.run('data.writes = true;');
 
-  // Users table (workflow mode: 5 columns)
+  // Users table (workflow mode: 6 columns)
   h.run(`data.workflow = ${JSON.stringify(directoryFixture)}; location.hash = "#users"; render();`);
   const workflowUserHeaders = h.element("main").querySelectorAll("table thead th");
-  assert.equal(workflowUserHeaders.length, 5);
+  assert.equal(workflowUserHeaders.length, 6);
   assert.deepEqual(
-    workflowUserHeaders.map((th) => th.textContent),
-    ["User", "Status", "Devices", "Service permissions", "Actions"],
+    workflowUserHeaders.map((th) => th.textContent.replace(/[↑↓⇅]/g, "").trim()),
+    ["User", "Role", "Status", "Devices", "Service permissions", "Actions"],
   );
   for (const th of workflowUserHeaders) {
     assert.equal(th.attributes.get("scope"), "col");
   }
-  assert.equal(workflowUserHeaders[4].className, "actions-col");
+  assert.equal(workflowUserHeaders[5].className, "actions-col");
 
-  // Users table (non-workflow mode: 3 columns)
+  // Users table (non-workflow mode: 4 columns)
   h.run('data.workflow = null; location.hash = "#users"; render();');
   const basicUserHeaders = h.element("main").querySelectorAll("table thead th");
-  assert.equal(basicUserHeaders.length, 3);
+  assert.equal(basicUserHeaders.length, 4);
   assert.deepEqual(
-    basicUserHeaders.map((th) => th.textContent),
-    ["User", "Devices", "Service permissions"],
+    basicUserHeaders.map((th) => th.textContent.replace(/[↑↓⇅]/g, "").trim()),
+    ["User", "Role", "Devices", "Service permissions"],
   );
   for (const th of basicUserHeaders) {
     assert.equal(th.attributes.get("scope"), "col");
@@ -3892,6 +3895,214 @@ test("device approval expiry requires confirmation and sends a bounded workflow 
     await settle();
     h.take("/api/snapshot").reply(privateSnapshot);
     await action;
+  }
+});
+
+test("Users view supports column sorting, role/status filters, and Clear filters with focus restoration", async () => {
+  const h = await signedIn();
+  const fixture = structuredClone(directoryFixture);
+  fixture.users = [
+    {id:"u-alice", name:"Alice Chen", email:"alice@example.com", role:"admin", status:"approved", request_id:"req-1", reviewed_at:"2026-03-14T15:00:00Z", reviewer:"ops@example.com", device_ids:["1", "2"], services:[{name:"Satellite", destination_id:"3", port:"tcp:8443"}]},
+    {id:"u-bob", name:"Bob Rivera", email:"bob@example.com", role:"member", status:"approved", request_id:"req-2", reviewed_at:"2026-03-15T15:00:00Z", reviewer:"alice@example.com", device_ids:["1"], services:[]},
+    {id:"invite:inv-1", name:"maya@example.com", email:"maya@example.com", role:"member", status:"invited", invite_id:"inv-1", invited_at:"2026-12-10T10:00:00Z", invited_by:"alice@example.com", expires_at:"2026-12-17T10:00:00Z", device_ids:[], services:[{name:"Satellite", destination_id:"3", port:"tcp:8443"}]},
+    {id:"u-sam", name:"Sam Ortiz", email:"sam@example.com", role:"member", status:"revoked", request_id:"req-3", reviewed_at:"2026-12-10T12:00:00Z", reviewer:"alice@example.com", device_ids:[], services:[]},
+  ];
+  h.run(`data.workflow=${JSON.stringify(fixture)};location.hash="#users";render();`);
+
+  const main = h.element("main");
+  const counts = () => main.querySelector(".counts").textContent;
+  assert.match(counts(), /4 users · 2 approved · 1 invited · 1 revoked/);
+
+  // Role badges rendered in table.
+  const pills = main.querySelectorAll(".pill").map(p => p.textContent);
+  assert.ok(pills.includes("Admin"));
+  assert.ok(pills.includes("Member"));
+  assert.ok(pills.includes("Invited"));
+
+  // Clear filters is hidden initially.
+  const clearBtn = main.querySelector(".clear-filters");
+  assert.equal(clearBtn.hidden, true);
+
+  // Sorting by Devices toggles asc/desc and updates aria-sort.
+  const devicesSortBtn = main.querySelectorAll(".sort-btn").find(b => b.attributes.get("data-sort") === "devices");
+  await devicesSortBtn.dispatch("click");
+  const ths = main.querySelectorAll("thead th");
+  const devicesTh = ths.find(th => th.querySelector(".sort-btn")?.attributes.get("data-sort") === "devices");
+  assert.equal(devicesTh.attributes.get("aria-sort"), "ascending");
+  const firstOrder = main.querySelectorAll("tbody tr").map(r => r.querySelector(".person-link").textContent);
+  assert.equal(firstOrder[firstOrder.length - 1], "Alice Chen");
+
+  await devicesSortBtn.dispatch("click");
+  assert.equal(devicesTh.attributes.get("aria-sort"), "descending");
+  const descOrder = main.querySelectorAll("tbody tr").map(r => r.querySelector(".person-link").textContent);
+  assert.equal(descOrder[0], "Alice Chen");
+
+  // Filtering by Admin role reveals Clear filters.
+  const roleSelect = main.querySelectorAll("select").find(s => s.attributes.get("aria-label") === "Filter by role");
+  roleSelect.value = "admin";
+  await roleSelect.dispatch("change");
+  assert.equal(clearBtn.hidden, false);
+  assert.match(counts(), /1 user · 1 approved/);
+  assert.match(main.textContent, /Alice Chen/);
+  assert.doesNotMatch(main.textContent, /Bob Rivera/);
+
+  // Filtering to an empty result shows Clear filters in the empty state and resets focus to search.
+  const search = main.querySelector('input[type="search"]');
+  search.value = "nonexistent-user";
+  await search.dispatch("input");
+  assert.match(main.textContent, /No matching users/);
+  const emptyReset = main.querySelector(".empty-reset");
+  assert.ok(emptyReset, "empty state includes Clear filters button");
+  await emptyReset.dispatch("click");
+  assert.equal(search.value, "");
+  assert.equal(roleSelect.value, "all");
+  assert.equal(clearBtn.hidden, true);
+  assert.equal(h.document.activeElement, search);
+  assert.match(counts(), /4 users/);
+});
+
+test("User drawer shows role badge, clickable device cards, View in Machines, and Re-approve action", async () => {
+  const h = await signedIn();
+  const fixture = structuredClone(directoryFixture);
+  fixture.users = [
+    {id:"u-sam", name:"Sam Ortiz", email:"sam@example.com", role:"member", status:"revoked", request_id:"req-sam", reviewed_at:"2026-12-10T12:00:00Z", reviewer:"alice@example.com", device_ids:["1"], services:[]},
+  ];
+  fixture.requests = [
+    {id:"req-sam", email:"sam@example.com", reason:"Contractor access", status:"revoked", created_at:"2026-11-01T10:00:00Z", reviewed_at:"2026-12-10T12:00:00Z", reviewer:"alice@example.com"},
+  ];
+  h.run(`data.workflow=${JSON.stringify(fixture)};location.hash="#users";render();`);
+
+  const main = h.element("main");
+  const rowReapprove = main.querySelectorAll("button").find(b => b.textContent === "Re-approve");
+  assert.ok(rowReapprove, "revoked user has Re-approve action in table");
+
+  // Open user drawer.
+  await main.querySelector(".person-link").dispatch("click");
+  const drawer = h.element("drawer");
+  assert.equal(drawer.open, true);
+  assert.match(drawer.textContent, /Member/);
+  assert.match(drawer.textContent, /Revoked/);
+  assert.ok(drawer.querySelector(".drawer-device-card"), "renders device card");
+  assert.ok(drawer.querySelector(".copy-ip"), "renders copyable IP button");
+
+  // Click Re-approve company access in drawer -> sends /api/requests/review with decision approved.
+  const drawerReapprove = drawer.querySelectorAll("button").find(b => b.textContent === "Re-approve company access");
+  assert.ok(drawerReapprove, "drawer shows Re-approve company access button");
+  await drawerReapprove.dispatch("click");
+  const confirm = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Approve company access");
+  const reviewAction = confirm.dispatch("click");
+  const req = h.take("/api/requests/review");
+  assert.deepEqual(JSON.parse(req.options.body), {id:"req-sam", decision:"approved", note:""});
+  req.reply({ok:true});
+  await settle();
+  h.take("/api/snapshot").reply({...privateSnapshot, workflow: fixture});
+  await reviewAction;
+
+  // Re-open user drawer, click device to open showDevice.
+  await h.element("main").querySelector(".person-link").dispatch("click");
+  const deviceBtn = h.element("drawer").querySelector(".device-link");
+  assert.ok(deviceBtn, "device name is clickable button");
+  await deviceBtn.dispatch("click");
+  assert.match(h.element("drawer").textContent, /DNS name/);
+
+  // Re-open user drawer, click View in Machines -> switches to #machines with owner: filter.
+  await h.element("main").querySelector(".person-link").dispatch("click");
+  const viewMachines = h.element("drawer").querySelector(".drawer-machines-link");
+  assert.ok(viewMachines, "drawer includes View in Machines link");
+  await viewMachines.dispatch("click");
+  assert.equal(h.run("location.hash"), "#machines");
+  assert.equal(h.run("query"), "owner:sam@example.com");
+});
+
+test("Invite user dialog creates invite with copyable /start link and Cancel invite calls backend", async () => {
+  const h = await signedIn();
+  const fixture = structuredClone(directoryFixture);
+  fixture.users = [
+    {id:"invite:inv-1", name:"maya@example.com", email:"maya@example.com", role:"member", status:"invited", invite_id:"inv-1", invited_at:"2026-12-10T10:00:00Z", invited_by:"alice@example.com", expires_at:"2026-12-17T10:00:00Z", device_ids:[], services:[]},
+  ];
+  h.run(`data.workflow=${JSON.stringify(fixture)};location.hash="#users";render();`);
+
+  // In token-auth mode, Invite user CTA must not be shown.
+  assert.equal(
+    h.element("main").querySelectorAll("button").find(b => b.textContent === "Invite user"),
+    undefined,
+    "Invite user button is hidden in token-auth mode",
+  );
+
+  // Switch to Google mode and verify Invite user CTA appears and works.
+  h.run(`authMode="google";render();`);
+  const inviteBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Invite user");
+  assert.ok(inviteBtn, "header displays Invite user button in Google mode");
+  await inviteBtn.dispatch("click");
+
+  const modal = h.element("modal");
+  modal.querySelector("#invite-user-email").value = "new.hire@example.com";
+  const submitBtn = modal.querySelectorAll("button").find(b => b.textContent === "Invite user");
+  const inviteAction = submitBtn.dispatch("click");
+  const req = h.take("/api/requests/invite");
+  assert.deepEqual(JSON.parse(req.options.body), {email:"new.hire@example.com", note:""});
+  req.reply({id:"inv-2", email:"new.hire@example.com", expires_at:"2026-12-23T10:00:00Z", start_url:"https://admin.example.com/start"});
+  await settle();
+  h.take("/api/snapshot").reply({...privateSnapshot, workflow: fixture});
+  await inviteAction;
+
+  assert.match(h.element("modal").textContent, /https:\/\/admin\.example\.com\/start/);
+  assert.ok(h.element("modal").querySelectorAll("button").find(b => b.textContent === "Copy link"));
+  h.element("modal").close();
+
+  // Cancel invite from Users table row.
+  const cancelBtn = h.element("main").querySelectorAll("button").find(b => b.textContent === "Cancel invite");
+  assert.ok(cancelBtn, "invited user row shows Cancel invite button");
+  await cancelBtn.dispatch("click");
+  const confirmCancel = h.element("modal").querySelectorAll("button").find(b => b.textContent === "Cancel invite");
+  const cancelAction = confirmCancel.dispatch("click");
+  const cancelReq = h.take("/api/requests/invite/cancel");
+  assert.deepEqual(JSON.parse(cancelReq.options.body), {id:"inv-1"});
+  cancelReq.reply({ok:true});
+  await settle();
+  h.take("/api/snapshot").reply({...privateSnapshot, workflow: fixture});
+  await cancelAction;
+});
+
+test("Users view hides Invite, Revoke, Re-approve, and Cancel invite when workflow is blocked or writes are paused", async () => {
+  const h = await signedIn();
+  const baseFixture = structuredClone(directoryFixture);
+  baseFixture.users = [
+    {id:"u-approved", name:"Alex Kim", email:"alex@example.com", role:"admin", status:"approved", request_id:"req-alex", reviewed_at:"2026-12-10T10:00:00Z", reviewer:"ops@example.com", device_ids:["1"], services:[]},
+    {id:"u-revoked", name:"Sam Ortiz", email:"sam@example.com", role:"member", status:"revoked", request_id:"req-sam", reviewed_at:"2026-12-10T12:00:00Z", reviewer:"alex@example.com", device_ids:[], services:[]},
+    {id:"invite:inv-1", name:"maya@example.com", email:"maya@example.com", role:"member", status:"invited", invite_id:"inv-1", invited_at:"2026-12-10T10:00:00Z", invited_by:"alex@example.com", expires_at:"2026-12-17T10:00:00Z", device_ids:[], services:[]},
+  ];
+
+  // Baseline: healthy workflow in Google mode shows all four mutation actions.
+  h.run(`authMode="google";data.workflow=${JSON.stringify(baseFixture)};location.hash="#users";render();`);
+  const hasButton = (root, label) => Boolean(root.querySelectorAll("button").find(b => b.textContent === label));
+  assert.equal(hasButton(h.element("main"), "Invite user"), true);
+  assert.equal(hasButton(h.element("main"), "Revoke"), true);
+  assert.equal(hasButton(h.element("main"), "Re-approve"), true);
+  assert.equal(hasButton(h.element("main"), "Cancel invite"), true);
+
+  for (const [label, patch] of [
+    ["blocked", { blocked: "policy drift detected", writes_paused: false }],
+    ["writes_paused", { blocked: "", writes_paused: true }],
+  ]) {
+    const restricted = { ...structuredClone(baseFixture), ...patch };
+    h.run(`data.workflow=${JSON.stringify(restricted)};location.hash="#users";render();`);
+    const main = h.element("main");
+    assert.equal(hasButton(main, "Invite user"), false, `Invite user hidden when ${label}`);
+    assert.equal(hasButton(main, "Revoke"), false, `Revoke hidden when ${label}`);
+    assert.equal(hasButton(main, "Re-approve"), false, `Re-approve hidden when ${label}`);
+    assert.equal(hasButton(main, "Cancel invite"), false, `Cancel invite hidden when ${label}`);
+
+    // Drawer must also omit mutation actions for approved, revoked, and invited users.
+    const personLinks = main.querySelectorAll(".person-link");
+    assert.equal(personLinks.length, 3);
+    for (const link of personLinks) {
+      await link.dispatch("click");
+      const drawer = h.element("drawer");
+      assert.equal(hasButton(drawer, "Revoke company access"), false, `drawer Revoke hidden when ${label}`);
+      assert.equal(hasButton(drawer, "Re-approve company access"), false, `drawer Re-approve hidden when ${label}`);
+      assert.equal(hasButton(drawer, "Cancel invite"), false, `drawer Cancel invite hidden when ${label}`);
+    }
   }
 });
 

@@ -96,35 +96,37 @@ type workflowAudit struct {
 	Detail   string `json:"detail,omitempty"`
 }
 type workflowState struct {
-	InventoryGeneration string                       `json:"inventory_generation,omitempty"`
-	InventoryDigest     string                       `json:"inventory_digest,omitempty"`
-	InventoryExpires    int64                        `json:"inventory_expires,omitempty"`
-	InventoryOrigins    []inventoryAccessRule        `json:"inventory_origins,omitempty"`
-	InventoryGrants     []compiledGrant              `json:"inventory_grants,omitempty"`
-	InventoryPolicy     *inventoryPolicy             `json:"inventory_policy,omitempty"`
-	UserAccess          []userServiceAccess          `json:"user_access,omitempty"`
-	Services            []serviceDefinition          `json:"services,omitempty"`
-	SSHAccess           []sshAccessPin               `json:"ssh_access,omitempty"`
-	SSHIdentityAccess   []sshIdentityAccess          `json:"ssh_identity_access,omitempty"`
-	Version             int                          `json:"version"`
-	Revision            uint64                       `json:"revision"`
-	Plan                accessPlan                   `json:"plan"`
-	Receipts            map[string]deviceReceipt     `json:"receipts"`
-	Proposals           []accessProposal             `json:"proposals"`
-	Audit               []workflowAudit              `json:"audit"`
-	MemberAudit         []workflowAudit              `json:"member_audit,omitempty"`
-	PolicyHash          string                       `json:"policy_hash"`
-	Pending             string                       `json:"pending"`
-	Blocked             string                       `json:"blocked"`
-	BlockedDetail       string                       `json:"blocked_detail,omitempty"`
-	DenialVerified      bool                         `json:"denial_verified"`
-	LastPlan            *accessPlan                  `json:"last_plan,omitempty"`
-	EffectivePlan       *accessPlan                  `json:"effective_plan,omitempty"`
-	Quarantined         map[string]quarantinedDevice `json:"quarantined,omitempty"`
-	Degraded            string                       `json:"degraded,omitempty"`
-	WritesPaused        bool                         `json:"writes_paused,omitempty"`
-	Requests            []companyRequest             `json:"requests,omitempty"`
-	AutoExcluded        map[string]string            `json:"auto_excluded,omitempty"`
+	InventoryGeneration    string                       `json:"inventory_generation,omitempty"`
+	InventoryDigest        string                       `json:"inventory_digest,omitempty"`
+	InventoryExpires       int64                        `json:"inventory_expires,omitempty"`
+	InventoryOrigins       []inventoryAccessRule        `json:"inventory_origins,omitempty"`
+	InventoryGrants        []compiledGrant              `json:"inventory_grants,omitempty"`
+	InventoryPolicy        *inventoryPolicy             `json:"inventory_policy,omitempty"`
+	UserAccess             []userServiceAccess          `json:"user_access,omitempty"`
+	Services               []serviceDefinition          `json:"services,omitempty"`
+	SSHAccess              []sshAccessPin               `json:"ssh_access,omitempty"`
+	SSHIdentityAccess      []sshIdentityAccess          `json:"ssh_identity_access,omitempty"`
+	Version                int                          `json:"version"`
+	Revision               uint64                       `json:"revision"`
+	Plan                   accessPlan                   `json:"plan"`
+	Receipts               map[string]deviceReceipt     `json:"receipts"`
+	Proposals              []accessProposal             `json:"proposals"`
+	Audit                  []workflowAudit              `json:"audit"`
+	MemberAudit            []workflowAudit              `json:"member_audit,omitempty"`
+	PolicyHash             string                       `json:"policy_hash"`
+	Pending                string                       `json:"pending"`
+	Blocked                string                       `json:"blocked"`
+	BlockedDetail          string                       `json:"blocked_detail,omitempty"`
+	DenialVerified         bool                         `json:"denial_verified"`
+	LastPlan               *accessPlan                  `json:"last_plan,omitempty"`
+	EffectivePlan          *accessPlan                  `json:"effective_plan,omitempty"`
+	Quarantined            map[string]quarantinedDevice `json:"quarantined,omitempty"`
+	Degraded               string                       `json:"degraded,omitempty"`
+	WritesPaused           bool                         `json:"writes_paused,omitempty"`
+	Requests               []companyRequest             `json:"requests,omitempty"`
+	Invites                []companyInvite              `json:"invites,omitempty"`
+	AutoExcluded           map[string]string            `json:"auto_excluded,omitempty"`
+	CompanyRevokedExcluded map[string]string            `json:"company_revoked_excluded,omitempty"`
 }
 type workflow struct {
 	guardHeartbeat     string
@@ -143,19 +145,19 @@ type workflow struct {
 	state     workflowState
 }
 type pendingDevice struct {
-	TransferTo        string `json:"transfer_to,omitempty"`
-	ApprovalExpiry    string `json:"approval_expiry,omitempty"`
-	ExpiryDisabled    bool   `json:"expiry_disabled,omitempty"`
-	CanToggleExpiry   bool   `json:"can_toggle_expiry,omitempty"`
-	DeviceClass       string `json:"device_class,omitempty"`
-	ExcludeUserGrants bool   `json:"exclude_user_grants,omitempty"`
-	CanSetDeviceClass bool   `json:"can_set_device_class,omitempty"`
-	ID                string `json:"id"`
-	Name              string `json:"name"`
-	Email             string `json:"email"`
-	Eligible          bool   `json:"eligible"`
-	Reason            string `json:"reason"`
-	Approved          bool   `json:"approved"`
+	TransferTo           string           `json:"transfer_to,omitempty"`
+	ApprovalExpiry       string           `json:"approval_expiry,omitempty"`
+	ExpiryDisabled       bool             `json:"expiry_disabled,omitempty"`
+	CanToggleExpiry      bool             `json:"can_toggle_expiry,omitempty"`
+	DeviceClass          string           `json:"device_class,omitempty"`
+	ExcludeUserGrants    bool             `json:"exclude_user_grants,omitempty"`
+	CanSetDeviceClass    bool             `json:"can_set_device_class,omitempty"`
+	ID                   string           `json:"id"`
+	Name                 string           `json:"name"`
+	Email                string           `json:"email"`
+	Eligible             bool             `json:"eligible"`
+	Reason               string           `json:"reason"`
+	Approved             bool             `json:"approved"`
 	Quarantined          bool             `json:"quarantined,omitempty"`
 	QuarantineReason     string           `json:"quarantine_reason,omitempty"`
 	Readiness            *deviceReadiness `json:"readiness,omitempty"`
@@ -194,6 +196,7 @@ type workflowView struct {
 	Audit                []workflowAudit              `json:"audit"`
 	Owners               map[string]user              `json:"original_owners"`
 	Requests             []companyRequest             `json:"requests"`
+	Invites              []companyInvite              `json:"invites,omitempty"`
 	// SSH logins the applied plan activates, and those each pending proposal
 	// would activate, so reviewers see host-account access before approving.
 	SSHAccess     []sshAccessStatus            `json:"ssh_access"`
@@ -340,7 +343,7 @@ func loadWorkflow(path string) (*workflow, error) {
 			return nil, err
 		}
 	}
-	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.AutoExcluded) > 512 {
+	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.Invites) > 512 || len(w.state.AutoExcluded) > 512 || len(w.state.CompanyRevokedExcluded) > 512 {
 		w.store.close()
 		return nil, errors.New("invalid approval ledger")
 	}
@@ -364,6 +367,10 @@ func loadWorkflow(path string) (*workflow, error) {
 		w.store.close()
 		return nil, err
 	}
+	if err := validateCompanyInvites(w.state.Invites); err != nil {
+		w.store.close()
+		return nil, err
+	}
 	if err := w.state.InventoryPolicy.validate(); err != nil {
 		w.store.close()
 		return nil, err
@@ -372,6 +379,12 @@ func loadWorkflow(path string) (*workflow, error) {
 		if !idPattern.MatchString(id) || !sha256Hex.MatchString(fingerprint) {
 			w.store.close()
 			return nil, errors.New("invalid automatic admission exclusion")
+		}
+	}
+	for id, fingerprint := range w.state.CompanyRevokedExcluded {
+		if !idPattern.MatchString(id) || !sha256Hex.MatchString(fingerprint) {
+			w.store.close()
+			return nil, errors.New("invalid company revocation exclusion")
 		}
 	}
 	for id, receipt := range w.state.Receipts {
@@ -1131,7 +1144,10 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...), Invites: activeCompanyInvites(w.state.Invites, now)}
+	for i := range v.Users {
+		v.Users[i].Role = a.userRole(v.Users[i].Email)
+	}
 	if !policyAttempted && len(w.state.InventoryGrants) > 0 {
 		v.InheritedUnverified = true
 	} else {
@@ -1650,6 +1666,14 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	w.mu.Lock()
 	w.state.Plan = p.Plan
+	if len(w.state.CompanyRevokedExcluded) > 0 {
+		for _, id := range p.Plan.Devices {
+			delete(w.state.CompanyRevokedExcluded, id)
+		}
+		if len(w.state.CompanyRevokedExcluded) == 0 {
+			w.state.CompanyRevokedExcluded = nil
+		}
+	}
 	if hasQuarantined {
 		nextQ := map[string]quarantinedDevice{}
 		for qid, q := range w.state.Quarantined {
@@ -2221,9 +2245,15 @@ func (a *app) withdrawDevices(ctx context.Context, ids []string) error {
 	return a.withdrawDevicesLocked(bounded, ids, "private administrator")
 }
 func (a *app) withdrawDeviceLocked(ctx context.Context, id, who string) error {
-	return a.withdrawDevicesLocked(ctx, []string{id}, who)
+	return a.withdrawDevicesLockedWithScope(ctx, []string{id}, who, false)
+}
+func (a *app) withdrawCompanyRevokedDeviceLocked(ctx context.Context, id, who string) error {
+	return a.withdrawDevicesLockedWithScope(ctx, []string{id}, who, true)
 }
 func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who string) error {
+	return a.withdrawDevicesLockedWithScope(ctx, ids, who, false)
+}
+func (a *app) withdrawDevicesLockedWithScope(ctx context.Context, ids []string, who string, companyRevoked bool) error {
 	w := a.workflow
 	var unique []string
 	seen := make(map[string]struct{}, len(ids))
@@ -2303,6 +2333,17 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 				w.state.AutoExcluded = map[string]string{}
 			}
 			w.state.AutoExcluded[id] = receipt.Fingerprint
+			if companyRevoked && !receipt.Workload && !receipt.excludesUserGrants() {
+				if w.state.CompanyRevokedExcluded == nil {
+					w.state.CompanyRevokedExcluded = map[string]string{}
+				}
+				w.state.CompanyRevokedExcluded[id] = receipt.Fingerprint
+			} else if len(w.state.CompanyRevokedExcluded) > 0 {
+				delete(w.state.CompanyRevokedExcluded, id)
+				if len(w.state.CompanyRevokedExcluded) == 0 {
+					w.state.CompanyRevokedExcluded = nil
+				}
+			}
 			// An exception belongs only to the approval that was withdrawn.
 			receipt.ExpiryDisabled = false
 			if receipt.PendingRenewal != "" {
