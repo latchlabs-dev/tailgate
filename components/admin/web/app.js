@@ -3,8 +3,10 @@ const main = document.querySelector("#main"),
   modal = document.querySelector("#modal"),
   drawer = document.querySelector("#drawer");
 const POLL_INTERVAL_MS = 30000,
-  FRESHNESS_INTERVAL_MS = 15000;
+  FRESHNESS_INTERVAL_MS = 15000,
+  BRIDGE_TELEMETRY_INTERVAL_MS = 2000;
 let data = null,
+  snapshotETag = "",
   csrf = "",
   query = "",
   filter = "all",
@@ -14,22 +16,32 @@ let data = null,
   sortBy = "name",
   sortDir = "asc",
   inventoryTag = "",
+  inventoryTab = "rules",
   userQuery = "",
+  userRole = "all",
   userStatus = "all",
+  userSortBy = "name",
+  userSortDir = "asc",
   requestQuery = "",
   showAllRequests = false,
   auditQuery = "",
   auditCategory = "all",
+  auditAction = "all",
   auditActor = "all",
   auditRange = "30d",
+  auditFrom = "",
+  auditTo = "",
   auditOffset = 0,
   auditLimit = 25,
   auditResult = null,
   auditReqSeq = 0,
+  preAuthKeysState = { keys: [], loading: false, error: "", loaded: false },
+  preAuthKeysReqSeq = 0,
   lastAppliedHash = "",
   timer,
   pollTimer,
   freshnessTimer,
+  bridgeTelemetryTimer,
   authEpoch = 0,
   refreshID = 0,
   inFlightRefreshes = 0,
@@ -41,6 +53,7 @@ let data = null,
   publicSiteURL = "",
   drawerReturnFocus = null,
   drawerRestoreFocus = true,
+  drawerFooterObserver = null,
   modalReturnFocus = null,
   modalRestoreFocus = true,
   pendingFocusRestore = null,
@@ -49,10 +62,14 @@ const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 const pendingRequests = new Set(),
   selectedDevices = new Set(),
-  liveStatusTimers = new Set();
-function clearLiveStatusTimers() {
-  for (const id of liveStatusTimers) clearTimeout(id);
-  liveStatusTimers.clear();
+  liveStatusTimers = new Map();
+function clearLiveStatusTimers(container = null) {
+  for (const [id, element] of liveStatusTimers) {
+    if (!container || !element.isConnected || container.contains?.(element)) {
+      clearTimeout(id);
+      liveStatusTimers.delete(id);
+    }
+  }
 }
 const el = (tag, attrs = {}, ...children) => {
   const n = document.createElement(tag);
@@ -128,13 +145,15 @@ const liveStatus = ({ className = "", srOnly = false, debounceMs = 250 } = {}) =
       return;
     }
     const epoch = authEpoch;
+    const wasConnected = element.isConnected;
     pendingTimer = setTimeout(() => {
       liveStatusTimers.delete(pendingTimer);
       pendingTimer = null;
       if (epoch !== authEpoch) return;
+      if (wasConnected && (!element.isConnected || element.closest?.("dialog:not([open])"))) return;
       target.textContent = message;
     }, debounceMs);
-    liveStatusTimers.add(pendingTimer);
+    liveStatusTimers.set(pendingTimer, element);
   };
   const update = (
     visualNodes,
@@ -183,6 +202,32 @@ const deviceName = (n) => n.givenName || n.name || "Unnamed device";
 const devicePlatform = (n) => [n.model, [n.os, n.osVersion].filter(Boolean).join(" ")].filter(Boolean).join(" · ") || "Device details not reported";
 const noExpiry = (n) => !n.expiry || n.expiry.startsWith("0001-");
 const expired = (n) => !noExpiry(n) && new Date(n.expiry) < new Date();
+const daysUntil = (value) => {
+  if (!value || value.startsWith("0001-")) return null;
+  const ts = Date.parse(value);
+  if (!Number.isFinite(ts)) return null;
+  return Math.ceil((ts - Date.now()) / 86400000);
+};
+const expiryDaysRemaining = (n) => (noExpiry(n) ? null : daysUntil(n.expiry));
+const workflowDeviceFor = (n, approvalById) => {
+  if (!data?.workflow) return null;
+  if (approvalById instanceof Map) return approvalById.get(n.id) || null;
+  return (data.workflow.devices || []).find((d) => d.id === n.id) || null;
+};
+const effectiveExpiryDays = (n, wfDevice) => {
+  const candidates = [];
+  const headscaleDays = expiryDaysRemaining(n);
+  if (headscaleDays !== null && headscaleDays > 0) candidates.push(headscaleDays);
+  if (wfDevice?.approval_expiry && !wfDevice.expiry_disabled) {
+    const approvalDays = daysUntil(wfDevice.approval_expiry);
+    if (approvalDays !== null && approvalDays > 0) candidates.push(approvalDays);
+  }
+  return candidates.length ? Math.min(...candidates) : null;
+};
+const expiringSoon = (n, wfDevice) => {
+  const days = effectiveExpiryDays(n, wfDevice);
+  return days !== null && days > 0 && days <= 30;
+};
 const isDefaultRoute = (r) => r === "0.0.0.0/0" || r === "::/0";
 const approvedRoutes = (n) => n.approvedRoutes || [];
 const availableRoutes = (n) => n.availableRoutes || [];
@@ -248,8 +293,9 @@ function clearRefreshBanner() {
 }
 function showRefreshBanner(message) {
   clearRefreshBanner();
-  const updatedTime = data?.updatedAt
-    ? new Date(data.updatedAt).toLocaleTimeString(undefined, {
+  const updatedSource = lastUpdatedAt || data?.updatedAt;
+  const updatedTime = updatedSource
+    ? new Date(updatedSource).toLocaleTimeString(undefined, {
         hour: "2-digit",
         minute: "2-digit",
       })
@@ -287,6 +333,8 @@ function clearPollingTimers() {
   pollTimer = undefined;
   clearTimeout(freshnessTimer);
   freshnessTimer = undefined;
+  clearTimeout(bridgeTelemetryTimer);
+  bridgeTelemetryTimer = undefined;
 }
 function isEditableFocus(node) {
   const tag = node?.tagName?.toLowerCase?.();
@@ -305,6 +353,16 @@ function formatFreshness(timestamp) {
   if (mins < 60) return `Updated ${mins}m ago`;
   if (mins < 1440) return `Updated ${Math.floor(mins / 60)}h ago`;
   return `Updated ${Math.floor(mins / 1440)}d ago`;
+}
+function updateUpdatedTimestamp(timestamp) {
+  const updated = document.querySelector("#updated");
+  if (!updated || !timestamp) return;
+  updated.textContent =
+    "Updated " +
+    new Date(timestamp).toLocaleTimeString(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
 }
 function updateFreshnessLabel() {
   const label = document.querySelector("#freshness-label");
@@ -378,6 +436,7 @@ function clearProtectedState() {
   selectedDevices.clear();
   clearLiveStatusTimers();
   data = null;
+  snapshotETag = "";
   csrf = "";
   query = "";
   filter = "all";
@@ -387,17 +446,26 @@ function clearProtectedState() {
   sortBy = "name";
   sortDir = "asc";
   inventoryTag = "";
+  inventoryTab = "rules";
   userQuery = "";
+  userRole = "all";
   userStatus = "all";
+  userSortBy = "name";
+  userSortDir = "asc";
   requestQuery = "";
   showAllRequests = false;
   auditQuery = "";
   auditCategory = "all";
+  auditAction = "all";
   auditActor = "all";
   auditRange = "30d";
+  auditFrom = "";
+  auditTo = "";
   auditOffset = 0;
   auditResult = null;
   auditReqSeq++;
+  preAuthKeysState = { keys: [], loading: false, error: "", loaded: false };
+  preAuthKeysReqSeq++;
   lastAppliedHash = "";
   pendingFocusRestore = null;
   closeDrawer({ restoreFocus: false });
@@ -423,24 +491,34 @@ function clearProtectedState() {
   );
   document.title = "Sign in · Tailgate";
 }
-async function request(path, body, { revokeSession = false } = {}) {
+async function request(
+  path,
+  body,
+  { revokeSession = false, ifNoneMatch = "", returnMeta = false } = {},
+) {
   const epoch = authEpoch,
     controller = new AbortController();
   // The sign-out request must revoke its original cookie after local clearing.
   // All other pending results belong to the current authentication epoch.
   if (!revokeSession) pendingRequests.add(controller);
   try {
+    const headers =
+      body === undefined
+        ? {}
+        : { "Content-Type": "application/json", "X-CSRF-Token": csrf };
+    if (ifNoneMatch) headers["If-None-Match"] = ifNoneMatch;
     const response = await fetch(path, {
       method: body === undefined ? "GET" : "POST",
       credentials: "same-origin",
-      headers:
-        body === undefined
-          ? {}
-          : { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: controller.signal,
     });
     if (!revokeSession && epoch !== authEpoch) throw new StaleRequest();
+    const etag = response.headers?.get?.("ETag") || "";
+    if (response.status === 304) {
+      return returnMeta ? { notModified: true, etag, value: null } : null;
+    }
     const value = await response.json();
     if (!revokeSession && epoch !== authEpoch) throw new StaleRequest();
     if (response.status === 401 && path !== "/api/login") {
@@ -448,7 +526,7 @@ async function request(path, body, { revokeSession = false } = {}) {
       throw new Error("Sign in to continue");
     }
     if (!response.ok) throw new Error(value.error || "The request failed");
-    return value;
+    return returnMeta ? { notModified: false, etag, value } : value;
   } finally {
     pendingRequests.delete(controller);
   }
@@ -574,7 +652,13 @@ function parseMachineQuery(raw) {
   }
   return { qualifiers, terms };
 }
-function matchesMachineQualifier(n, { key, value }, approval, isExpired = expired(n)) {
+function matchesMachineQualifier(
+  n,
+  { key, value },
+  approval,
+  isExpired = expired(n),
+  wfDevice = workflowDeviceFor(n),
+) {
   switch (key) {
     case "os":
       return [n.os, n.osVersion]
@@ -610,6 +694,12 @@ function matchesMachineQualifier(n, { key, value }, approval, isExpired = expire
       )
         return !n.online;
       if (value === "expired") return isExpired;
+      if (
+        value === "expiring-soon" ||
+        value === "expiringsoon" ||
+        value === "expiring"
+      )
+        return !isExpired && expiringSoon(n, wfDevice);
       return false;
     case "property": {
       const prop = value.replace(/\s+/g, "-");
@@ -629,6 +719,12 @@ function matchesMachineQualifier(n, { key, value }, approval, isExpired = expire
       )
         return noExpiry(n);
       if (prop === "expired") return isExpired;
+      if (
+        prop === "expiring-soon" ||
+        prop === "expiringsoon" ||
+        prop === "expiring"
+      )
+        return !isExpired && expiringSoon(n, wfDevice);
       if (prop === "tagged" || prop === "tag")
         return (n.tags || []).length > 0;
       return false;
@@ -672,9 +768,17 @@ function machineHaystack(n, approval) {
     .join(" ")
     .toLowerCase();
 }
-function matchesMachineQuery(n, parsed, approval, haystack, isExpired = expired(n)) {
+function matchesMachineQuery(
+  n,
+  parsed,
+  approval,
+  haystack,
+  isExpired = expired(n),
+  wfDevice = workflowDeviceFor(n),
+) {
   for (const q of parsed.qualifiers) {
-    if (!matchesMachineQualifier(n, q, approval, isExpired)) return false;
+    if (!matchesMachineQualifier(n, q, approval, isExpired, wfDevice))
+      return false;
   }
   if (!parsed.terms.length) return true;
   const text = haystack ?? machineHaystack(n, approval);
@@ -774,8 +878,13 @@ function badges(n, approvalById, isExpired = expired(n)) {
         approval.label,
       ),
     );
+  const wfDevice = workflowDeviceFor(n, approvalById);
   if (noExpiry(n)) values.push(el("span", { class: "badge" }, "No expiry"));
-  if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
+  else if (isExpired) values.push(el("span", { class: "badge" }, "Expired"));
+  if (!isExpired && expiringSoon(n, wfDevice)) {
+    const days = effectiveExpiryDays(n, wfDevice);
+    values.push(el("span", { class: "badge amber" }, `Expires in ${days}d`));
+  }
   if (hasPendingRoutes(n))
     values.push(el("span", { class: "badge amber" }, "Pending routes"));
   return values.length ? el("div", { class: "badges" }, values) : null;
@@ -957,6 +1066,41 @@ function closeOverlaysForRefresh() {
   closeModal({ restoreFocus: false });
   closeDrawer({ restoreFocus: false });
 }
+function clearDrawerFooterSync() {
+  if (drawerFooterObserver) {
+    drawerFooterObserver.disconnect();
+    drawerFooterObserver = null;
+  }
+  drawer.classList?.remove?.("has-footer");
+  drawer.style?.removeProperty?.("--drawer-footer-height");
+}
+function syncDrawerFooter() {
+  if (drawerFooterObserver) {
+    drawerFooterObserver.disconnect();
+    drawerFooterObserver = null;
+  }
+  const footer = drawer.querySelector(".drawer-footer");
+  if (!footer) {
+    drawer.classList?.remove?.("has-footer");
+    drawer.style?.removeProperty?.("--drawer-footer-height");
+    return;
+  }
+  drawer.classList?.add?.("has-footer");
+  const updateFooterHeight = () => {
+    const height = footer.getBoundingClientRect?.().height;
+    if (typeof height === "number" && height > 0) {
+      drawer.style?.setProperty?.(
+        "--drawer-footer-height",
+        `${Math.ceil(height)}px`,
+      );
+    }
+  };
+  updateFooterHeight();
+  if (typeof ResizeObserver === "function") {
+    drawerFooterObserver = new ResizeObserver(updateFooterHeight);
+    drawerFooterObserver.observe(footer);
+  }
+}
 function openDrawer(nodes, returnFocusTarget) {
   if (returnFocusTarget) drawerReturnFocus = captureFocusTarget(returnFocusTarget);
   else if (!drawer.open) drawerReturnFocus = captureFocusTarget();
@@ -965,6 +1109,7 @@ function openDrawer(nodes, returnFocusTarget) {
     ...nodes.filter((node) => node !== null && node !== undefined),
   );
   if (!drawer.open) drawer.showModal();
+  syncDrawerFooter();
   drawer.querySelector(".close")?.focus();
 }
 function closeDrawer({ restoreFocus = true } = {}) {
@@ -991,6 +1136,7 @@ function showDialog(title, ...content) {
   if (returnFocusTarget) modalReturnFocus = captureFocusTarget(returnFocusTarget);
   else if (!modal.open) modalReturnFocus = captureFocusTarget();
   modalRestoreFocus = true;
+  clearLiveStatusTimers(modal);
   modal.replaceChildren(
     closeButton("Close dialog", () => modal.close()),
     el("h2", { id: "modal-title" }, title),
@@ -1066,7 +1212,16 @@ function closeActions(details) {
 function canEditRoutes() {
   return Boolean(data?.writes && (!data.workflow || data.workflow.writes));
 }
-function actions(n) {
+function canEditKeyExpiry() {
+  return Boolean(
+    data?.writes &&
+      (!data.workflow ||
+        (data.workflow.writes &&
+          !data.workflow.blocked &&
+          !data.workflow.writes_paused)),
+  );
+}
+function actions(n, wfDevice) {
   const summary = el(
     "summary",
     {
@@ -1103,11 +1258,18 @@ function actions(n) {
     );
   }
   if (data.writes) {
-    for (const [title, action] of [
-      ["Rename…", "rename"],
-      ["Expire access…", "expire"],
-      ["Remove…", "delete"],
-    ])
+    const items = [["Rename…", "rename"]];
+    const receipt = wfDevice ?? workflowDeviceFor(n);
+    const isWorkload = receipt?.device_class === "workload";
+    if (canEditKeyExpiry() && !expired(n) && !(noExpiry(n) && isWorkload)) {
+      items.push(
+        noExpiry(n)
+          ? ["Enable key expiry…", "enable-expiry"]
+          : ["Disable key expiry…", "disable-expiry"],
+      );
+    }
+    items.push(["Expire access…", "expire"], ["Remove…", "delete"]);
+    for (const [title, action] of items)
       menu.append(
         button(title, action === "delete" ? "remove" : "", () => {
           details.open = false;
@@ -1205,6 +1367,20 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
         ]
       : []),
   ];
+  const expiryDays = expiryDaysRemaining(n);
+  const keyExpiresValue = noExpiry(n)
+    ? "No expiry"
+    : !expired(n) && expiryDays !== null && expiryDays <= 30
+      ? [
+          humanDate(n.expiry),
+          " ",
+          el(
+            "span",
+            { class: "expiry-soon-text" },
+            `(in ${expiryDays} ${expiryDays === 1 ? "day" : "days"})`,
+          ),
+        ]
+      : humanDate(n.expiry);
   const detailRows = [
     ["Reported hostname", n.name || "Not reported"],
     ["Model", n.model || "Not reported"],
@@ -1214,11 +1390,26 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     ["Client version", n.version || "Not reported"],
     ["Created", humanDate(n.createdAt)],
     ["Last seen", n.online ? "Connected" : humanDate(n.lastSeen)],
-    ["Key expires", noExpiry(n) ? "No expiry" : humanDate(n.expiry)],
+    ["Key expires", keyExpiresValue],
   ];
   if (receipt?.approval_expiry) {
-    detailRows.push(["Approval expires", receipt.expiry_disabled
-      ? "Disabled" : humanDate(receipt.approval_expiry)]);
+    const approvalDays = receipt.expiry_disabled
+      ? null
+      : daysUntil(receipt.approval_expiry);
+    const approvalExpiresValue = receipt.expiry_disabled
+      ? "Disabled"
+      : approvalDays !== null && approvalDays > 0 && approvalDays <= 30
+        ? [
+            humanDate(receipt.approval_expiry),
+            " ",
+            el(
+              "span",
+              { class: "expiry-soon-text" },
+              `(in ${approvalDays} ${approvalDays === 1 ? "day" : "days"})`,
+            ),
+          ]
+        : humanDate(receipt.approval_expiry);
+    detailRows.push(["Approval expires", approvalExpiresValue]);
   }
   if (receipt?.device_class && receipt.device_class !== "workload") {
     detailRows.push(["Device class", receipt.exclude_user_grants
@@ -1422,6 +1613,37 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
     );
   }
 
+  const isWorkload = receipt?.device_class === "workload";
+  const keyExpirySection =
+    canEditKeyExpiry() && !expired(n) && !(noExpiry(n) && isWorkload)
+      ? el(
+        "section",
+        { class: "drawer-key-expiry-section" },
+        el("h3", {}, "Key expiry"),
+        el(
+          "div",
+          { class: "drawer-key-expiry-row" },
+          el(
+            "p",
+            { class: "drawer-key-expiry-desc" },
+            noExpiry(n)
+              ? "Key expiry is disabled. Re-enable 90-day key expiry to require periodic re-authentication."
+              : "Exempt servers, exit nodes, or routers from 90-day key expiry.",
+          ),
+          button(
+            noExpiry(n) ? "Enable key expiry…" : "Disable key expiry…",
+            "secondary",
+            (e) =>
+              changeDevice(
+                n,
+                noExpiry(n) ? "enable-expiry" : "disable-expiry",
+                e?.currentTarget || e?.target,
+              ),
+          ),
+        ),
+      )
+    : null;
+
   openDrawer(
     [
       closeButton("Close device details", () => closeDrawer()),
@@ -1441,6 +1663,7 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
       primaryDl,
       routeSection,
       el("section", { class: "drawer-details-section" }, el("h3", {}, "Device details"), detailDl),
+      keyExpirySection,
       copyRow,
       workflow?.writes && receipt?.can_toggle_expiry
         ? button(receipt.expiry_disabled ? "Enable approval expiry…" : "Disable approval expiry…",
@@ -1472,36 +1695,56 @@ function changeDevice(n, action, returnFocusTarget) {
       value: action === "rename" ? name : "",
     }),
     error = el("div", { class: "login-error", role: "alert" }),
+    isExpiryToggle = action === "disable-expiry" || action === "enable-expiry",
     title = {
       rename: "Rename device",
       expire: "Expire device access",
+      "disable-expiry": "Disable key expiry",
+      "enable-expiry": "Enable key expiry",
       delete: "Remove device",
     }[action];
   const explanation = {
     rename:
       "Use a short, descriptive name. This also changes its private DNS name.",
     expire: "The device will need to authenticate again to regain access.",
+    "disable-expiry": data.workflow
+      ? "This device's Headscale node key will not expire automatically. Tailgate approval expiry and workload pin deadlines still remain enforced."
+      : "This device's Headscale node key will not expire automatically.",
+    "enable-expiry":
+      "This device's Headscale node key will expire in 90 days and require re-authentication.",
     delete:
       "Remove this device from the network. It must enroll again to reconnect.",
   }[action];
+  const saveLabel = {
+    rename: "Save name",
+    expire: "Expire access",
+    "disable-expiry": "Disable key expiry",
+    "enable-expiry": "Enable key expiry",
+    delete: "Remove device",
+  }[action];
+  const saveVariant =
+    action === "rename" || action === "enable-expiry" ? "primary" : "danger";
   const save = button(
-    action === "rename"
-      ? "Save name"
-      : action === "expire"
-        ? "Expire access"
-        : "Remove device",
-    action === "rename" ? "primary" : "danger",
+    saveLabel,
+    saveVariant,
     async () => {
       const epoch = authEpoch;
       save.disabled = true;
       error.textContent = "";
       try {
-        await request(
-          `/api/machines/${n.id}/${action}`,
+        const endpoint = isExpiryToggle
+          ? `/api/machines/${n.id}/expiry`
+          : `/api/machines/${n.id}/${action}`;
+        const payload =
           action === "rename"
             ? { name: input.value }
-            : { confirmation: input.value },
-        );
+            : isExpiryToggle
+              ? {
+                  mode: action === "disable-expiry" ? "disable" : "enable",
+                  confirmation: input.value,
+                }
+              : { confirmation: input.value };
+        await request(endpoint, payload);
         if (epoch !== authEpoch) return;
         closeOverlaysForRefresh();
         await refresh();
@@ -1645,6 +1888,14 @@ function addDevice() {
   const platformStatus = liveStatus({ srOnly: true });
   const onboarding = TailgateOnboarding.renderOnboardingPanel({
     controlURL: data.settings.controlURL,
+    includeLinuxServer: true,
+    workflowActive: Boolean(data.workflow),
+    keyWrites: Boolean(data.keyWrites),
+    onNavigateSettings: () => {
+      modal.close();
+      location.hash = "#settings";
+      render();
+    },
     onStatus: toast,
     onPlatformChange: (platform, spec) => {
       platformStatus.announce(`${platform} selected. ${spec.guidance}`);
@@ -1718,6 +1969,7 @@ function machines() {
     ["all", "All statuses"],
     ["online", "Connected"],
     ["offline", "Not connected"],
+    ["expiring-soon", "Expiring soon"],
     ["expired", "Expired"],
     ["pending-routes", "Pending routes"],
   ])
@@ -1863,6 +2115,7 @@ function machines() {
     if (isOnline && !isExpired) connectedCount++;
     const approval = deviceApproval(n, approvalById);
     const wfDevice = approvalById ? approvalById.get(n.id) : null;
+    const isExpiringSoon = !isExpired && expiringSoon(n, wfDevice);
     const haystack = machineHaystack(n, approval);
     let cb = null;
     let selectCell = null;
@@ -1948,7 +2201,7 @@ function machines() {
         ),
       ),
       el("td", {}, status(n, isExpired)),
-      el("td", {}, actions(n)),
+      el("td", {}, actions(n, wfDevice)),
     );
     return {
       node: n,
@@ -1961,8 +2214,10 @@ function machines() {
       lastSeenKey: lastSeenSortKey(n, isExpired),
       online: isOnline,
       expired: isExpired,
+      expiringSoon: isExpiringSoon,
       pendingRoutes,
       approval,
+      wfDevice,
       haystack,
       row,
       checkbox: cb,
@@ -2046,6 +2301,7 @@ function machines() {
           item.approval,
           item.haystack,
           item.expired,
+          item.wfDevice,
         ) &&
         (owner === "all" || item.ownerId === owner) &&
         (osFilter === "all" || item.os === osFilter) &&
@@ -2056,6 +2312,7 @@ function machines() {
         (filter === "all" ||
           (filter === "online" && item.online && !item.expired) ||
           (filter === "offline" && !item.online) ||
+          (filter === "expiring-soon" && item.expiringSoon) ||
           (filter === "expired" && item.expired) ||
           (filter === "pending-routes" && item.pendingRoutes))
       ) {
@@ -2167,37 +2424,65 @@ function personButton(u, focusKey = `user-open:${u.id || u.email || personName(u
     { "data-focus-key": focusKey },
   );
 }
+function userRoleValue(u) {
+  return u.role === "admin" ? "admin" : "member";
+}
+function userRoleBadge(role) {
+  return el("span", { class: "pill muted" }, role === "admin" ? "Admin" : "Member");
+}
 function userAdmissionStatus(u) {
-  if (u.status === "approved" || u.status === "revoked" || u.status === "legacy") return u.status;
+  if (u.status === "approved" || u.status === "invited" || u.status === "revoked" || u.status === "legacy") return u.status;
+  if (u.invite_id) return "invited";
   return u.request_id ? "approved" : "legacy";
 }
 function userStatusBadge(st) {
-  const label = { approved: "Approved", revoked: "Revoked", legacy: "Legacy" }[st] || "Legacy";
-  return el("span", { class: "pill" + (st === "approved" ? "" : " muted") }, label);
+  const label = { approved: "Approved", invited: "Invited", revoked: "Revoked", legacy: "Legacy" }[st] || "Legacy";
+  const cls = st === "approved" ? "pill" : st === "invited" ? "pill blue" : "pill muted";
+  return el("span", { class: cls }, label);
 }
 function userReviewMeta(u) {
   const st = userAdmissionStatus(u);
   if (st === "legacy") return "Device or legacy access (no company request)";
+  if (st === "invited") {
+    const parts = ["Invited"];
+    if (u.invited_at) parts.push(humanDate(u.invited_at));
+    if (u.invited_by) parts.push("by " + u.invited_by);
+    if (u.expires_at) parts.push("· expires " + humanDate(u.expires_at));
+    return parts.join(" ");
+  }
   const parts = [st === "approved" ? "Approved" : "Revoked"];
   if (u.reviewed_at) parts.push(humanDate(u.reviewed_at));
   if (u.reviewer) parts.push("by " + u.reviewer);
   return parts.join(" ");
 }
 function canRevokeUser(u) {
-  return !!(data.workflow?.writes && userAdmissionStatus(u) === "approved" && u.request_id);
+  return Boolean(data.workflow?.writes && !data.workflow.blocked && !data.workflow.writes_paused && userAdmissionStatus(u) === "approved" && u.request_id);
+}
+function canReapproveUser(u) {
+  return Boolean(data.workflow?.writes && !data.workflow.blocked && !data.workflow.writes_paused && userAdmissionStatus(u) === "revoked" && u.request_id);
+}
+function canCancelInvite(u) {
+  return Boolean(data.workflow?.writes && !data.workflow.blocked && !data.workflow.writes_paused && userAdmissionStatus(u) === "invited" && u.invite_id);
+}
+function inviteStartURL(explicitURL) {
+  if (explicitURL) return explicitURL;
+  const origin = typeof location !== "undefined" && location.origin && location.origin !== "null" ? location.origin : "";
+  return origin ? origin.replace(/\/+$/, "") + "/start" : "/start";
 }
 function reviewCompanyRequest(entry, decision) {
   const w = data.workflow;
   const note = el("textarea", {rows:"3", maxlength:"1000", placeholder:"Optional note for the requester"});
   // Automatic access is limited to the saved service catalog; the server enforces the same rule.
   const approvedDevices = new Map((w.devices || []).filter(n => n.approved).map(n => [String(n.id), n]));
-  const catalog = (w.services || []).filter(s => approvedDevices.has(String(s.destination_id)));
+  const catalog = (w.services || []).filter(s => !s.privileged && approvedDevices.has(String(s.destination_id)));
   const destination = el("select", {}, el("option", {value:""}, "No service grant"), ...catalog.map((s, i) => el("option", {value:String(i)}, s.name + " · " + approvedDevices.get(String(s.destination_id)).name + " (#" + s.destination_id + ") " + s.port)));
+  destination.value = "";
   const error = el("p", {class:"error", role:"alert"});
   error.hidden = true;
   const submit = button(decision === "approved" ? "Approve company access" : decision === "revoked" ? "Revoke company access" : "Decline request", decision === "approved" ? "primary" : "danger", async () => {
     const epoch = authEpoch;
     submit.disabled = true;
+    error.hidden = true;
     try {
       const chosen = decision === "approved" && destination.value ? catalog[Number(destination.value)] : undefined;
       const auto_access = chosen ? {service:chosen.name.slice(0, 64), destination_id:chosen.destination_id, port:chosen.port} : undefined;
@@ -2220,34 +2505,302 @@ function revokeUser(u) {
   const entry = (data.workflow?.requests || []).find(r => r.id === u.request_id) || { id: u.request_id, email: u.email || personName(u), reason: "" };
   reviewCompanyRequest(entry, "revoked");
 }
+function reapproveUser(u) {
+  const entry = (data.workflow?.requests || []).find(r => r.id === u.request_id) || { id: u.request_id, email: u.email || personName(u), reason: "" };
+  reviewCompanyRequest(entry, "approved");
+}
+function cancelUserInvite(u) {
+  const error = el("p", { class: "error", role: "alert" });
+  error.hidden = true;
+  const submit = button("Cancel invite", "danger", async () => {
+    const epoch = authEpoch;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      await request("/api/requests/invite/cancel", { id: u.invite_id });
+      if (epoch !== authEpoch) return;
+      closeOverlaysForRefresh();
+      await refresh();
+      if (epoch === authEpoch) toast("Invitation cancelled");
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.hidden = false;
+        error.textContent = e.message;
+        submit.disabled = false;
+      }
+    }
+  });
+  showDialog(
+    "Cancel invitation",
+    el("p", {}, u.email || personName(u)),
+    el("p", {}, "This removes the pending invitation so the link will no longer activate automatic company access."),
+    error,
+    el("div", { class: "dialog-actions" }, button("Keep invite", "secondary", () => modal.close()), submit),
+  );
+}
+function inviteUserDialog(returnFocusTarget) {
+  const w = data.workflow;
+  if (!w || !w.writes || w.blocked || w.writes_paused || authMode !== "google") return;
+  const emailInput = el("input", {
+    type: "email",
+    placeholder: "name@example.com",
+    maxlength: "254",
+    autocomplete: "off",
+  });
+  const approvedDevices = new Map((w.devices || []).filter(n => n.approved).map(n => [String(n.id), n]));
+  const catalog = (w.services || []).filter(s => !s.privileged && approvedDevices.has(String(s.destination_id)));
+  const destination = el(
+    "select",
+    {},
+    el("option", { value: "" }, "No service grant"),
+    ...catalog.map((s, i) =>
+      el(
+        "option",
+        { value: String(i) },
+        s.name + " · " + approvedDevices.get(String(s.destination_id)).name + " (#" + s.destination_id + ") " + s.port,
+      ),
+    ),
+  );
+  destination.value = "";
+  const note = el("textarea", {
+    rows: "3",
+    maxlength: "1000",
+    placeholder: "Optional onboarding note",
+  });
+  const error = el("p", { class: "error", role: "alert" });
+  error.hidden = true;
+  const submit = button("Invite user", "primary", async () => {
+    const email = emailInput.value.trim();
+    if (!email) {
+      error.hidden = false;
+      error.textContent = "Enter a company email address";
+      emailInput.focus();
+      return;
+    }
+    const epoch = authEpoch;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const chosen = destination.value ? catalog[Number(destination.value)] : undefined;
+      const auto_access = chosen
+        ? { service: chosen.name.slice(0, 64), destination_id: chosen.destination_id, port: chosen.port }
+        : undefined;
+      const res = await request("/api/requests/invite", { email, note: note.value, auto_access });
+      if (epoch !== authEpoch) return;
+      const startURL = inviteStartURL(res.start_url);
+      await refresh();
+      if (epoch !== authEpoch) return;
+      showDialog(
+        "Invitation created",
+        el("p", {}, `Share this sign-in link with ${res.email || email}. Company access activates once they sign in with Google at /start.`),
+        el(
+          "div",
+          { class: "invite-link-box" },
+          el("code", { class: "mono invite-link-url" }, startURL),
+          button("Copy link", "secondary", () => copy(startURL)),
+        ),
+        el("p", { class: "secondary-text" }, res.expires_at ? `Expires ${humanDate(res.expires_at)}.` : "Expires in 7 days."),
+        el("div", { class: "dialog-actions" }, button("Done", "primary", () => modal.close())),
+        { returnFocusTarget },
+      );
+      toast("Invitation created");
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.hidden = false;
+        error.textContent = e.message;
+        submit.disabled = false;
+      }
+    }
+  });
+  showDialog(
+    "Invite user",
+    el("p", {}, "Pre-approve a company team member before they enroll a device. Access binds to their verified Google account when they sign in at /start."),
+    labeledField("invite-user-email", "Company email", emailInput),
+    labeledField("invite-user-service", "Service (optional)", destination),
+    labeledField("invite-user-note", "Note (optional)", note),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+    { returnFocusTarget },
+  );
+  emailInput.focus();
+}
+function openUserMachines(u) {
+  const token = String(u.email || personName(u) || "").trim();
+  const formatted = /\s/.test(token) ? `"${token.replace(/"/g, "")}"` : token;
+  query = formatted ? `owner:${formatted}` : "";
+  filter = "all";
+  owner = "all";
+  osFilter = "all";
+  approvalFilter = "all";
+  inventoryTag = "";
+  closeDrawer({ restoreFocus: false });
+  if (location.hash !== "#machines") {
+    location.hash = "#machines";
+  }
+  render();
+}
 function showUser(u, returnFocusTarget) {
   const permissions = u.services || [];
   const devices = (u.device_ids || []).map(id => data.nodes.find(n => String(n.id) === String(id))).filter(Boolean);
   const st = data.workflow ? userAdmissionStatus(u) : null;
+  const role = userRoleValue(u);
+  const startURL = inviteStartURL();
   openDrawer([closeButton("Close user details", () => closeDrawer()),
     el("h2", {id:"drawer-title"}, personName(u)), el("p", {class:"secondary-text"}, u.email || "Email not reported"),
-    st ? el("div", {class:"drawer-status"}, userStatusBadge(st), el("span", {class:"secondary-text"}, userReviewMeta(u))) : null,
+    el("div", {class:"drawer-status"},
+      userRoleBadge(role),
+      st ? userStatusBadge(st) : null,
+      st ? el("span", {class:"secondary-text"}, userReviewMeta(u)) : null),
+    st === "invited" ? el("div", {class:"invite-link-box"},
+      el("div", {class:"secondary-text"}, "Share this sign-in link to activate access:"),
+      el("code", {class:"mono invite-link-url"}, startURL),
+      button("Copy link", "secondary", () => copy(startURL))) : null,
     el("h3", {}, "Service permissions"),
-    el("p", {class:"secondary-text"}, "Assigned access through this person’s approved devices."),
+    el("p", {class:"secondary-text"}, st === "invited" ? "Pre-assigned service grant activated after sign-in." : "Assigned access through this person’s approved devices."),
     ...permissions.map(service => el("div", {class:"permission-item"}, el("strong", {}, service.name),
       el("p", {}, serviceDevice(service.destination_id)), el("span", {class:"badge blue"}, service.port.toUpperCase().replace(":", " ")))),
     !permissions.length ? el("p", {class:"permission-empty"}, data.workflow ? "No service permissions assigned." : "Service permissions are managed by your network policy.") : null,
     data.workflow ? el("a", {href:"#services", onclick:() => closeDrawer({ restoreFocus: false })}, "Manage permissions in Services") : null,
-    el("h3", {}, "Devices"), ...devices.map(n => el("p", {}, deviceName(n))),
+    el("div", {class:"drawer-section-head"},
+      el("h3", {}, "Devices"),
+      el("a", {
+        href: "#machines",
+        class: "drawer-machines-link",
+        onclick: (e) => {
+          e.preventDefault();
+          openUserMachines(u);
+        },
+      }, "View in Machines")),
+    ...devices.map(n => {
+      const online = Boolean(n.online) && !expired(n);
+      const primaryIP = (n.ipAddresses || [])[0] || "";
+      return el("div", {class:"drawer-device-card"},
+        el("div", {class:"drawer-device-top"},
+          button(
+            deviceName(n),
+            "device-link",
+            (e) => showDevice(n, e?.currentTarget || e?.target),
+            { "data-focus-key": `user-device-open:${n.id}` },
+          ),
+          el("span", {class:"pill" + (online ? "" : " muted")}, online ? "Online" : "Offline")),
+        primaryIP
+          ? button(
+              [
+                el("span", { class: "mono" }, primaryIP),
+                el("span", { class: "copy-mark", "aria-hidden": "true" }, "⧉"),
+              ],
+              "copy-ip",
+              () => copy(primaryIP),
+              { "aria-label": `Copy IP address ${primaryIP}` },
+            )
+          : el("div", {class:"secondary-text"}, "No IP reported"));
+    }),
     !devices.length ? el("p", {class:"secondary-text"}, "No enrolled devices.") : null,
     canRevokeUser(u) ? el("div", {class:"drawer-offboard"},
       el("p", {class:"secondary-text"}, "Stops future automatic device admission and withdraws all approved devices and service grants."),
-      button("Revoke company access", "danger", () => revokeUser(u))) : null], returnFocusTarget);
+      button("Revoke company access", "danger", () => revokeUser(u))) : null,
+    canReapproveUser(u) ? el("div", {class:"drawer-offboard"},
+      button("Re-approve company access", "primary", () => reapproveUser(u)),
+      el("p", {class:"secondary-text"}, "Restores automatic device admission and allows assigning service grants.")) : null,
+    canCancelInvite(u) ? el("div", {class:"drawer-offboard"},
+      button("Cancel invite", "danger", () => cancelUserInvite(u)),
+      el("p", {class:"secondary-text"}, "Cancels this pending invitation before the user signs in.")) : null], returnFocusTarget);
+}
+function sortUserItems(items) {
+  const dir = userSortDir === "asc" ? 1 : -1;
+  const statusRank = { approved: 0, invited: 1, revoked: 2, legacy: 3 };
+  return [...items].sort((a, b) => {
+    let cmp = 0;
+    if (userSortBy === "name") {
+      cmp = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    } else if (userSortBy === "role") {
+      cmp = (a.role === "admin" ? 0 : 1) - (b.role === "admin" ? 0 : 1);
+    } else if (userSortBy === "status") {
+      cmp = (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9);
+    } else if (userSortBy === "devices") {
+      cmp = a.deviceCount - b.deviceCount;
+    } else if (userSortBy === "services") {
+      cmp = a.serviceCount - b.serviceCount;
+    }
+    if (cmp !== 0) return cmp * dir;
+    return (
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
+      a.email.localeCompare(b.email, undefined, { sensitivity: "base" })
+    );
+  });
 }
 function users() {
   const workflow = !!data.workflow;
   const people = workflow ? permissionUsers() : (data.users || []);
-  const section = el("section", {}, preview(), heading("Users", workflow ? "See each person’s devices, admission status, and assigned service permissions." : "See each person’s devices and assigned service permissions."));
+  const canInvite = Boolean(data.workflow?.writes && !data.workflow.blocked && !data.workflow.writes_paused && authMode === "google");
+  const inviteAction = canInvite
+    ? button("Invite user", "primary", (e) => inviteUserDialog(e?.currentTarget || e?.target), {
+        "data-focus-key": "users-invite",
+      })
+    : null;
+  const section = el(
+    "section",
+    {},
+    preview(),
+    heading(
+      "Users",
+      workflow
+        ? "See each person’s devices, admission status, and assigned service permissions."
+        : "See each person’s devices and assigned service permissions.",
+      inviteAction,
+    ),
+  );
   if (!people.length) {
-    section.append(el("div", {class:"empty"}, el("h2", {}, "No users yet"), el("p", {}, "Approved members appear here.")));
+    section.append(
+      el(
+        "div",
+        { class: "empty" },
+        el("h2", {}, "No users yet"),
+        el("p", {}, canInvite ? "Approved or invited members appear here." : "Approved members appear here."),
+      ),
+    );
     return section;
   }
-  const normalized = people.map(original => workflow ? original : {...original, device_ids:data.nodes.filter(n => n.user?.id === original.id).map(n => n.id)});
+  const normalized = people.map(original => {
+    const u = workflow ? original : { ...original, device_ids: data.nodes.filter(n => n.user?.id === original.id).map(n => n.id) };
+    const st = workflow ? userAdmissionStatus(u) : null;
+    const role = userRoleValue(u);
+    const svcCount = (u.services || []).length;
+    const devCount = (u.device_ids || []).length;
+    const row = el(
+      "tr",
+      {},
+      el("td", {}, personButton(u), el("div", { class: "secondary-text" }, u.email || "Email not reported")),
+      el("td", {}, userRoleBadge(role)),
+      workflow ? el("td", {}, userStatusBadge(st)) : null,
+      el("td", {}, String(devCount)),
+      el("td", {}, workflow ? `${svcCount} ${svcCount === 1 ? "service" : "services"}` : "Policy managed separately"),
+      workflow
+        ? el(
+            "td",
+            { class: "actions-col" },
+            canRevokeUser(u)
+              ? button("Revoke", "secondary", () => revokeUser(u), { "data-focus-key": `user-revoke:${u.id || u.request_id}` })
+              : canReapproveUser(u)
+                ? button("Re-approve", "secondary", () => reapproveUser(u), { "data-focus-key": `user-reapprove:${u.id || u.request_id}` })
+                : canCancelInvite(u)
+                  ? button("Cancel invite", "secondary", () => cancelUserInvite(u), { "data-focus-key": `user-cancel-invite:${u.invite_id}` })
+                  : el("span", { class: "secondary-text" }, "—"),
+          )
+        : null,
+    );
+    return {
+      user: u,
+      name: personName(u),
+      email: u.email || "",
+      role,
+      status: st,
+      deviceCount: devCount,
+      serviceCount: svcCount,
+      haystack: [personName(u), u.email, ...(u.services || []).map(s => s.name)].join(" ").toLowerCase(),
+      row,
+    };
+  });
   const search = el("input", {
     type: "search",
     placeholder: workflow ? "Search by name, email, or service…" : "Search by name or email…",
@@ -2255,60 +2808,154 @@ function users() {
     maxlength: 200,
     value: userQuery,
   });
+  const roleSelect = el("select", { "aria-label": "Filter by role" });
+  for (const [v, t] of [["all", "All roles"], ["admin", "Admin"], ["member", "Member"]])
+    roleSelect.append(el("option", { value: v }, t));
+  roleSelect.value = userRole;
   let statusSelect = null;
   if (workflow) {
     statusSelect = el("select", { "aria-label": "Filter by status" });
-    for (const [v, t] of [["all", "All statuses"], ["approved", "Approved"], ["revoked", "Revoked"], ["legacy", "Legacy"]])
+    for (const [v, t] of [["all", "All statuses"], ["approved", "Approved"], ["invited", "Invited"], ["revoked", "Revoked"], ["legacy", "Legacy"]])
       statusSelect.append(el("option", { value: v }, t));
     statusSelect.value = userStatus;
   }
+  const hasActiveFilters = () =>
+    Boolean(userQuery.trim() || userRole !== "all" || (workflow && userStatus !== "all"));
+  const resetFilters = () => {
+    userQuery = "";
+    userRole = "all";
+    userStatus = "all";
+    search.value = "";
+    roleSelect.value = "all";
+    if (statusSelect) statusSelect.value = "all";
+    fill({ announce: true, debounce: false });
+    search.focus();
+  };
+  const clearBtn = button("Clear filters", "secondary clear-filters", resetFilters);
   const counts = liveStatus({ className: "counts" }),
     list = el("div", { class: "table-scroll" });
-  const fill = ({ announce = false, debounce = false } = {}) => {
+  const columns = workflow
+    ? [
+        { key: "name", label: "User" },
+        { key: "role", label: "Role" },
+        { key: "status", label: "Status" },
+        { key: "devices", label: "Devices" },
+        { key: "services", label: "Service permissions" },
+      ]
+    : [
+        { key: "name", label: "User" },
+        { key: "role", label: "Role" },
+        { key: "devices", label: "Devices" },
+        { key: "services", label: "Service permissions" },
+      ];
+  if (!columns.some(c => c.key === userSortBy)) {
+    userSortBy = "name";
+    userSortDir = "asc";
+  }
+  const headerControls = new Map();
+  const table = dataTable([
+    ...columns.map((col) => {
+      const indicator = el("span", {
+        class: "sort-indicator",
+        "aria-hidden": "true",
+      });
+      const sortBtn = el(
+        "button",
+        {
+          type: "button",
+          class: "sort-btn",
+          "data-sort": col.key,
+          onclick: () => {
+            if (userSortBy === col.key) userSortDir = userSortDir === "asc" ? "desc" : "asc";
+            else {
+              userSortBy = col.key;
+              userSortDir = "asc";
+            }
+            fill({ focusSortKey: col.key });
+          },
+        },
+        col.label,
+        indicator,
+      );
+      headerControls.set(col.key, { sortBtn, indicator });
+      return { label: sortBtn };
+    }),
+    ...(workflow ? [{ label: "Actions", class: "actions-col" }] : []),
+  ]);
+  const headerThs = table.querySelectorAll("thead th");
+  columns.forEach((col, index) => {
+    headerControls.get(col.key).th = headerThs[index];
+  });
+  const updateSortHeaders = () => {
+    for (const [key, ctrl] of headerControls) {
+      const active = userSortBy === key;
+      ctrl.th.setAttribute(
+        "aria-sort",
+        active ? (userSortDir === "asc" ? "ascending" : "descending") : "none",
+      );
+      ctrl.sortBtn.className = "sort-btn" + (active ? " active" : "");
+      ctrl.indicator.textContent = active
+        ? userSortDir === "asc"
+          ? "↑"
+          : "↓"
+        : "⇅";
+    }
+  };
+  const body = table.querySelector("tbody");
+  const emptyTitle = el("h2", {}, "No matching users");
+  const emptyText = el("p", {}, "Try another search or clear the filters.");
+  const emptyResetBtn = button("Clear filters", "secondary empty-reset", resetFilters);
+  const emptyState = el("div", { class: "empty" }, emptyTitle, emptyText);
+  let showingTable = false;
+  const fill = ({ announce = false, debounce = false, focusSortKey = null } = {}) => {
     const q = userQuery.trim().toLowerCase();
-    const matching = normalized.filter(u => {
-      const hay = [personName(u), u.email, ...(u.services || []).map(s => s.name)].join(" ").toLowerCase();
-      if (q && !hay.includes(q)) return false;
-      if (workflow && userStatus !== "all" && userAdmissionStatus(u) !== userStatus) return false;
+    const matching = normalized.filter(item => {
+      if (q && !item.haystack.includes(q)) return false;
+      if (userRole !== "all" && item.role !== userRole) return false;
+      if (workflow && userStatus !== "all" && item.status !== userStatus) return false;
       return true;
     });
+    const activeFilters = hasActiveFilters();
+    clearBtn.hidden = !activeFilters;
     const parts = [`${matching.length} ${matching.length === 1 ? "user" : "users"}`];
     if (workflow) {
-      const approved = matching.filter(u => userAdmissionStatus(u) === "approved").length;
-      const revoked = matching.filter(u => userAdmissionStatus(u) === "revoked").length;
-      const legacy = matching.filter(u => userAdmissionStatus(u) === "legacy").length;
+      const approved = matching.filter(item => item.status === "approved").length;
+      const invited = matching.filter(item => item.status === "invited").length;
+      const revoked = matching.filter(item => item.status === "revoked").length;
+      const legacy = matching.filter(item => item.status === "legacy").length;
       if (approved) parts.push(`${approved} approved`);
+      if (invited) parts.push(`${invited} invited`);
       if (revoked) parts.push(`${revoked} revoked`);
       if (legacy) parts.push(`${legacy} legacy`);
     }
     const summary = parts.join(" · ");
     counts.update([summary], summary, { announce, debounce });
-    list.replaceChildren();
     if (!matching.length) {
-      list.append(el("div", { class: "empty" }, el("h2", {}, "No matching users"), el("p", {}, "Try another search or clear the filters.")));
+      emptyState.replaceChildren(
+        emptyTitle,
+        emptyText,
+        ...(activeFilters ? [emptyResetBtn] : []),
+      );
+      list.replaceChildren(emptyState);
+      showingTable = false;
       return;
     }
-    const columns = workflow
-      ? ["User", "Status", "Devices", "Service permissions", { label: "Actions", class: "actions-col" }]
-      : ["User", "Devices", "Service permissions"];
-    const table = dataTable(
-      columns,
-      matching.map(u => {
-        const st = workflow ? userAdmissionStatus(u) : null;
-        const svcCount = (u.services || []).length;
-        return el("tr", {},
-          el("td", {}, personButton(u), el("div", {class:"secondary-text"}, u.email || "Email not reported")),
-          workflow ? el("td", {}, userStatusBadge(st)) : null,
-          el("td", {}, String((u.device_ids || []).length)),
-          el("td", {}, workflow ? `${svcCount} ${svcCount === 1 ? "service" : "services"}` : "Policy managed separately"),
-          workflow ? el("td", { class: "actions-col" }, canRevokeUser(u) ? button("Revoke", "secondary", () => revokeUser(u), { "data-focus-key": `user-revoke:${u.id || u.request_id}` }) : el("span", { class: "secondary-text" }, "—")) : null);
-      }),
-    );
-    list.append(table);
+    updateSortHeaders();
+    const sortedRows = sortUserItems(matching).map(item => item.row);
+    body.replaceChildren(...sortedRows);
+    if (!showingTable) {
+      list.replaceChildren(table);
+      showingTable = true;
+    }
+    if (focusSortKey) headerControls.get(focusSortKey)?.sortBtn.focus();
   };
   search.addEventListener("input", () => {
     userQuery = search.value;
     fill({ announce: true, debounce: true });
+  });
+  roleSelect.addEventListener("change", () => {
+    userRole = roleSelect.value;
+    fill({ announce: true, debounce: false });
   });
   if (statusSelect) {
     statusSelect.addEventListener("change", () => {
@@ -2320,7 +2967,9 @@ function users() {
   section.append(
     el("div", { class: "toolbar" },
       el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), search),
-      statusSelect),
+      statusSelect,
+      roleSelect,
+      clearBtn),
     counts.element,
     list);
   return section;
@@ -2401,82 +3050,2236 @@ async function workflowAction(action, payload, { errorEl, submitBtn } = {}) {
     if (epoch === authEpoch && submitBtn) submitBtn.disabled = false;
   }
 }
+const PLAN_TEAM_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+const PLAN_EXACT_PORT_RE = /^(tcp|udp):([1-9][0-9]{0,4})$/;
+
+function isValidExactPort(value) {
+  const m = PLAN_EXACT_PORT_RE.exec(value);
+  if (!m) return false;
+  const num = Number(m[2]);
+  return Number.isInteger(num) && num >= 1 && num <= 65535;
+}
+
+function clonePlanState(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const out = {
+    device_ids: Array.isArray(src.device_ids) ? [...new Set(src.device_ids.map(String))] : [],
+    teams: Array.isArray(src.teams)
+      ? src.teams.map((t) => ({
+          name: String(t?.name || ""),
+          device_ids: Array.isArray(t?.device_ids) ? [...new Set(t.device_ids.map(String))] : [],
+        }))
+      : [],
+    grants: Array.isArray(src.grants)
+      ? src.grants.map((g) => ({
+          team: String(g?.team || ""),
+          destination_ids: Array.isArray(g?.destination_ids) ? [...new Set(g.destination_ids.map(String))] : [],
+          ports: Array.isArray(g?.ports) ? [...new Set(g.ports.map(String))] : [],
+        }))
+      : [],
+  };
+  if (Array.isArray(src.device_grants) && src.device_grants.length) {
+    out.device_grants = src.device_grants.map((dg) => ({
+      destination_id: String(dg?.destination_id || ""),
+      port: String(dg?.port || ""),
+      device_ids: Array.isArray(dg?.device_ids) ? [...new Set(dg.device_ids.map(String))] : [],
+    }));
+  }
+  if (Array.isArray(src.transport_grants) && src.transport_grants.length) {
+    out.transport_grants = src.transport_grants.map((tg) => ({
+      kind: String(tg?.kind || ""),
+      source_ids: Array.isArray(tg?.source_ids) ? [...new Set(tg.source_ids.map(String))] : [],
+      destination_id: String(tg?.destination_id || ""),
+    }));
+  }
+  return out;
+}
+
+function rawJsonDisclosure(plan) {
+  return el(
+    "details",
+    { class: "raw-json-disclosure" },
+    el("summary", {}, "View raw JSON"),
+    el("pre", { class: "code" }, JSON.stringify(plan, null, 2)),
+  );
+}
+
+function planDiffCard(title, diff, names) {
+  const label = (id) => (names[id] || "device") + " (#" + id + ")";
+  const rows = [];
+  const pushRow = (kind, symbol, subject, detail, badge) => {
+    rows.push(
+      el(
+        "div",
+        { class: `plan-diff-row plan-diff-${kind}` },
+        el("span", { class: "plan-diff-symbol", "aria-hidden": "true" }, symbol),
+        el(
+          "div",
+          { class: "plan-diff-body" },
+          el("span", { class: "plan-diff-subject" }, subject),
+          el("span", { class: "plan-diff-detail" }, detail),
+        ),
+        el("span", { class: "plan-diff-badge" }, badge),
+      ),
+    );
+  };
+  for (const id of diff?.added_devices || []) {
+    pushRow("added", "+", `device:${names[id] || id}`, `Approve ${label(id)}`, "Added");
+  }
+  for (const id of diff?.removed_devices || []) {
+    pushRow("removed", "−", `device:${names[id] || id}`, `Withdraw ${label(id)}`, "Removed");
+  }
+  for (const t of diff?.added_teams || []) {
+    pushRow("added", "+", `team:${t.name}`, `Members: ${(t.device_ids || []).map(label).join(", ")}`, "Added");
+  }
+  for (const t of diff?.removed_teams || []) {
+    pushRow("removed", "−", `team:${t.name}`, `Members: ${(t.device_ids || []).map(label).join(", ")}`, "Removed");
+  }
+  for (const ut of diff?.updated_teams || []) {
+    const parts = [];
+    if (ut.added_devices?.length) parts.push("Added " + ut.added_devices.map(label).join(", "));
+    if (ut.removed_devices?.length) parts.push("Removed " + ut.removed_devices.map(label).join(", "));
+    pushRow("modified", "~", `team:${ut.name}`, parts.join(" · "), "Modified");
+  }
+  for (const g of diff?.added_grants || []) {
+    pushRow("added", "+", `grant:${g.team}`, `Allow ${(g.ports || []).join(", ")} to ${(g.destination_ids || []).map(label).join(", ")}`, "Added");
+  }
+  for (const g of diff?.removed_grants || []) {
+    pushRow("removed", "−", `grant:${g.team}`, `Allow ${(g.ports || []).join(", ")} to ${(g.destination_ids || []).map(label).join(", ")}`, "Removed");
+  }
+  for (const dg of diff?.added_device_grants || []) {
+    pushRow("added", "+", `device-grant:${dg.port} → ${label(dg.destination_id)}`, `Devices: ${(dg.device_ids || []).map(label).join(", ")}`, "Added");
+  }
+  for (const dg of diff?.removed_device_grants || []) {
+    pushRow("removed", "−", `device-grant:${dg.port} → ${label(dg.destination_id)}`, `Devices: ${(dg.device_ids || []).map(label).join(", ")}`, "Removed");
+  }
+  for (const udg of diff?.updated_device_grants || []) {
+    const parts = [];
+    if (udg.added_devices?.length) parts.push("Added " + udg.added_devices.map(label).join(", "));
+    if (udg.removed_devices?.length) parts.push("Removed " + udg.removed_devices.map(label).join(", "));
+    pushRow("modified", "~", `device-grant:${udg.port} → ${label(udg.destination_id)}`, parts.join(" · "), "Modified");
+  }
+  for (const tg of diff?.added_transport || []) {
+    pushRow("added", "+", `transport:${tg.kind}`, `${(tg.source_ids || []).map(label).join(", ")} via ${label(tg.destination_id)}`, "Added");
+  }
+  for (const tg of diff?.removed_transport || []) {
+    pushRow("removed", "−", `transport:${tg.kind}`, `${(tg.source_ids || []).map(label).join(", ")} via ${label(tg.destination_id)}`, "Removed");
+  }
+  for (const utg of diff?.updated_transport || []) {
+    const parts = [];
+    if (utg.added_sources?.length) parts.push("Added " + utg.added_sources.map(label).join(", "));
+    if (utg.removed_sources?.length) parts.push("Removed " + utg.removed_sources.map(label).join(", "));
+    pushRow("modified", "~", `transport:${utg.kind} (${label(utg.destination_id)})`, parts.join(" · "), "Modified");
+  }
+  return card(
+    title,
+    rows.length
+      ? el("div", { class: "plan-diff-list" }, ...rows)
+      : el("p", { class: "secondary-text" }, "No plan changes."),
+  );
+}
+
 function planEditor() {
   const w = data.workflow;
-  const selected = new Set(w.plan.device_ids || []);
-  const sources = new Set(), destinations = new Set();
-  const eligible = (w.devices || []).filter(n => n.eligible);
-  const approvedFieldset = deviceFieldset("Approved device set", eligible, selected);
-  const name = el("input", {type: "text", placeholder: "developers", maxlength: "32"});
-  const ports = el("input", {type: "text", placeholder: "tcp:443, tcp:22"});
-  const draft = el("textarea", {rows: "18", cols: "75"});
-  draft.value = JSON.stringify(w.plan, null, 2);
-  const comment = el("input", {type: "text", placeholder: "Reason for this change", maxlength: "512"});
-  const error = el("div", {class: "modal-error", role: "alert"});
+  const eligible = (w.devices || []).filter((n) => n.eligible);
+  const deviceById = Object.fromEntries((w.devices || []).map((n) => [n.id, n]));
+  const existingApproved = new Set((w.devices || []).filter((n) => n.approved).map((n) => n.id));
+  const devLabel = (id) => {
+    const d = deviceById[id];
+    return d ? `${d.name} (#${d.id})` : `device (#${id})`;
+  };
+
+  let planState = clonePlanState(w.plan);
+  let activeTab = "devices";
+  let editingTeamIdx = null;
+  let editingGrantIdx = null;
+  let deviceQuery = "";
+  let teamMemberQuery = "";
+  let grantDestQuery = "";
+
+  const draft = el("textarea", { rows: "12", cols: "75" });
+  draft.value = JSON.stringify(planState, null, 2);
+  const jsonError = el("div", { class: "inline-field-error", role: "alert" });
+  jsonError.hidden = true;
+  const setJsonError = (msg) => {
+    jsonError.textContent = msg;
+    jsonError.hidden = !msg;
+  };
+
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Describe why this access change is needed...",
+    maxlength: "512",
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
   error.hidden = true;
   const setError = (msg) => {
     error.textContent = msg;
     error.hidden = !msg;
   };
-  const build = () => {
-    try {
-      const plan = JSON.parse(draft.value);
-      plan.device_ids = Array.from(selected);
-      if (name.value.trim()) {
-        const team = name.value.trim();
-        plan.teams = (plan.teams || []).filter(t => t.name !== team);
-        plan.teams.push({name: team, device_ids: Array.from(sources)});
-        plan.grants = (plan.grants || []).filter(g => g.team !== team);
-        if (destinations.size) plan.grants.push({team, destination_ids: Array.from(destinations), ports: ports.value.split(",").map(p => p.trim()).filter(Boolean)});
-      }
-      draft.value = JSON.stringify(plan, null, 2);
-      setError("");
-    } catch { setError("The draft must be valid JSON"); }
+
+  const tabButtons = {};
+  const updateTabCounts = () => {
+    if (tabButtons.devices) tabButtons.devices.textContent = `Devices (${planState.device_ids.length})`;
+    if (tabButtons.teams) tabButtons.teams.textContent = `Teams (${planState.teams.length})`;
+    if (tabButtons.grants) tabButtons.grants.textContent = `Grants (${planState.grants.length})`;
+    for (const key of ["devices", "teams", "grants"]) {
+      const btn = tabButtons[key];
+      if (!btn) continue;
+      const isSelected = activeTab === key;
+      btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+      btn.className = "plan-tab" + (isSelected ? " active" : "");
+    }
   };
-  const loadLastPlan = w.last_plan
-    ? button("Load last approved plan", "secondary", () => {
-        draft.value = JSON.stringify(w.last_plan, null, 2);
-        selected.clear();
-        for (const id of w.last_plan.device_ids || []) selected.add(id);
-        for (const input of approvedFieldset.querySelectorAll('input[type="checkbox"]')) {
-          input.checked = selected.has(input.value);
+
+  const prunedPlan = (state) => {
+    const approved = new Set(state.device_ids);
+    const teams = state.teams
+      .map((t) => ({
+        name: t.name,
+        device_ids: t.device_ids.filter((id) => approved.has(id)),
+      }))
+      .filter((t) => t.device_ids.length > 0);
+    const keptTeams = new Set(teams.map((t) => t.name));
+    const grants = state.grants
+      .filter((g) => keptTeams.has(g.team))
+      .map((g) => ({
+        team: g.team,
+        destination_ids: g.destination_ids.filter((id) => approved.has(id)),
+        ports: [...g.ports],
+      }))
+      .filter((g) => g.destination_ids.length > 0);
+    const out = {
+      device_ids: [...state.device_ids],
+      teams,
+      grants,
+    };
+    if (Array.isArray(state.device_grants) && state.device_grants.length) {
+      const nextDeviceGrants = state.device_grants
+        .filter((dg) => approved.has(dg.destination_id))
+        .map((dg) => ({
+          destination_id: dg.destination_id,
+          port: dg.port,
+          device_ids: dg.device_ids.filter((id) => approved.has(id)),
+        }))
+        .filter((dg) => dg.device_ids.length > 0);
+      if (nextDeviceGrants.length) out.device_grants = nextDeviceGrants;
+    }
+    if (Array.isArray(state.transport_grants) && state.transport_grants.length) {
+      const nextTransport = state.transport_grants
+        .filter((tg) => approved.has(tg.destination_id))
+        .map((tg) => ({
+          kind: tg.kind,
+          source_ids: tg.source_ids.filter((id) => approved.has(id)),
+          destination_id: tg.destination_id,
+        }))
+        .filter((tg) => tg.source_ids.length > 0);
+      if (nextTransport.length) out.transport_grants = nextTransport;
+    }
+    return out;
+  };
+
+  const syncDraftFromState = () => {
+    draft.value = JSON.stringify(prunedPlan(planState), null, 2);
+    setJsonError("");
+    updateTabCounts();
+  };
+
+  const panelHost = el("div", { class: "plan-tab-panel" });
+
+  const renderDevicesTab = () => {
+    const selectedSet = new Set(planState.device_ids);
+    const newCount = planState.device_ids.filter((id) => !existingApproved.has(id)).length;
+    const unapprovedReferenced = new Set();
+    for (const t of planState.teams) {
+      for (const id of t.device_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+    }
+    for (const g of planState.grants) {
+      for (const id of g.destination_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+    }
+    for (const dg of planState.device_grants || []) {
+      if (!selectedSet.has(dg.destination_id)) unapprovedReferenced.add(dg.destination_id);
+      for (const id of dg.device_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+    }
+    for (const tg of planState.transport_grants || []) {
+      if (!selectedSet.has(tg.destination_id)) unapprovedReferenced.add(tg.destination_id);
+      for (const id of tg.source_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+    }
+    const unapprovedWarning = unapprovedReferenced.size
+      ? el(
+          "div",
+          { class: "notice notice-warning", role: "status" },
+          `${unapprovedReferenced.size} unchecked ${unapprovedReferenced.size === 1 ? "device is" : "devices are"} still referenced by teams or grants and will be pruned on submit unless re-selected.`,
+        )
+      : null;
+    const limitWarning =
+      planState.device_ids.length > 512
+        ? el("div", { class: "inline-field-error", role: "alert" }, "Plan exceeds the 512 approved devices limit.")
+        : newCount > 16
+          ? el("div", { class: "inline-field-error", role: "alert" }, `Approve at most 16 new devices per proposal (${newCount} selected).`)
+          : null;
+
+    const rowsWrap = el("div", { class: "plan-checklist-items" });
+    const renderRows = () => {
+      const q = deviceQuery.trim().toLowerCase();
+      const filtered = eligible.filter((n) =>
+        !q || `${n.name} ${n.email || ""} #${n.id}`.toLowerCase().includes(q),
+      );
+      if (!filtered.length) {
+        rowsWrap.replaceChildren(
+          el("p", { class: "secondary-text plan-empty-msg" }, eligible.length ? "No matching eligible devices." : "No eligible devices."),
+        );
+        return;
+      }
+      rowsWrap.replaceChildren(
+        ...filtered.map((n) => {
+          const input = el("input", {
+            type: "checkbox",
+            value: n.id,
+            onchange: () => {
+              if (input.checked) {
+                if (!planState.device_ids.includes(n.id)) planState.device_ids.push(n.id);
+              } else {
+                planState.device_ids = planState.device_ids.filter((id) => id !== n.id);
+              }
+              syncDraftFromState();
+              renderPanel();
+            },
+          });
+          input.checked = selectedSet.has(n.id);
+          return el(
+            "label",
+            { class: "plan-check-row" },
+            input,
+            el("span", { class: "plan-check-label" }, `${n.name} · ${n.email || "No owner"} (#${n.id})`),
+            el("span", { class: n.approved ? "pill" : "pill muted" }, n.approved ? "Approved" : "Pending"),
+          );
+        }),
+      );
+    };
+
+    const filterInput = el("input", {
+      type: "search",
+      class: "plan-filter-input",
+      placeholder: "Filter devices or users...",
+      "aria-label": "Filter eligible devices",
+      value: deviceQuery,
+      oninput: () => {
+        deviceQuery = filterInput.value;
+        renderRows();
+      },
+    });
+    renderRows();
+
+    const loadLastPlan = w.last_plan
+      ? button("Load last approved plan", "secondary", () => {
+          planState = clonePlanState(w.last_plan);
+          editingTeamIdx = null;
+          editingGrantIdx = null;
+          syncDraftFromState();
+          setError("");
+          renderPanel();
+        })
+      : null;
+
+    return el(
+      "div",
+      { class: "plan-section" },
+      el("p", { class: "plan-intro" }, "Choose exact devices. Enrollment alone grants no access. Each approved device receives a unique protected tag and retains its original Google owner in Tailgate's approval ledger."),
+      el(
+        "fieldset",
+        { class: "card approval-picker plan-device-fieldset" },
+        el("legend", {}, "Approved device set"),
+        el("div", { class: "plan-filter-bar" }, filterInput),
+        rowsWrap,
+      ),
+      limitWarning,
+      unapprovedWarning,
+      loadLastPlan ? el("div", { class: "plan-draft-tools" }, loadLastPlan) : null,
+    );
+  };
+
+  const renderTeamCard = (idx, initialTeam) => {
+    const isNew = idx === -1;
+    let draftName = initialTeam.name;
+    const memberSet = new Set(initialTeam.device_ids);
+    const cardErr = el("div", { class: "inline-field-error", role: "alert" });
+    cardErr.hidden = true;
+    const setCardErr = (msg) => {
+      cardErr.textContent = msg;
+      cardErr.hidden = !msg;
+    };
+
+    const countBadge = el("span", { class: "plan-card-count" }, `${memberSet.size} ${memberSet.size === 1 ? "member" : "members"} selected`);
+    const titleSpan = el("span", { class: "plan-card-title" }, draftName || "New team");
+
+    const validateTeamName = (candidate) => {
+      const trimmed = candidate.trim();
+      if (!PLAN_TEAM_NAME_RE.test(trimmed)) {
+        return "Team name must start with a lowercase letter and use only lowercase letters, numbers, and hyphens (max 32 characters).";
+      }
+      const dup = planState.teams.some((t, i) => i !== idx && t.name === trimmed);
+      if (dup) return `Team "${trimmed}" already exists.`;
+      return "";
+    };
+
+    const nameInput = el("input", {
+      type: "text",
+      placeholder: "developers",
+      maxlength: "32",
+      value: draftName,
+      oninput: () => {
+        draftName = nameInput.value.trim();
+        titleSpan.textContent = draftName || "New team";
+        const msg = validateTeamName(draftName);
+        setCardErr(msg);
+      },
+    });
+
+    const candidateIds = [...new Set([...planState.device_ids, ...memberSet])];
+    const memberRows = el("div", { class: "plan-checklist-items" });
+    const renderMembers = () => {
+      const q = teamMemberQuery.trim().toLowerCase();
+      const visible = candidateIds.filter((id) => {
+        const d = deviceById[id];
+        const text = d ? `${d.name} ${d.email || ""} #${d.id}` : `device #${id}`;
+        return !q || text.toLowerCase().includes(q);
+      });
+      if (!visible.length) {
+        memberRows.replaceChildren(
+          el("p", { class: "secondary-text plan-empty-msg" }, candidateIds.length ? "No matching devices." : "Select approved devices in the Devices tab first."),
+        );
+        return;
+      }
+      memberRows.replaceChildren(
+        ...visible.map((id) => {
+          const input = el("input", {
+            type: "checkbox",
+            value: id,
+            onchange: () => {
+              if (input.checked) memberSet.add(id);
+              else memberSet.delete(id);
+              countBadge.textContent = `${memberSet.size} ${memberSet.size === 1 ? "member" : "members"} selected`;
+              if (memberSet.size > 0 && cardErr.textContent.includes("at least one")) {
+                setCardErr("");
+              }
+            },
+          });
+          input.checked = memberSet.has(id);
+          return el("label", { class: "plan-check-row" }, input, el("span", { class: "plan-check-label" }, devLabel(id)));
+        }),
+      );
+    };
+
+    const filterInput = el("input", {
+      type: "search",
+      class: "plan-filter-input",
+      placeholder: "Filter devices or users...",
+      "aria-label": "Filter team members",
+      value: teamMemberQuery,
+      oninput: () => {
+        teamMemberQuery = filterInput.value;
+        renderMembers();
+      },
+    });
+    renderMembers();
+
+    const cancelTeam = () => {
+      editingTeamIdx = null;
+      setError("");
+      renderPanel();
+    };
+
+    const deleteTeam = () => {
+      if (!isNew) {
+        const removedName = planState.teams[idx].name;
+        planState.teams.splice(idx, 1);
+        planState.grants = planState.grants.filter((g) => g.team !== removedName);
+        syncDraftFromState();
+      }
+      editingTeamIdx = null;
+      setError("");
+      renderPanel();
+    };
+
+    const saveTeam = () => {
+      const trimmed = nameInput.value.trim();
+      const nameErr = validateTeamName(trimmed);
+      if (nameErr) {
+        setCardErr(nameErr);
+        return;
+      }
+      if (memberSet.size === 0) {
+        setCardErr("Select at least one approved device for this team.");
+        return;
+      }
+      if (isNew) {
+        if (planState.teams.length >= 64) {
+          setCardErr("Maximum of 64 teams reached.");
+          return;
         }
-        setError("");
-      })
-    : null;
+        planState.teams.push({ name: trimmed, device_ids: Array.from(memberSet) });
+      } else {
+        const oldName = planState.teams[idx].name;
+        planState.teams[idx] = { name: trimmed, device_ids: Array.from(memberSet) };
+        if (oldName !== trimmed) {
+          for (const g of planState.grants) {
+            if (g.team === oldName) g.team = trimmed;
+          }
+        }
+      }
+      editingTeamIdx = null;
+      setError("");
+      syncDraftFromState();
+      renderPanel();
+    };
+
+    return el(
+      "div",
+      { class: "plan-item-card plan-item-editing" },
+      el("div", { class: "plan-card-head" }, titleSpan, countBadge),
+      el(
+        "div",
+        { class: "plan-card-body" },
+        labeledField("plan-team-name", "Team name", nameInput),
+        el(
+          "fieldset",
+          { class: "card approval-picker plan-member-fieldset" },
+          el("legend", {}, "Members"),
+          el("div", { class: "plan-filter-bar" }, filterInput),
+          memberRows,
+        ),
+        cardErr,
+        el(
+          "div",
+          { class: "plan-card-actions" },
+          ...(isNew
+            ? [button("Cancel", "secondary", cancelTeam)]
+            : [button("Delete team", "secondary danger-outline", deleteTeam), button("Cancel", "secondary", cancelTeam)]),
+          button("Save team", "secondary", saveTeam),
+        ),
+      ),
+    );
+  };
+
+  const renderTeamsTab = () => {
+    const items = planState.teams.map((t, idx) => {
+      if (editingTeamIdx === idx) return renderTeamCard(idx, t);
+      return el(
+        "div",
+        { class: "plan-item-row" },
+        el(
+          "div",
+          { class: "plan-item-summary" },
+          el("strong", {}, t.name),
+          el("span", { class: "secondary-text" }, ` · ${t.device_ids.length} ${t.device_ids.length === 1 ? "member" : "members"}`),
+        ),
+        el(
+          "div",
+          { class: "plan-item-actions" },
+          button("Edit", "secondary", () => {
+            editingTeamIdx = idx;
+            teamMemberQuery = "";
+            renderPanel();
+          }),
+          button("Delete", "secondary danger-outline", () => {
+            const removedName = planState.teams[idx].name;
+            planState.teams.splice(idx, 1);
+            planState.grants = planState.grants.filter((g) => g.team !== removedName);
+            if (editingTeamIdx === idx) editingTeamIdx = null;
+            else if (editingTeamIdx !== null && editingTeamIdx > idx) editingTeamIdx--;
+            syncDraftFromState();
+            renderPanel();
+          }),
+        ),
+      );
+    });
+
+    if (editingTeamIdx === -1) {
+      items.push(renderTeamCard(-1, { name: "", device_ids: [] }));
+    }
+
+    const addBtn = button("+ Add team", "secondary", () => {
+      editingTeamIdx = -1;
+      teamMemberQuery = "";
+      renderPanel();
+    });
+    if (planState.teams.length >= 64 || editingTeamIdx === -1) addBtn.disabled = true;
+
+    return el(
+      "div",
+      { class: "plan-section" },
+      ...(items.length ? items : [el("p", { class: "secondary-text" }, "No teams yet. Add a team to group source devices for grants.")]),
+      el("div", { class: "plan-add-row" }, addBtn),
+    );
+  };
+
+  const renderGrantCard = (idx, initialGrant) => {
+    const isNew = idx === -1;
+    let draftTeam = initialGrant.team || planState.teams[0]?.name || "";
+    const destSet = new Set(initialGrant.destination_ids);
+    let portsList = [...initialGrant.ports];
+
+    const cardErr = el("div", { class: "inline-field-error", role: "alert" });
+    cardErr.hidden = true;
+    const setCardErr = (msg) => {
+      cardErr.textContent = msg;
+      cardErr.hidden = !msg;
+    };
+
+    const titleSpan = el("span", { class: "plan-card-title" }, isNew ? "New grant" : `grant:${draftTeam}`);
+
+    const teamSelect = el(
+      "select",
+      {
+        onchange: () => {
+          draftTeam = teamSelect.value;
+          titleSpan.textContent = isNew ? "New grant" : `grant:${draftTeam}`;
+        },
+      },
+      ...planState.teams.map((t) => el("option", { value: t.name }, t.name)),
+    );
+    teamSelect.value = draftTeam;
+
+    const candidateIds = [...new Set([...planState.device_ids, ...destSet])];
+    const destRows = el("div", { class: "plan-checklist-items" });
+    const renderDests = () => {
+      const q = grantDestQuery.trim().toLowerCase();
+      const visible = candidateIds.filter((id) => {
+        const d = deviceById[id];
+        const text = d ? `${d.name} ${d.email || ""} #${d.id}` : `device #${id}`;
+        return !q || text.toLowerCase().includes(q);
+      });
+      if (!visible.length) {
+        destRows.replaceChildren(
+          el("p", { class: "secondary-text plan-empty-msg" }, candidateIds.length ? "No matching devices." : "Select approved devices in the Devices tab first."),
+        );
+        return;
+      }
+      destRows.replaceChildren(
+        ...visible.map((id) => {
+          const input = el("input", {
+            type: "checkbox",
+            value: id,
+            onchange: () => {
+              if (input.checked) destSet.add(id);
+              else destSet.delete(id);
+              if (destSet.size > 0 && cardErr.textContent.includes("at least one destination")) {
+                setCardErr("");
+              }
+            },
+          });
+          input.checked = destSet.has(id);
+          return el("label", { class: "plan-check-row" }, input, el("span", { class: "plan-check-label" }, devLabel(id)));
+        }),
+      );
+    };
+
+    const filterInput = el("input", {
+      type: "search",
+      class: "plan-filter-input",
+      placeholder: "Filter destination devices...",
+      "aria-label": "Filter destination devices",
+      value: grantDestQuery,
+      oninput: () => {
+        grantDestQuery = filterInput.value;
+        renderDests();
+      },
+    });
+    renderDests();
+
+    const chipsWrap = el("div", { class: "port-chips" });
+    const renderChips = () => {
+      if (!portsList.length) {
+        chipsWrap.replaceChildren(el("span", { class: "secondary-text" }, "No ports added yet."));
+        return;
+      }
+      chipsWrap.replaceChildren(
+        ...portsList.map((port) =>
+          el(
+            "span",
+            { class: "port-chip" },
+            el("span", {}, port),
+            el(
+              "button",
+              {
+                type: "button",
+                class: "chip-remove",
+                "aria-label": `Remove port ${port}`,
+                onclick: () => {
+                  portsList = portsList.filter((p) => p !== port);
+                  renderChips();
+                },
+              },
+              "×",
+            ),
+          ),
+        ),
+      );
+    };
+    renderChips();
+
+    const portInput = el("input", {
+      type: "text",
+      placeholder: "tcp:443 or udp:53",
+      maxlength: "16",
+    });
+    const addPortValue = () => {
+      const raw = portInput.value.trim().toLowerCase();
+      if (!raw) return;
+      if (!isValidExactPort(raw)) {
+        setCardErr("Ports require exact tcp:443 or udp:53 (1–65535); ranges and wildcards are forbidden.");
+        return;
+      }
+      if (portsList.includes(raw)) {
+        setCardErr(`Port ${raw} is already included.`);
+        return;
+      }
+      if (portsList.length >= 32) {
+        setCardErr("Maximum of 32 ports per grant reached.");
+        return;
+      }
+      portsList.push(raw);
+      portInput.value = "";
+      setCardErr("");
+      renderChips();
+    };
+    portInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        addPortValue();
+      }
+    });
+
+    const cancelGrant = () => {
+      editingGrantIdx = null;
+      setError("");
+      renderPanel();
+    };
+
+    const deleteGrant = () => {
+      if (!isNew) {
+        planState.grants.splice(idx, 1);
+        syncDraftFromState();
+      }
+      editingGrantIdx = null;
+      setError("");
+      renderPanel();
+    };
+
+    const saveGrant = () => {
+      if (portInput.value.trim()) {
+        addPortValue();
+        if (!cardErr.hidden) return;
+      }
+      if (!draftTeam || !planState.teams.some((t) => t.name === draftTeam)) {
+        setCardErr("Choose an existing team for this grant.");
+        return;
+      }
+      if (destSet.size === 0) {
+        setCardErr("Select at least one destination device.");
+        return;
+      }
+      if (portsList.length === 0) {
+        setCardErr("Add at least one concrete TCP or UDP port.");
+        return;
+      }
+      const nextGrant = {
+        team: draftTeam,
+        destination_ids: Array.from(destSet),
+        ports: [...portsList],
+      };
+      if (isNew) {
+        if (planState.grants.length >= 128) {
+          setCardErr("Maximum of 128 grants reached.");
+          return;
+        }
+        planState.grants.push(nextGrant);
+      } else {
+        planState.grants[idx] = nextGrant;
+      }
+      editingGrantIdx = null;
+      setError("");
+      syncDraftFromState();
+      renderPanel();
+    };
+
+    return el(
+      "div",
+      { class: "plan-item-card plan-item-editing" },
+      el("div", { class: "plan-card-head" }, titleSpan),
+      el(
+        "div",
+        { class: "plan-card-body" },
+        labeledField("plan-grant-team", "Team", teamSelect),
+        el(
+          "fieldset",
+          { class: "card approval-picker plan-member-fieldset" },
+          el("legend", {}, "Destination devices"),
+          el("div", { class: "plan-filter-bar" }, filterInput),
+          destRows,
+        ),
+        el(
+          "div",
+          { class: "plan-ports-section" },
+          labeledField("plan-allowed-ports", "Allowed ports", portInput, "Enter an exact TCP or UDP port such as tcp:443 or udp:53."),
+          el("div", { class: "plan-port-add-row" }, button("Add port", "secondary", addPortValue)),
+          chipsWrap,
+        ),
+        cardErr,
+        el(
+          "div",
+          { class: "plan-card-actions" },
+          ...(isNew
+            ? [button("Cancel", "secondary", cancelGrant)]
+            : [button("Delete grant", "secondary danger-outline", deleteGrant), button("Cancel", "secondary", cancelGrant)]),
+          button("Save grant", "secondary", saveGrant),
+        ),
+      ),
+    );
+  };
+
+  const renderGrantsTab = () => {
+    const items = planState.grants.map((g, idx) => {
+      if (editingGrantIdx === idx) return renderGrantCard(idx, g);
+      return el(
+        "div",
+        { class: "plan-item-row" },
+        el(
+          "div",
+          { class: "plan-item-summary" },
+          el("strong", {}, g.team),
+          el("span", { class: "secondary-text" }, ` → ${g.destination_ids.map(devLabel).join(", ") || "No destinations"}`),
+          el(
+            "div",
+            { class: "port-chips port-chips-inline" },
+            ...g.ports.map((p) => el("span", { class: "badge blue" }, p)),
+          ),
+        ),
+        el(
+          "div",
+          { class: "plan-item-actions" },
+          button("Edit", "secondary", () => {
+            editingGrantIdx = idx;
+            grantDestQuery = "";
+            renderPanel();
+          }),
+          button("Delete", "secondary danger-outline", () => {
+            planState.grants.splice(idx, 1);
+            if (editingGrantIdx === idx) editingGrantIdx = null;
+            else if (editingGrantIdx !== null && editingGrantIdx > idx) editingGrantIdx--;
+            syncDraftFromState();
+            renderPanel();
+          }),
+        ),
+      );
+    });
+
+    if (editingGrantIdx === -1) {
+      items.push(renderGrantCard(-1, { team: planState.teams[0]?.name || "", destination_ids: [], ports: [] }));
+    }
+
+    const addBtn = button("+ Add grant", "secondary", () => {
+      editingGrantIdx = -1;
+      grantDestQuery = "";
+      renderPanel();
+    });
+    if (!planState.teams.length || planState.grants.length >= 128 || editingGrantIdx === -1) {
+      addBtn.disabled = true;
+    }
+
+    return el(
+      "div",
+      { class: "plan-section" },
+      ...(items.length
+        ? items
+        : [
+            el(
+              "p",
+              { class: "secondary-text" },
+              planState.teams.length
+                ? "No grants yet. Add a grant to allow a team to reach specific destinations and ports."
+                : "Create a team in the Teams tab before adding grants.",
+            ),
+          ]),
+      el("div", { class: "plan-add-row" }, addBtn),
+    );
+  };
+
+  const renderPanel = () => {
+    updateTabCounts();
+    if (activeTab === "devices") panelHost.replaceChildren(renderDevicesTab());
+    else if (activeTab === "teams") panelHost.replaceChildren(renderTeamsTab());
+    else panelHost.replaceChildren(renderGrantsTab());
+  };
+
+  draft.addEventListener("input", () => {
+    try {
+      const parsed = JSON.parse(draft.value);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setJsonError("The draft must be a JSON object.");
+        return;
+      }
+      planState = clonePlanState(parsed);
+      editingTeamIdx = null;
+      editingGrantIdx = null;
+      setJsonError("");
+      setError("");
+      renderPanel();
+    } catch {
+      setJsonError("The draft must be valid JSON");
+    }
+  });
+
+  const makeTab = (key) => {
+    const btn = el("button", {
+      type: "button",
+      role: "tab",
+      class: "plan-tab",
+      "data-plan-tab": key,
+      "aria-selected": activeTab === key ? "true" : "false",
+      onclick: () => {
+        activeTab = key;
+        renderPanel();
+      },
+    });
+    tabButtons[key] = btn;
+    return btn;
+  };
+
+  const tabBar = el(
+    "div",
+    { class: "plan-tabs", role: "tablist", "aria-label": "Access plan sections" },
+    makeTab("devices"),
+    makeTab("teams"),
+    makeTab("grants"),
+  );
+
+  const advancedDisclosure = el(
+    "details",
+    { class: "plan-advanced-json" },
+    el("summary", {}, "Advanced JSON (optional)"),
+    el(
+      "div",
+      { class: "plan-advanced-body" },
+      labeledField(
+        "plan-draft",
+        "Complete proposed access plan",
+        draft,
+        "Review or edit the full JSON plan, including transport_grants. Valid JSON syncs with the structured tabs above; wildcards, IP selectors and port ranges are rejected.",
+      ),
+      jsonError,
+    ),
+  );
+
   const submit = button("Submit for review", "primary", () => {
+    if (editingTeamIdx !== null) {
+      setError(
+        editingTeamIdx === -1
+          ? "Save or cancel the unsaved new team in the Teams tab before submitting for review."
+          : "Save or cancel the open team editor in the Teams tab before submitting for review.",
+      );
+      return;
+    }
+    if (editingGrantIdx !== null) {
+      setError(
+        editingGrantIdx === -1
+          ? "Save or cancel the unsaved new grant in the Grants tab before submitting for review."
+          : "Save or cancel the open grant editor in the Grants tab before submitting for review.",
+      );
+      return;
+    }
     let plan;
-    try { plan = JSON.parse(draft.value); }
-    catch { setError("The draft must be valid JSON"); return; }
+    try {
+      plan = JSON.parse(draft.value);
+    } catch {
+      setError("The draft must be valid JSON");
+      return;
+    }
     const current = data.workflow || w;
     return workflowAction(
       "propose",
-      {revision: current.revision, inventory: current.inventory, plan, comment: comment.value},
-      {errorEl: error, submitBtn: submit},
+      { revision: current.revision, inventory: current.inventory, plan, comment: comment.value },
+      { errorEl: error, submitBtn: submit },
     );
   });
-  showDialog("Propose access changes",
-    el("p", {}, "Choose exact devices. Enrollment alone grants no access. Each approved device receives a unique protected tag and retains its original Google owner in Tailgate's approval ledger."),
-    approvedFieldset,
-    el("h3", {}, "Add or replace a team"),
-    labeledField("plan-team-name", "Team name", name),
-    el("p", {}, "Select that team's source devices, then the destination devices and concrete TCP/UDP ports."),
-    deviceFieldset("Team source devices", eligible, sources),
-    deviceFieldset("Destination devices", eligible, destinations),
-    labeledField("plan-allowed-ports", "Allowed ports", ports),
-    el("div", {class: "plan-draft-tools"}, button("Update draft from selections", "secondary", build), loadLastPlan),
-    el("h3", {}, "Complete desired plan"),
-    labeledField("plan-draft", "Complete proposed access plan", draft, "Review this entire plan. Removing a device, team or grant withdraws that access. Advanced edits may be made directly below; wildcards, IP selectors and port ranges are rejected."),
+
+  renderPanel();
+
+  showDialog(
+    "Propose access changes",
+    tabBar,
+    panelHost,
+    advancedDisclosure,
     labeledField("plan-comment", "Change reason", comment),
     error,
-    el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), submit));
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
 }
-function sshAccessCard(title, rows, names) {
+
+async function approveSingleDevice(device, triggerBtn) {
+  const epoch = authEpoch;
+  const current = data.workflow;
+  if (!current) return;
+  if (triggerBtn) {
+    if (triggerBtn.disabled) return;
+    triggerBtn.disabled = true;
+  }
+  try {
+    const result = await request("/api/workflow/device-approve", {
+      id: device.id,
+      revision: current.revision,
+      inventory: current.inventory,
+    });
+    if (epoch !== authEpoch) return;
+    await refresh();
+    if (epoch !== authEpoch || !data) return;
+    const latest = data.workflow || current;
+    const deviceNames = Object.fromEntries((latest.devices || []).map((n) => [n.id, n.name]));
+    const reviewError = el("div", { class: "modal-error", role: "alert" });
+    reviewError.hidden = true;
+    const cancelProposal = button("Cancel proposal", "secondary", () =>
+      workflowAction("reject", { id: result.proposal_id }, { errorEl: reviewError, submitBtn: cancelProposal }),
+    );
+    const approveBtn = button("Approve and apply", "primary", () =>
+      workflowAction("approve", { id: result.proposal_id }, { errorEl: reviewError, submitBtn: approveBtn }),
+    );
+    showDialog(
+      "Approve device",
+      el(
+        "p",
+        { class: "device-approve-target" },
+        el("strong", {}, device.name),
+        ` · ${device.email || "No original owner"} (#${device.id})`,
+      ),
+      el(
+        "p",
+        {},
+        "Approving this device converts a personal device into a protected tagged node: personal Taildrop and upstream ownership semantics change. Tailgate preserves its original Google identity in the approval ledger.",
+      ),
+      planDiffCard("Proposed changes", result.diff, deviceNames),
+      result.ssh_access?.length
+        ? sshAccessCard("SSH logins after approval", result.ssh_access, deviceNames)
+        : null,
+      reviewError,
+      el("div", { class: "dialog-actions" }, cancelProposal, approveBtn),
+    );
+  } catch (e) {
+    if (epoch !== authEpoch || e instanceof StaleRequest) return;
+    toast(e.message, { error: true });
+    await refresh();
+  } finally {
+    if (epoch === authEpoch && triggerBtn) triggerBtn.disabled = false;
+  }
+}
+function formatSSHRuleSummary(rule, names) {
+  const devLabel = id => (names[id] || "device") + " (#" + id + ")";
+  const src = rule.type === "identity" ? (rule.source_email || "user") : devLabel(rule.source_id);
+  const dst = devLabel(rule.destination_id);
+  const act = (rule.action || "accept") + (rule.check_period ? " every " + rule.check_period : "");
+  return `${src} -> ${dst} as ${rule.user} · ${act}`;
+}
+function planGrantsTCP22(plan, sourceDeviceIDs, dstID) {
+  if (!plan || !dstID || !sourceDeviceIDs.length) return false;
+  const approved = new Set(plan.device_ids || []);
+  if (!approved.has(dstID)) return false;
+  const validSources = sourceDeviceIDs.filter(id => id !== dstID && approved.has(id));
+  if (!validSources.length) return false;
+  const teamDevices = new Map();
+  for (const t of plan.teams || []) teamDevices.set(t.name, new Set(t.device_ids || []));
+  for (const g of plan.grants || []) {
+    if (!(g.ports || []).includes("tcp:22") || !(g.destination_ids || []).includes(dstID)) continue;
+    const members = teamDevices.get(g.team);
+    if (members && validSources.some(id => members.has(id))) return true;
+  }
+  for (const dg of plan.device_grants || []) {
+    if (dg.port === "tcp:22" && dg.destination_id === dstID && validSources.some(id => (dg.device_ids || []).includes(id))) return true;
+  }
+  return false;
+}
+function openSSHProposalReview(title, summaryText, proposalID, projectedSSH, names) {
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const cancelProposal = button("Cancel proposal", "secondary", () =>
+    workflowAction("reject", { id: proposalID }, { errorEl: error, submitBtn: cancelProposal }));
+  const applyProposal = button("Approve and apply", "primary", () =>
+    workflowAction("approve", { id: proposalID }, { errorEl: error, submitBtn: applyProposal }));
+  showDialog(title,
+    el("p", {}, summaryText),
+    sshAccessCard("SSH logins after approval", projectedSSH, names),
+    el("p", { class: "secondary-text" }, "Headscale policy is verified by readback before updating the ledger. Active admin sessions remain valid."),
+    error,
+    el("div", { class: "dialog-actions" }, cancelProposal, applyProposal));
+}
+function openSSHRuleDialog(existing) {
+  const w = data.workflow;
+  const names = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
+  const approvedDevices = (w.devices || []).filter(n => n.approved);
+  const users = (w.users || []).filter(u => u.status !== "revoked");
+  let ruleType = existing ? existing.type : (users.length ? "identity" : "device");
+
+  const tabIdentity = el("button", { type: "button", role: "tab", "aria-selected": ruleType === "identity" ? "true" : "false" }, "Verified user (identity)");
+  const tabDevice = el("button", { type: "button", role: "tab", "aria-selected": ruleType === "device" ? "true" : "false" }, "Approved device");
+  const tablist = el("div", { class: "ssh-segmented", role: "tablist", "aria-label": "Source type" }, tabIdentity, tabDevice);
+
+  const sourceUserSelect = el("select", {}, ...users.map(u => {
+    const count = (u.device_ids || []).length;
+    return el("option", { value: u.id }, `${u.email} (${count} approved ${count === 1 ? "device" : "devices"})`);
+  }));
+  if (existing?.source_user_id) sourceUserSelect.value = existing.source_user_id;
+  else if (users.length) sourceUserSelect.value = users[0].id;
+  const sourceUserField = labeledField("ssh-source-user", "Source user", sourceUserSelect);
+
+  const sourceDeviceSelect = el("select", {}, ...approvedDevices.map(d => el("option", { value: d.id }, `${d.name} (#${d.id})`)));
+  if (existing?.source_id) sourceDeviceSelect.value = existing.source_id;
+  else if (approvedDevices.length) sourceDeviceSelect.value = approvedDevices[0].id;
+  const sourceDeviceField = labeledField("ssh-source-device", "Source device", sourceDeviceSelect);
+
+  const destSelect = el("select", {}, ...approvedDevices.map(d => el("option", { value: d.id }, `${d.name} (#${d.id})`)));
+  if (existing?.destination_id) destSelect.value = existing.destination_id;
+  else if (approvedDevices.length > 1) destSelect.value = approvedDevices[1].id;
+  else if (approvedDevices.length) destSelect.value = approvedDevices[0].id;
+
+  const hostAccount = el("input", { type: "text", maxlength: 32, value: existing?.user || "", placeholder: "deploy" });
+
+  const actionSelect = el("select", {});
+  const optAccept = el("option", { value: "accept" }, "accept — allow without re-auth");
+  const optCheck = el("option", { value: "check", disabled: true }, "check — unsupported on tagged sources");
+  actionSelect.append(optAccept, optCheck);
+  actionSelect.value = "accept";
+
+  const checkPeriod = el("input", { type: "text", maxlength: 16, value: "", placeholder: "N/A", disabled: true });
+  const actionRow = el("div", { class: "ssh-grid-2" },
+    labeledField("ssh-action", "Action", actionSelect, "Tailgate-approved sources are tagged nodes; Headscale 0.29.x requires accept."),
+    labeledField("ssh-check-period", "Check period", checkPeriod));
+
+  const previewLine = el("div", { class: "ssh-preview-line" });
+  const previewBox = el("div", { class: "ssh-preview-box" },
+    el("div", { class: "ssh-preview-label" }, "Projected SSH login"),
+    previewLine);
+
+  const availabilityNotice = el("p", { class: "secondary-text ssh-availability-notice", role: "status" });
+  availabilityNotice.hidden = true;
+
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+
+  const missingSelectionReason = () => {
+    if (approvedDevices.length === 0) return "Approve at least one device before creating an SSH rule.";
+    if (ruleType === "identity" && users.length === 0) return "No verified users are available for an identity rule; switch to Approved device or approve a user first.";
+    return "";
+  };
+
+  let submit;
+  const syncMode = () => {
+    tabIdentity.setAttribute("aria-selected", ruleType === "identity" ? "true" : "false");
+    tabDevice.setAttribute("aria-selected", ruleType === "device" ? "true" : "false");
+    sourceUserField.hidden = ruleType !== "identity";
+    sourceDeviceField.hidden = ruleType !== "device";
+    optCheck.disabled = true;
+    actionSelect.value = "accept";
+    checkPeriod.disabled = true;
+    const missingReason = missingSelectionReason();
+    availabilityNotice.textContent = missingReason;
+    availabilityNotice.hidden = !missingReason;
+    if (submit) submit.disabled = Boolean(missingReason);
+    updatePreview();
+  };
+
+  const updatePreview = () => {
+    const dstID = destSelect.value;
+    const dstText = dstID ? `${names[dstID] || "device"} (#${dstID})` : "destination";
+    const acct = hostAccount.value.trim() || "account";
+    const act = "accept";
+    let srcText = "";
+    let srcDevices = [];
+    if (ruleType === "identity") {
+      const u = users.find(x => x.id === sourceUserSelect.value);
+      srcText = u ? u.email : "user";
+      srcDevices = u ? (u.device_ids || []) : [];
+    } else {
+      const sid = sourceDeviceSelect.value;
+      srcText = sid ? `${names[sid] || "device"} (#${sid})` : "device";
+      srcDevices = sid ? [sid] : [];
+    }
+    const granted = planGrantsTCP22(w.effective_plan || w.plan, srcDevices, dstID);
+    const statusText = granted ? "Active (tcp:22 granted)" : "Inactive (no tcp:22 grant in current plan)";
+    previewLine.textContent = `${srcText} -> ${dstText} as ${acct} · ${act} · ${statusText}`;
+  };
+
+  tabIdentity.addEventListener("click", () => { ruleType = "identity"; syncMode(); });
+  tabDevice.addEventListener("click", () => { ruleType = "device"; syncMode(); });
+  sourceUserSelect.addEventListener("change", updatePreview);
+  sourceDeviceSelect.addEventListener("change", updatePreview);
+  destSelect.addEventListener("change", updatePreview);
+  hostAccount.addEventListener("input", updatePreview);
+  actionSelect.addEventListener("change", syncMode);
+  checkPeriod.addEventListener("input", updatePreview);
+
+  submit = button("Create proposal", "primary", async () => {
+    const epoch = authEpoch;
+    const missingReason = missingSelectionReason();
+    if (missingReason) { error.textContent = missingReason; error.hidden = false; return; }
+    const acct = hostAccount.value.trim();
+    if (!acct) { error.textContent = "Enter a non-root host account name."; error.hidden = false; return; }
+    const act = "accept";
+    const rule = {
+      type: ruleType,
+      source_id: ruleType === "device" ? sourceDeviceSelect.value : undefined,
+      source_user_id: ruleType === "identity" ? sourceUserSelect.value : undefined,
+      destination_id: destSelect.value,
+      user: acct,
+      action: act,
+      check_period: "",
+    };
+    const payload = {
+      ssh_operation: existing ? "edit" : "add",
+      ssh_rule: rule,
+      revision: (data.workflow || w).revision,
+      inventory: (data.workflow || w).inventory,
+      comment: `${existing ? "Update" : "Add"} SSH rule: ${previewLine.textContent}`,
+    };
+    if (existing) {
+      payload.ssh_target = {
+        type: existing.type,
+        source_id: existing.source_id,
+        source_user_id: existing.source_user_id,
+        destination_id: existing.destination_id,
+        user: existing.user,
+      };
+    }
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const result = await request("/api/workflow/ssh-propose", payload);
+      if (epoch !== authEpoch) return;
+      await refresh();
+      if (epoch !== authEpoch || !data) return;
+      const reviewNames = Object.fromEntries(((data.workflow || w).devices || []).map(n => [n.id, n.name]));
+      openSSHProposalReview(
+        existing ? "Review SSH rule update" : "Review SSH rule proposal",
+        `Review the projected SSH logins below before applying this ${existing ? "update" : "new rule"}.`,
+        result.proposal_id,
+        result.projected_ssh || ((data.workflow?.proposal_ssh_access || {})[result.proposal_id]),
+        reviewNames,
+      );
+    } catch (e) {
+      if (epoch !== authEpoch || e instanceof StaleRequest) return;
+      error.textContent = e.message;
+      error.hidden = false;
+      await refresh();
+      if (epoch === authEpoch) submit.disabled = Boolean(missingSelectionReason());
+    }
+  });
+
+  syncMode();
+  showDialog(existing ? "Edit SSH rule" : "Add SSH rule",
+    el("p", {}, `Create a reviewed proposal to ${existing ? "update" : "add"} an SSH login rule. Device fingerprints and Google subjects are resolved automatically.`),
+    tablist,
+    sourceUserField,
+    sourceDeviceField,
+    labeledField("ssh-destination-device", "Destination device", destSelect),
+    labeledField("ssh-host-account", "Host account", hostAccount, "Non-root Linux account name."),
+    actionRow,
+    previewBox,
+    availabilityNotice,
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit));
+}
+function revokeSSHRuleDialog(rule, names) {
+  const w = data.workflow;
+  const summary = formatSSHRuleSummary(rule, names);
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const submit = button("Create revoke proposal", "danger", async () => {
+    const epoch = authEpoch;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const current = data.workflow || w;
+      const result = await request("/api/workflow/ssh-propose", {
+        ssh_operation: "revoke",
+        ssh_rule: {
+          type: rule.type,
+          source_id: rule.source_id,
+          source_user_id: rule.source_user_id,
+          destination_id: rule.destination_id,
+          user: rule.user,
+        },
+        revision: current.revision,
+        inventory: current.inventory,
+        comment: `Revoke SSH rule: ${summary}`,
+      });
+      if (epoch !== authEpoch) return;
+      await refresh();
+      if (epoch !== authEpoch || !data) return;
+      const reviewNames = Object.fromEntries(((data.workflow || w).devices || []).map(n => [n.id, n.name]));
+      openSSHProposalReview(
+        "Review SSH rule revocation",
+        `Confirm removal of ${summary}. Unrelated network grants and active admin sessions remain intact.`,
+        result.proposal_id,
+        result.projected_ssh || ((data.workflow?.proposal_ssh_access || {})[result.proposal_id]),
+        reviewNames,
+      );
+    } catch (e) {
+      if (epoch !== authEpoch || e instanceof StaleRequest) return;
+      error.textContent = e.message;
+      error.hidden = false;
+      await refresh();
+      if (epoch === authEpoch) submit.disabled = false;
+    }
+  });
+  showDialog("Revoke SSH rule",
+    el("p", {}, "Create a reviewed proposal to remove this SSH login rule without disrupting unrelated network grants or active admin sessions."),
+    el("div", { class: "ssh-diff-removed" }, "− " + summary),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit));
+}
+function sshAccessCard(title, rows, names, options = {}) {
+  const { rules, canManage } = options;
   const label = id => (names[id] || "device") + " (#" + id + ")";
+  if (rules !== undefined) {
+    const head = el("div", { class: "ssh-card-head" },
+      el("div", {},
+        el("h2", {}, title),
+        el("p", {}, "Active SSH login rules enforced across approved devices.")),
+      canManage ? button("Add SSH rule", "primary", () => openSSHRuleDialog(null), { "data-focus-key": "ssh-rule-add" }) : null);
+    const items = (rules || []).map(rule => {
+      const ruleKey = `${rule.type}:${rule.source_user_id || rule.source_id}:${rule.destination_id}:${rule.user}`;
+      return el("div", { class: "ssh-rule-row" },
+        el("div", { class: "ssh-rule-main" },
+          el("span", { class: "ssh-rule-summary" }, formatSSHRuleSummary(rule, names)),
+          el("span", { class: rule.active ? "pill" : "pill muted", title: rule.active ? "Active" : (rule.reason || "Inactive") }, rule.active ? "Active" : "Inactive"),
+          !rule.active && rule.reason ? el("span", { class: "ssh-rule-reason" }, rule.reason) : null),
+        rule.origin === "config"
+          ? el("span", { class: "ssh-origin-label", title: "Pinned in workflow.json (read-only)" }, "Config-pinned")
+          : (canManage
+            ? el("div", { class: "ssh-rule-actions" },
+                button("Edit", "secondary", () => openSSHRuleDialog(rule), { "data-focus-key": `ssh-rule-edit:${ruleKey}` }),
+                el("button", { type: "button", class: "ssh-revoke-btn", onclick: () => revokeSSHRuleDialog(rule, names), "data-focus-key": `ssh-rule-revoke:${ruleKey}` }, "Revoke"))
+            : el("span", { class: "ssh-origin-label" }, "Ledger-managed")));
+    });
+    return el("div", { class: "card" }, head, ...(items.length ? items : [el("p", { class: "secondary-text" }, "No SSH login rules configured.")]));
+  }
   const lines = (rows || []).map(s => el("div", {class:"rule-line"},
     el("span", {}, label(s.source_id) + " → " + label(s.destination_id) + " as " + s.user + " · " + s.action + (s.check_period ? " every " + s.check_period : "")),
     el("span", {}, s.active ? "Active" : "Inactive: " + s.reason)));
-  return card(title, el("p", {}, "Host-account SSH logins are pinned by administrators outside proposals. A pin activates whenever the plan grants tcp:22 from a team containing its source device to its destination."), ...(lines.length ? lines : [el("p", {}, "No SSH login pins configured.")]));
+  return card(title, el("p", {}, "SSH login rules activate whenever the plan grants tcp:22 from a source to the destination."), ...(lines.length ? lines : [el("p", {}, "No SSH login pins configured.")]));
+}
+function formatDurationShort(totalSeconds) {
+  const s = Math.max(0, Math.round(totalSeconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  return remM ? `${h}h ${remM}m` : `${h}h`;
+}
+function formatAgeShort(iso) {
+  if (!iso) return "";
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  if (ms < 0) return "in the future";
+  return `${formatDurationShort(ms / 1000)} ago`;
+}
+function shortFingerprint(fp) {
+  if (!fp) return "—";
+  return fp.length > 14 ? `${fp.slice(0, 12)}…` : fp;
+}
+function parseTimestampMs(raw) {
+  if (!raw) return Number.NEGATIVE_INFINITY;
+  const ms = Date.parse(raw);
+  return Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms;
+}
+function latestCompanyRequestsBySubject(w) {
+  const latest = new Map();
+  for (const r of w.requests || []) {
+    if (!r.subject || !["approved", "revoked", "rejected"].includes(r.status)) continue;
+    const prev = latest.get(r.subject);
+    if (prev) {
+      const tCur = parseTimestampMs(r.reviewed_at);
+      const tPrev = parseTimestampMs(prev.reviewed_at);
+      if (tCur < tPrev || (tCur === tPrev && prev.status !== "approved")) continue;
+    }
+    latest.set(r.subject, r);
+  }
+  return latest;
+}
+function verifiedCompanyMembers(w) {
+  return [...latestCompanyRequestsBySubject(w).values()]
+    .filter((r) => r.status === "approved")
+    .sort((a, b) => (a.email || "").localeCompare(b.email || ""));
+}
+function currentInventoryPolicy(w) {
+  const groups = {};
+  for (const [name, subjects] of Object.entries(w.inventory_groups || {})) {
+    groups[name] = [...(subjects || [])];
+  }
+  const bindings = {};
+  for (const b of w.inventory_bindings || []) {
+    bindings[b.external_id] = {
+      node_id: b.node_id,
+      fingerprint: b.fingerprint,
+      external_fingerprint: b.external_fingerprint,
+    };
+  }
+  const rules = (w.inventory_rules || []).map((r) => ({
+    group: r.group,
+    tag: r.tag,
+    ports: [...(r.ports || [])],
+  }));
+  return { groups, bindings, rules };
+}
+function bindingStatusMeta(status) {
+  switch (status) {
+    case "matched":
+      return { label: "Matched", cls: "badge green" };
+    case "external_mismatch":
+      return { label: "External mismatch", cls: "badge pending" };
+    case "missing_external":
+      return { label: "Missing from snapshot", cls: "badge pending" };
+    case "node_mismatch":
+      return { label: "Node mismatch", cls: "badge pending" };
+    case "node_unapproved":
+      return { label: "Node unapproved", cls: "badge amber" };
+    case "node_expired":
+      return { label: "Node expired", cls: "badge pending" };
+    case "node_quarantined":
+      return { label: "Node quarantined", cls: "badge amber" };
+    case "missing_receipt":
+      return { label: "Missing receipt", cls: "badge pending" };
+    case "snapshot_unavailable":
+      return { label: "Snapshot unavailable", cls: "badge amber" };
+    default:
+      return { label: status || "Unknown", cls: "badge muted" };
+  }
+}
+function inventoryErrorLabel(category) {
+  switch (category) {
+    case "expired":
+      return "Snapshot expired";
+    case "missing":
+      return "Snapshot missing";
+    case "untrusted":
+      return "Untrusted snapshot";
+    case "invalid":
+      return "Invalid snapshot";
+    case "rollback":
+      return "Snapshot rollback";
+    case "conflict":
+      return "Snapshot conflict";
+    case "guard_unready":
+      return "Guard heartbeat unready";
+    case "capacity":
+      return "Ledger capacity exceeded";
+    default:
+      return "Inventory sync error";
+  }
+}
+async function proposeInventoryPolicy(policy, comment, summaryNodes, { errorEl, submitBtn } = {}) {
+  const epoch = authEpoch;
+  if (submitBtn) submitBtn.disabled = true;
+  if (errorEl) {
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+  }
+  try {
+    const current = data.workflow;
+    const result = await request("/api/workflow/inventory-propose", {
+      revision: current.revision,
+      inventory: current.inventory,
+      inventory_policy: policy,
+      comment: comment || "Update inventory access policy",
+    });
+    if (epoch !== authEpoch) return;
+    await refresh();
+    if (epoch !== authEpoch || !data) return;
+    const reviewError = el("div", { class: "modal-error", role: "alert" });
+    reviewError.hidden = true;
+    const cancelProposal = button("Cancel proposal", "secondary", () =>
+      workflowAction("reject", { id: result.proposal_id }, { errorEl: reviewError, submitBtn: cancelProposal }),
+    );
+    const applyPolicy = button("Approve and apply", "primary", () =>
+      workflowAction("approve", { id: result.proposal_id }, { errorEl: reviewError, submitBtn: applyPolicy }),
+    );
+    showDialog(
+      "Review inventory policy change",
+      ...summaryNodes,
+      el("pre", { class: "code" }, JSON.stringify(policy, null, 2)),
+      el("p", {}, "Approving commits this policy to the approval ledger and syncs Headscale grants immediately without restarting the console."),
+      reviewError,
+      el("div", { class: "dialog-actions" }, cancelProposal, applyPolicy),
+    );
+  } catch (e) {
+    if (epoch !== authEpoch || e instanceof StaleRequest) return;
+    if (errorEl) {
+      errorEl.textContent = e.message;
+      errorEl.hidden = false;
+    } else {
+      toast(e.message, { error: true });
+    }
+    await refresh();
+    if (epoch === authEpoch && submitBtn) submitBtn.disabled = false;
+  }
+}
+function inventoryRuleDialog(existingIndex = -1) {
+  const w = data.workflow;
+  const policy = currentInventoryPolicy(w);
+  const groupNames = Object.keys(policy.groups).sort();
+  const existing = existingIndex >= 0 ? policy.rules[existingIndex] : null;
+  const groupSelect = el(
+    "select",
+    {},
+    ...groupNames.map((g) => el("option", { value: g }, g)),
+  );
+  if (existing && groupNames.includes(existing.group)) groupSelect.value = existing.group;
+  else if (groupNames.length) groupSelect.value = groupNames[0];
+  const tagInput = el("input", {
+    type: "text",
+    placeholder: "folder:west",
+    maxlength: "256",
+    value: existing?.tag || "",
+  });
+  const knownTags = Object.keys(w.inventory_counts || {});
+  const tagHint = knownTags.length
+    ? "Known snapshot tags: " + knownTags.slice(0, 8).join(", ")
+    : "Enter an external inventory tag selector (for example folder:west or device:kiosk-17).";
+  const isWildcard = existing ? existing.ports.includes("*") : false;
+  const portsInput = el("input", {
+    type: "text",
+    placeholder: "tcp:22, tcp:443",
+    value: existing && !isWildcard ? existing.ports.join(", ") : "",
+  });
+  portsInput.disabled = isWildcard;
+  const fullAccess = el("input", { type: "checkbox" });
+  fullAccess.checked = isWildcard;
+  fullAccess.addEventListener("change", () => {
+    portsInput.disabled = fullAccess.checked;
+  });
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Reason for this rule change",
+    maxlength: "512",
+    value: existing ? `Update inventory rule for ${existing.group}` : "",
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const setError = (msg) => {
+    error.textContent = msg;
+    error.hidden = !msg;
+  };
+  const submit = button("Review changes", "primary", () => {
+    const group = groupSelect.value;
+    const tag = tagInput.value.trim();
+    const ports = fullAccess.checked
+      ? ["*"]
+      : portsInput.value.split(",").map((p) => p.trim()).filter(Boolean);
+    if (!group) { setError("Create an inventory group before adding a rule."); return; }
+    if (!tag) { setError("Enter an inventory tag."); return; }
+    if (!ports.length) { setError("Enter at least one port (e.g. tcp:22, tcp:443) or select full network access."); return; }
+    const next = currentInventoryPolicy(data.workflow || w);
+    const rule = { group, tag, ports };
+    if (existingIndex >= 0 && existingIndex < next.rules.length) {
+      next.rules[existingIndex] = rule;
+    } else {
+      next.rules.push(rule);
+    }
+    const reason = comment.value.trim() || `${existing ? "Update" : "Add"} inventory rule: ${group} → ${tag}`;
+    return proposeInventoryPolicy(
+      next,
+      reason,
+      [el("p", {}, `${existing ? "Updating" : "Adding"} rule: `, el("strong", {}, group), ` → ${tag} (${ports.includes("*") ? "Full network access" : ports.join(", ")})`)],
+      { errorEl: error, submitBtn: submit },
+    );
+  });
+  submit.disabled = !groupNames.length;
+  showDialog(
+    existing ? "Edit inventory rule" : "Add inventory rule",
+    el("p", {}, "Grant an inventory group access to devices carrying a verified snapshot tag."),
+    !groupNames.length ? el("p", { class: "error" }, "Add at least one inventory group on the Groups tab before creating a rule.") : null,
+    labeledField("inv-rule-group", "Group", groupSelect),
+    labeledField("inv-rule-tag", "Inventory tag", tagInput, tagHint),
+    el("label", { class: "checkbox-row" }, fullAccess, el("span", {}, "Full network access (*)")),
+    labeledField("inv-rule-ports", "Allowed ports", portsInput, "Comma-separated concrete ports such as tcp:22, tcp:443, udp:53."),
+    labeledField("inv-rule-comment", "Change reason", comment),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
+}
+function inventoryGroupDialog(existingName = "") {
+  const w = data.workflow;
+  const policy = currentInventoryPolicy(w);
+  const existingSubjects = new Set(existingName ? (policy.groups[existingName] || []) : []);
+  const members = verifiedCompanyMembers(w);
+  const selected = new Set(existingSubjects);
+  const nameInput = el("input", {
+    type: "text",
+    placeholder: "support",
+    maxlength: "32",
+    value: existingName || "",
+  });
+  if (existingName) nameInput.disabled = true;
+  const list = el("div", { class: "approval-picker service-picker" });
+  const count = el("p", { class: "selection-count", role: "status" });
+  const updateCount = () => {
+    count.textContent = `${selected.size} ${selected.size === 1 ? "member" : "members"} selected`;
+  };
+  const latestBySubject = latestCompanyRequestsBySubject(w);
+  const verifiedSubjects = new Set(members.map((m) => m.subject));
+  const nonVerifiedExisting = [...existingSubjects]
+    .filter((s) => !verifiedSubjects.has(s))
+    .sort()
+    .map((subject) => {
+      const req = latestBySubject.get(subject);
+      const statusLabel = req?.status === "revoked" ? "Revoked" : req?.status === "rejected" ? "Rejected" : "Unverified";
+      return { subject, email: req?.email || "", statusLabel };
+    });
+  const rows = [
+    ...nonVerifiedExisting.map((m) => {
+      const label = m.email ? `${m.email} (${m.statusLabel})` : `${m.subject} (${m.statusLabel})`;
+      const input = el("input", {
+        type: "checkbox",
+        value: m.subject,
+        "aria-label": "Include " + label,
+        onchange: () => {
+          if (input.checked) selected.add(m.subject);
+          else selected.delete(m.subject);
+          updateCount();
+        },
+      });
+      input.checked = selected.has(m.subject);
+      const row = el(
+        "label",
+        {},
+        input,
+        el(
+          "span",
+          {},
+          el("strong", {}, m.email || m.subject),
+          " ",
+          el("span", { class: "badge pending" }, m.statusLabel),
+          el("small", { class: "mono" }, m.subject),
+        ),
+      );
+      list.append(row);
+      return { row, text: `${m.email} ${m.subject} ${m.statusLabel}`.toLowerCase() };
+    }),
+    ...members.map((m) => {
+      const input = el("input", {
+        type: "checkbox",
+        value: m.subject,
+        "aria-label": "Include " + m.email,
+        onchange: () => {
+          if (input.checked) selected.add(m.subject);
+          else selected.delete(m.subject);
+          updateCount();
+        },
+      });
+      input.checked = selected.has(m.subject);
+      const row = el("label", {}, input, el("span", {}, el("strong", {}, m.email), el("small", { class: "mono" }, m.subject)));
+      list.append(row);
+      return { row, text: `${m.email} ${m.subject}`.toLowerCase() };
+    }),
+  ];
+  const search = el("input", {
+    type: "search",
+    placeholder: "Filter verified users by email…",
+    "aria-label": "Filter verified users",
+    oninput: () => {
+      const q = search.value.trim().toLowerCase();
+      rows.forEach((r) => { r.row.hidden = !r.text.includes(q); });
+    },
+  });
+  updateCount();
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Reason for this group change",
+    maxlength: "512",
+    value: existingName ? `Update inventory group ${existingName}` : "",
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const setError = (msg) => {
+    error.textContent = msg;
+    error.hidden = !msg;
+  };
+  const submit = button("Review changes", "primary", () => {
+    const groupName = (existingName || nameInput.value).trim();
+    if (!/^[a-z][a-z0-9-]{0,31}$/.test(groupName)) {
+      setError("Group name must be lowercase letters, numbers, or hyphens starting with a letter.");
+      return;
+    }
+    const next = currentInventoryPolicy(data.workflow || w);
+    if (!existingName && Object.prototype.hasOwnProperty.call(next.groups, groupName)) {
+      setError(`Group "${groupName}" already exists.`);
+      return;
+    }
+    next.groups[groupName] = [...selected].sort();
+    const reason = comment.value.trim() || `${existingName ? "Update" : "Create"} inventory group: ${groupName}`;
+    return proposeInventoryPolicy(
+      next,
+      reason,
+      [el("p", {}, `${existingName ? "Updating" : "Creating"} group `, el("strong", {}, groupName), ` with ${selected.size} verified ${selected.size === 1 ? "member" : "members"}.`)],
+      { errorEl: error, submitBtn: submit },
+    );
+  });
+  showDialog(
+    existingName ? `Edit group ${existingName}` : "Add inventory group",
+    el("p", {}, "Select verified company Google members for this inventory group."),
+    labeledField("inv-group-name", "Group name", nameInput, "Lowercase identifier such as support or operators."),
+    rows.length ? search : el("p", { class: "secondary-text" }, "Approve a company access request before adding members."),
+    count,
+    rows.length ? list : null,
+    labeledField("inv-group-comment", "Change reason", comment),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
+}
+function inventoryBindingDialog(existingExternalID = "") {
+  const w = data.workflow;
+  const status = w.inventory_status || {};
+  const approvedNodes = status.approved_nodes || [];
+  const snapDevices = status.snapshot_devices || [];
+  const existing = existingExternalID
+    ? (w.inventory_bindings || []).find((b) => b.external_id === existingExternalID)
+    : null;
+
+  const nodeSelect = el(
+    "select",
+    {},
+    ...approvedNodes.map((n) => el("option", { value: n.node_id }, `${n.name} (#${n.node_id})`)),
+  );
+  if (existing && approvedNodes.some((n) => n.node_id === existing.node_id)) {
+    nodeSelect.value = existing.node_id;
+  } else if (approvedNodes.length) {
+    nodeSelect.value = approvedNodes[0].node_id;
+  }
+  const extSelect = el(
+    "select",
+    {},
+    ...snapDevices.map((d) =>
+      el("option", { value: d.external_id }, d.tags?.length ? `${d.external_id} (${d.tags.join(", ")})` : d.external_id),
+    ),
+  );
+  if (existing && snapDevices.some((d) => d.external_id === existing.external_id)) {
+    extSelect.value = existing.external_id;
+  } else if (snapDevices.length) {
+    extSelect.value = snapDevices[0].external_id;
+  }
+  if (existingExternalID) extSelect.disabled = true;
+
+  const nodeFpBox = el("div", { class: "fp-box" }, "");
+  const extFpBox = el("div", { class: "fp-box" }, "");
+  const updateFingerprints = () => {
+    const nodeObj = approvedNodes.find((n) => n.node_id === nodeSelect.value);
+    const extObj = snapDevices.find((d) => d.external_id === extSelect.value);
+    nodeFpBox.textContent = nodeObj ? nodeObj.fingerprint : "No approved node selected";
+    extFpBox.textContent = extObj ? extObj.external_fingerprint : "No snapshot device selected";
+  };
+  nodeSelect.addEventListener("change", updateFingerprints);
+  extSelect.addEventListener("change", updateFingerprints);
+  updateFingerprints();
+
+  const verifiedCheck = el("input", { type: "checkbox" });
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Reason for this device binding",
+    maxlength: "512",
+    value: existingExternalID ? `Update binding for ${existingExternalID}` : "",
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const setError = (msg) => {
+    error.textContent = msg;
+    error.hidden = !msg;
+  };
+  const submit = button("Review changes", "primary", () => {
+    const nodeObj = approvedNodes.find((n) => n.node_id === nodeSelect.value);
+    const extObj = snapDevices.find((d) => d.external_id === extSelect.value);
+    if (!nodeObj || !extObj) {
+      setError("Select both an approved Tailgate node and an external snapshot device.");
+      return;
+    }
+    if (!verifiedCheck.checked) {
+      setError("Confirm that you verified both SHA-256 fingerprints out of band.");
+      return;
+    }
+    const next = currentInventoryPolicy(data.workflow || w);
+    next.bindings[extObj.external_id] = {
+      node_id: nodeObj.node_id,
+      fingerprint: nodeObj.fingerprint,
+      external_fingerprint: extObj.external_fingerprint,
+    };
+    const reason = comment.value.trim() || `Bind ${extObj.external_id} to ${nodeObj.name} (#${nodeObj.node_id})`;
+    return proposeInventoryPolicy(
+      next,
+      reason,
+      [
+        el("p", {}, "Binding external device ", el("strong", {}, extObj.external_id), ` to approved node ${nodeObj.name} (#${nodeObj.node_id}).`),
+        el("p", { class: "secondary-text mono" }, `Node fingerprint: ${nodeObj.fingerprint}`),
+        el("p", { class: "secondary-text mono" }, `External fingerprint: ${extObj.external_fingerprint}`),
+      ],
+      { errorEl: error, submitBtn: submit },
+    );
+  });
+  submit.disabled = !approvedNodes.length || !snapDevices.length;
+  showDialog(
+    existingExternalID ? `Edit binding ${existingExternalID}` : "Bind external device",
+    el("p", {}, "Link an approved Tailgate node to an external inventory device from the latest snapshot. Verify both SHA-256 fingerprints out of band before submitting."),
+    !snapDevices.length ? el("p", { class: "error" }, "No live snapshot devices are available. Resolve snapshot health before creating a binding.") : null,
+    !approvedNodes.length ? el("p", { class: "error" }, "Approve at least one Tailgate device before creating a binding.") : null,
+    labeledField("inv-bind-node", "Approved Tailgate node", nodeSelect),
+    el("div", { class: "secondary-text" }, "Approved node receipt SHA-256 fingerprint"),
+    nodeFpBox,
+    labeledField("inv-bind-external", "External inventory device", extSelect),
+    el("div", { class: "secondary-text" }, "Snapshot external SHA-256 fingerprint"),
+    extFpBox,
+    el("label", { class: "checkbox-row" }, verifiedCheck, el("span", {}, "I verified both SHA-256 fingerprints out of band")),
+    labeledField("inv-bind-comment", "Change reason", comment),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
+}
+function inventoryRemoveDialog(title, description, buildNextPolicy, defaultComment) {
+  const comment = el("input", {
+    type: "text",
+    placeholder: "Reason for removal",
+    maxlength: "512",
+    value: defaultComment,
+  });
+  const error = el("div", { class: "modal-error", role: "alert" });
+  error.hidden = true;
+  const setError = (msg) => {
+    error.textContent = msg;
+    error.hidden = !msg;
+  };
+  const submit = button("Review removal", "danger", () => {
+    const res = buildNextPolicy(currentInventoryPolicy(data.workflow));
+    if (res.error) {
+      setError(res.error);
+      return;
+    }
+    return proposeInventoryPolicy(
+      res.policy,
+      comment.value.trim() || defaultComment,
+      [el("p", {}, description)],
+      { errorEl: error, submitBtn: submit },
+    );
+  });
+  showDialog(
+    title,
+    el("p", {}, description),
+    labeledField("inv-remove-comment", "Change reason", comment),
+    error,
+    el("div", { class: "dialog-actions" }, button("Cancel", "secondary", () => modal.close()), submit),
+  );
+}
+function inventoryAccessCard(w) {
+  const status = w.inventory_status;
+  const configured = Boolean(status?.configured || w.inventory_rules?.length || w.inventory_unavailable);
+  if (!configured) return null;
+
+  const canWrite = Boolean(w.writes && !w.blocked && !w.writes_paused && status?.configured);
+  const rules = w.inventory_rules || [];
+  const groupsMap = w.inventory_groups || {};
+  const groupNames = Object.keys(groupsMap).sort();
+  const bindings = w.inventory_bindings || status?.bindings || [];
+  const labels = w.inventory_labels || {};
+  const memberEmails = new Map(verifiedCompanyMembers(w).map((m) => [m.subject, m.email]));
+  for (const r of w.requests || []) {
+    if (r.subject && !memberEmails.has(r.subject)) memberEmails.set(r.subject, r.email);
+  }
+
+  const cardEl = el("section", { class: "card inventory-card", id: "inventory-access" });
+  const primaryActionBtn = canWrite
+    ? button(
+        inventoryTab === "groups" ? "Add group" : inventoryTab === "bindings" ? "Bind device" : "Add rule",
+        "primary",
+        () => {
+          if (inventoryTab === "groups") inventoryGroupDialog("");
+          else if (inventoryTab === "bindings") inventoryBindingDialog("");
+          else inventoryRuleDialog(-1);
+        },
+        { "data-focus-key": "inventory-primary-action" },
+      )
+    : null;
+  const syncBtn = canWrite
+    ? button(
+        "Sync now",
+        "secondary",
+        () => workflowAction("inventory-sync", {}, { submitBtn: syncBtn }),
+        { "data-focus-key": "inventory-sync-now" },
+      )
+    : null;
+
+  cardEl.append(
+    el(
+      "div",
+      { class: "inventory-card-head" },
+      el("h2", {}, "Inventory access"),
+      canWrite ? el("div", { class: "inventory-card-actions" }, syncBtn, primaryActionBtn) : null,
+    ),
+  );
+
+  // Sync Health Strip
+  const lastError = status?.last_error || null;
+  const mismatchedBindings = bindings.filter((b) => b.status && b.status !== "matched");
+  const isDegraded = Boolean(w.inventory_unavailable || lastError || (status && !status.guard_ready));
+
+  const snapAgeText = status?.generated_at
+    ? `Updated ${formatAgeShort(status.generated_at)}${status.max_age_seconds ? ` (max age ${formatDurationShort(status.max_age_seconds)})` : ""}`
+    : "Snapshot unavailable";
+  const snapBadge = w.inventory_unavailable
+    ? el("span", { class: "badge pending" }, lastError?.category === "expired" ? "Expired" : lastError?.category === "conflict" ? "Conflict" : lastError?.category === "rollback" ? "Rollback" : "Unavailable")
+    : el("span", { class: "badge green" }, "Fresh");
+
+  const guardReady = status ? Boolean(status.guard_ready) : !w.inventory_unavailable;
+  const guardText = guardReady
+    ? `Guard active${status?.guard_heartbeat_at ? ` (${formatAgeShort(status.guard_heartbeat_at)})` : ""}`
+    : "Guard heartbeat missing or stale";
+  const guardBadge = guardReady
+    ? el("span", { class: "badge green" }, "Healthy")
+    : el("span", { class: "badge pending" }, "Unready");
+
+  let leaseText = "No active lease";
+  if (status?.expires_at) {
+    const remSec = (Date.parse(status.expires_at) - Date.now()) / 1000;
+    leaseText = Number.isFinite(remSec) && remSec > 0 ? `Expires in ${formatDurationShort(remSec)}` : "Expired";
+  }
+
+  cardEl.append(
+    el(
+      "div",
+      { class: "inventory-health-strip" + (isDegraded ? " degraded" : "") },
+      el("div", { class: "inventory-health-item" }, el("span", { class: "inventory-health-label" }, "Snapshot:"), el("span", {}, snapAgeText), snapBadge),
+      el("span", { class: "inventory-health-sep", "aria-hidden": "true" }, "|"),
+      el("div", { class: "inventory-health-item" }, el("span", { class: "inventory-health-label" }, "Guard heartbeat:"), el("span", {}, guardText), guardBadge),
+      el("span", { class: "inventory-health-sep", "aria-hidden": "true" }, "|"),
+      el("div", { class: "inventory-health-item" }, el("span", { class: "inventory-health-label" }, "Lease:"), el("span", {}, leaseText)),
+    ),
+  );
+
+  // Diagnostic Alert for exact error cause & affected bindings
+  if (lastError || w.inventory_unavailable || mismatchedBindings.length) {
+    const diag = el("div", { class: "inventory-diagnostics", role: "alert" });
+    if (lastError) {
+      diag.append(el("p", {}, el("strong", {}, inventoryErrorLabel(lastError.category) + ": "), lastError.message));
+    } else if (w.inventory_unavailable) {
+      diag.append(el("p", {}, el("strong", {}, "Snapshot unavailable: "), "The inventory snapshot is unavailable or expired."));
+    }
+    if (mismatchedBindings.length) {
+      diag.append(
+        el("p", {}, el("strong", {}, `${mismatchedBindings.length} affected ${mismatchedBindings.length === 1 ? "binding" : "bindings"}:`)),
+        el(
+          "ul",
+          {},
+          ...mismatchedBindings.map((b) =>
+            el("li", {}, `${b.external_id} → ${b.node_name || "device"} (#${b.node_id}): ${b.detail || bindingStatusMeta(b.status).label}`),
+          ),
+        ),
+      );
+    }
+    cardEl.append(diag);
+  }
+
+  // 3-Tab Bar
+  const panelContainer = el("div", { class: "inventory-panel" });
+  const renderTabPanel = () => {
+    if (primaryActionBtn) {
+      primaryActionBtn.textContent =
+        inventoryTab === "groups" ? "Add group" : inventoryTab === "bindings" ? "Bind device" : "Add rule";
+    }
+    if (inventoryTab === "rules") {
+      if (!rules.length) {
+        panelContainer.replaceChildren(el("p", { class: "inventory-empty" }, "No inventory rules configured."));
+        return;
+      }
+      const rows = rules.map((rule, idx) => {
+        const audience = (w.inherited_access || []).find(
+          (a) =>
+            a.rule?.group === rule.group &&
+            a.rule?.tag === rule.tag &&
+            JSON.stringify(a.rule?.ports || []) === JSON.stringify(rule.ports || []),
+        );
+        const uCount = audience?.users?.length || 0;
+        const dCount = audience?.destinations?.length || 0;
+        const reachText = `${uCount} ${uCount === 1 ? "user" : "users"} → ${dCount} ${dCount === 1 ? "device" : "devices"}`;
+        const humanLabel = labels[rule.tag];
+        const portsCell = rule.ports.includes("*")
+          ? el("span", {}, "Full network access")
+          : el("span", { class: "port-chip" }, rule.ports.join(", "));
+        return el(
+          "tr",
+          {},
+          el("td", {}, el("strong", {}, rule.group)),
+          el(
+            "td",
+            {},
+            humanLabel ? el("div", {}, humanLabel) : null,
+            el("div", { class: "mono secondary-text" }, rule.tag),
+          ),
+          el("td", {}, portsCell),
+          el("td", { class: "secondary-text" }, reachText),
+          canWrite
+            ? el(
+                "td",
+                { class: "inventory-actions-col" },
+                el(
+                  "div",
+                  { class: "inventory-row-actions" },
+                  button("Edit", "secondary inventory-edit-btn", () => inventoryRuleDialog(idx), { "data-focus-key": `inv-rule-edit:${idx}` }),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      class: "inventory-remove-btn",
+                      "data-focus-key": `inv-rule-remove:${idx}`,
+                      onclick: () =>
+                        inventoryRemoveDialog(
+                          "Remove inventory rule",
+                          `Remove rule granting ${rule.group} access to ${rule.tag}?`,
+                          (next) => {
+                            next.rules.splice(idx, 1);
+                            return { policy: next };
+                          },
+                          `Remove inventory rule: ${rule.group} → ${rule.tag}`,
+                        ),
+                    },
+                    "Remove",
+                  ),
+                ),
+              )
+            : null,
+        );
+      });
+      panelContainer.replaceChildren(
+        el(
+          "div",
+          { class: "table-scroll" },
+          el(
+            "table",
+            {},
+            el(
+              "thead",
+              {},
+              el(
+                "tr",
+                {},
+                el("th", { scope: "col" }, "Group"),
+                el("th", { scope: "col" }, "Inventory tag"),
+                el("th", { scope: "col" }, "Allowed ports"),
+                el("th", { scope: "col" }, "Active reach"),
+                canWrite ? el("th", { scope: "col", class: "inventory-actions-col" }, "Actions") : null,
+              ),
+            ),
+            el("tbody", {}, ...rows),
+          ),
+        ),
+      );
+      return;
+    }
+
+    if (inventoryTab === "groups") {
+      if (!groupNames.length) {
+        panelContainer.replaceChildren(el("p", { class: "inventory-empty" }, "No inventory groups configured."));
+        return;
+      }
+      const rows = groupNames.map((name) => {
+        const subjects = groupsMap[name] || [];
+        const emails = subjects.map((s) => memberEmails.get(s) || s);
+        const ruleCount = rules.filter((r) => r.group === name).length;
+        return el(
+          "tr",
+          {},
+          el("td", {}, el("strong", {}, name)),
+          el(
+            "td",
+            {},
+            el("div", {}, emails.length ? emails.join(", ") : "No members"),
+            el("div", { class: "secondary-text" }, `${subjects.length} ${subjects.length === 1 ? "member" : "members"}`),
+          ),
+          el("td", { class: "secondary-text" }, `${ruleCount} ${ruleCount === 1 ? "rule" : "rules"}`),
+          canWrite
+            ? el(
+                "td",
+                { class: "inventory-actions-col" },
+                el(
+                  "div",
+                  { class: "inventory-row-actions" },
+                  button("Edit", "secondary inventory-edit-btn", () => inventoryGroupDialog(name), { "data-focus-key": `inv-group-edit:${name}` }),
+                  el(
+                    "button",
+                    {
+                      type: "button",
+                      class: "inventory-remove-btn",
+                      "data-focus-key": `inv-group-remove:${name}`,
+                      onclick: () =>
+                        inventoryRemoveDialog(
+                          `Remove group ${name}`,
+                          `Remove inventory group ${name}?`,
+                          (next) => {
+                            const refs = next.rules.filter((r) => r.group === name);
+                            if (refs.length) {
+                              return { error: `Remove ${refs.length} rule(s) referencing "${name}" before deleting this group.` };
+                            }
+                            delete next.groups[name];
+                            return { policy: next };
+                          },
+                          `Remove inventory group: ${name}`,
+                        ),
+                    },
+                    "Remove",
+                  ),
+                ),
+              )
+            : null,
+        );
+      });
+      panelContainer.replaceChildren(
+        el(
+          "div",
+          { class: "table-scroll" },
+          el(
+            "table",
+            {},
+            el(
+              "thead",
+              {},
+              el(
+                "tr",
+                {},
+                el("th", { scope: "col" }, "Group"),
+                el("th", { scope: "col" }, "Members"),
+                el("th", { scope: "col" }, "Rules"),
+                canWrite ? el("th", { scope: "col", class: "inventory-actions-col" }, "Actions") : null,
+              ),
+            ),
+            el("tbody", {}, ...rows),
+          ),
+        ),
+      );
+      return;
+    }
+
+    // Bindings tab
+    if (!bindings.length) {
+      panelContainer.replaceChildren(el("p", { class: "inventory-empty" }, "No device bindings configured."));
+      return;
+    }
+    const rows = bindings.map((b) => {
+      const meta = bindingStatusMeta(b.status);
+      return el(
+        "tr",
+        {},
+        el(
+          "td",
+          {},
+          el("strong", {}, b.external_id),
+          el("div", { class: "mono secondary-text", title: b.external_fingerprint }, shortFingerprint(b.external_fingerprint)),
+        ),
+        el(
+          "td",
+          {},
+          el("div", {}, `${b.node_name || "device"} (#${b.node_id})`),
+          el("div", { class: "mono secondary-text", title: b.fingerprint }, shortFingerprint(b.fingerprint)),
+        ),
+        el("td", {}, b.tags?.length ? el("span", { class: "port-chip" }, b.tags.join(", ")) : el("span", { class: "secondary-text" }, "—")),
+        el(
+          "td",
+          {},
+          el("span", { class: meta.cls }, meta.label),
+          b.detail ? el("div", { class: "secondary-text" }, b.detail) : null,
+        ),
+        canWrite
+          ? el(
+              "td",
+              { class: "inventory-actions-col" },
+              el(
+                "div",
+                { class: "inventory-row-actions" },
+                button("Edit", "secondary inventory-edit-btn", () => inventoryBindingDialog(b.external_id), { "data-focus-key": `inv-bind-edit:${b.external_id}` }),
+                el(
+                  "button",
+                  {
+                    type: "button",
+                    class: "inventory-remove-btn",
+                    "data-focus-key": `inv-bind-remove:${b.external_id}`,
+                    onclick: () =>
+                      inventoryRemoveDialog(
+                        `Remove binding ${b.external_id}`,
+                        `Unbind external device ${b.external_id} from ${b.node_name || "device"} (#${b.node_id})?`,
+                        (next) => {
+                          delete next.bindings[b.external_id];
+                          return { policy: next };
+                        },
+                        `Remove device binding: ${b.external_id}`,
+                      ),
+                  },
+                  "Remove",
+                ),
+              ),
+            )
+          : null,
+      );
+    });
+    panelContainer.replaceChildren(
+      el(
+        "div",
+        { class: "table-scroll" },
+        el(
+          "table",
+          {},
+          el(
+            "thead",
+            {},
+            el(
+              "tr",
+              {},
+              el("th", { scope: "col" }, "External device"),
+              el("th", { scope: "col" }, "Approved node"),
+              el("th", { scope: "col" }, "Tags"),
+              el("th", { scope: "col" }, "Status"),
+              canWrite ? el("th", { scope: "col", class: "inventory-actions-col" }, "Actions") : null,
+            ),
+          ),
+          el("tbody", {}, ...rows),
+        ),
+      ),
+    );
+  };
+
+  const tabDefs = [
+    { id: "rules", label: `Rules (${rules.length})` },
+    { id: "groups", label: `Groups (${groupNames.length})` },
+    { id: "bindings", label: `Device bindings (${bindings.length})` },
+  ];
+  const tabButtons = tabDefs.map((t) =>
+    el(
+      "button",
+      {
+        type: "button",
+        role: "tab",
+        class: "inventory-tab",
+        "data-tab": t.id,
+        "aria-selected": inventoryTab === t.id ? "true" : "false",
+        onclick: () => {
+          inventoryTab = t.id;
+          for (const btn of tabButtons) {
+            btn.setAttribute("aria-selected", btn.getAttribute("data-tab") === inventoryTab ? "true" : "false");
+          }
+          renderTabPanel();
+        },
+      },
+      t.label,
+    ),
+  );
+  cardEl.append(
+    el("div", { class: "inventory-tabs", role: "tablist", "aria-label": "Inventory access sections" }, ...tabButtons),
+    panelContainer,
+    el("p", { class: "inventory-footer-note" }, "Changes create a pending proposal and apply immediately after approval without restarting the console."),
+  );
+  renderTabPanel();
+  return cardEl;
 }
 function edgeDiffCard(title, diff, names) {
   const label = id => (names[id] || "device") + " (#" + id + ")";
@@ -2572,13 +5375,8 @@ function approvals() {
         el("strong", {}, `${quarantinedList.length} ${quarantinedList.length === 1 ? "device" : "devices"} quarantined`),
         el("p", {}, "Quarantined devices are temporarily excluded from live grants until their identity or expiry is restored. Healthy devices remain unaffected."))));
   }
-  if (w.inventory_unavailable) section.append(el("p", {class: "notice"}, "The inventory snapshot is unavailable or expired."));
-  if (w.inventory_rules?.length) {
-    const rules = w.inventory_rules.map(rule => el("p", {},
-      el("strong", {}, rule.group), " → ", w.inventory_labels?.[rule.tag] || rule.tag,
-      " · ", rule.ports.includes("*") ? "Full network access" : rule.ports.join(", ")));
-    section.append(card("Configured inventory access", ...rules));
-  }
+  const invCard = inventoryAccessCard(w);
+  if (invCard) section.append(invCard);
   const company = w.requests || [];
   const reviewed = company.filter(r => r.status !== "pending").slice().reverse();
   const companyCard = card("Company access requests", el("p", {}, "Review new users before they begin device setup."),
@@ -2703,6 +5501,17 @@ function approvals() {
             ? el("span", {class: "quarantine-reason"}, n.quarantine_reason || n.reason)
             : null)
       : el("span", {}, n.approved ? "Approved" : n.eligible ? "Pending approval" : n.reason),
+    !n.approved && n.eligible && w.writes && !w.blocked && !w.writes_paused
+      ? (() => {
+          const approveBtn = button(
+            "Approve device",
+            "secondary",
+            () => approveSingleDevice(n, approveBtn),
+            { "data-focus-key": `approval-device-approve:${n.id}` },
+          );
+          return approveBtn;
+        })()
+      : null,
     n.transfer_to && w.writes
       ? button("Transfer shared login…", "secondary", () => transferSharedLogin(n, w))
       : null,
@@ -2722,26 +5531,34 @@ function approvals() {
     readinessRow(n, { compact: true })))));
   const deviceNames = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
   section.append(card("Pending proposals", ...(w.proposals || []).filter(p => p.status === "pending").map(p => el("div", {class:"card"},
-    el("p", {}, p.comment || "Access change"), el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
-    edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
-    el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
-    sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
+    el("p", {}, p.comment || (p.inventory_policy ? "Inventory access policy change" : "Access change")),
+    el("p", {}, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at)),
+    p.inventory_policy ? null : planDiffCard("Proposed changes", (w.proposal_diffs || {})[p.id], deviceNames),
+    p.inventory_policy ? null : edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
+    p.inventory_policy ? el("pre", {class:"code"}, JSON.stringify(p.inventory_policy, null, 2)) : rawJsonDisclosure(p.plan),
+    p.inventory_policy ? null : sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
     w.writes && !w.blocked ? button("Review and approve", "primary", () => {
       const error = el("div", {class: "modal-error", role: "alert"});
       error.hidden = true;
       const approve = button("Approve and apply", "primary", () =>
         workflowAction("approve", {id: p.id}, {errorEl: error, submitBtn: approve}));
-      showDialog("Approve complete access plan",
-        el("p", {}, "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."),
-        edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
-        el("pre", {class:"code"}, JSON.stringify(p.plan, null, 2)),
-        sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
+      showDialog(p.inventory_policy ? "Approve inventory access policy" : "Approve complete access plan",
+        el("p", {}, p.inventory_policy
+          ? "Approval commits this inventory policy to the approval ledger and syncs Headscale grants immediately without restarting the console."
+          : "Approval applies exactly this plan after checking the current device keys, owners, tags and revision. New approvals convert personal devices to protected tagged nodes: personal Taildrop and upstream ownership semantics change. Tailgate preserves their original Google identity."),
+        p.inventory_policy ? null : planDiffCard("Proposed changes", (w.proposal_diffs || {})[p.id], deviceNames),
+        p.inventory_policy ? null : edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
+        p.inventory_policy ? el("pre", {class:"code"}, JSON.stringify(p.inventory_policy, null, 2)) : rawJsonDisclosure(p.plan),
+        p.inventory_policy ? null : sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames),
         error,
         el("div", {class: "dialog-actions"}, button("Cancel", "secondary", () => modal.close()), approve));
     }, { "data-focus-key": `proposal-approve:${p.id}` }) : null,
     w.writes ? button("Reject", "secondary", () => workflowAction("reject", {id:p.id}), { "data-focus-key": `proposal-reject:${p.id}` }) : null))));
   section.append(card("Applied plan", el("pre", {class:"code"}, JSON.stringify(w.plan, null, 2)), el("p", {}, "Only enrolled destination devices and concrete ports are supported. Subnet, exit-node and server-key provisioning remain separate administrator operations.")));
-  section.append(sshAccessCard("SSH logins (applied plan)", w.ssh_access, deviceNames));
+  section.append(sshAccessCard("SSH logins (applied plan)", w.ssh_access, deviceNames, {
+    rules: w.ssh_rules !== undefined ? w.ssh_rules : (w.ssh_access || []).map(s => ({ ...s, type: "device", origin: "config" })),
+    canManage: !!(w.writes && !w.blocked && !w.writes_paused),
+  }));
   section.append(card("Recent approval journal",
     el("div", { class: "card-header" },
       el("p", { class: "subtitle" }, "Latest 12 policy and membership decisions."),
@@ -2813,7 +5630,7 @@ function editService(existing) {
       name: name.value,
       destination_id: destination.value,
       port: protocol.value + ":" + port.value,
-      ...(privileged.checked ? { privileged: true } : {}),
+      privileged: privileged.checked,
     };
     if (!existing) {
       return workflowAction(
@@ -2969,7 +5786,7 @@ function deleteService(service) {
 }
 function manageService(service) {
   const w = data.workflow, before = serviceRecipients(service), selected = new Set(before);
-  const candidates = permissionUsers().filter(u => u.status !== "revoked" || before.includes(u.id));
+  const candidates = permissionUsers().filter(u => (u.status !== "revoked" && u.status !== "invited") || before.includes(u.id));
   const list = el("div", {class:"approval-picker service-picker"});
   const count = el("p", {class:"selection-count", role:"status"});
   const error = el("p", {class:"login-error", role:"alert"});
@@ -2983,9 +5800,23 @@ function manageService(service) {
   });
   const noMatches = el("p", {class:"secondary-text"}, "No matching users.");
   noMatches.hidden = true;
+  const searchStatus = liveStatus({ srOnly: true });
   const search = el("input", {type:"search", placeholder:"Search by name or email…", "aria-label":"Find service recipients", oninput:() => {
-    rows.forEach(r => r.row.hidden = !r.text.includes(search.value.toLowerCase()));
-    noMatches.hidden = rows.some(r => !r.row.hidden);
+    const query = search.value.toLowerCase();
+    let visible = 0;
+    rows.forEach(r => {
+      const match = r.text.includes(query);
+      r.row.hidden = !match;
+      if (match) visible++;
+    });
+    noMatches.hidden = visible > 0;
+    if (!visible) {
+      searchStatus.announce("No matching users.", { debounce: true });
+    } else if (visible < rows.length) {
+      searchStatus.announce(`${visible} of ${rows.length} users shown.`, { debounce: true });
+    } else {
+      searchStatus.announce(`${visible} ${visible === 1 ? "user" : "users"} shown.`, { debounce: true });
+    }
   }});
   const review = button("Review changes", "primary", async () => {
     const epoch = authEpoch, desired = [...selected];
@@ -3016,7 +5847,19 @@ function manageService(service) {
   updateCount();
   review.disabled = !candidates.length;
   showDialog("Access to "+service.name, el("p", {}, serviceDevice(service.destination_id)+" · "+service.port),
-    el("p", {}, "Select people for direct access. Group access is managed by the inventory rules."), ...inheritanceDetails(service), search, count, list, noMatches,
+    el("p", {}, "Select people for direct access. Group access is managed by ",
+      el("a", {
+        href: "#access",
+        class: "inline-link",
+        onclick: (e) => {
+          e.preventDefault();
+          modal.close();
+          location.hash = "#access";
+          render();
+          document.querySelector("#inventory-access")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+        },
+      }, "Inventory access rules"),
+      "."), ...inheritanceDetails(service), search, searchStatus.element, count, list, noMatches,
     !candidates.length ? el("p", {}, "Approve a company member before assigning service access.") : null, error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), review));
 }
@@ -3217,8 +6060,409 @@ function dns() {
     ),
   );
 }
+function isPreAuthKeyExpired(k) {
+  if (!k?.expiration || k.expiration.startsWith("0001-")) return false;
+  const d = new Date(k.expiration);
+  return !Number.isNaN(d.valueOf()) && d <= new Date();
+}
+function isPreAuthKeyActive(k) {
+  if (isPreAuthKeyExpired(k)) return false;
+  if (!k?.reusable && k?.used) return false;
+  return true;
+}
+function formatKeyExpiry(value) {
+  if (!value || value.startsWith("0001-")) return "Not reported";
+  const d = new Date(value);
+  if (Number.isNaN(d.valueOf())) return "Not reported";
+  const diffMs = d.valueOf() - Date.now();
+  if (diffMs <= 0) {
+    const agoMins = Math.floor(-diffMs / 60000);
+    if (agoMins < 60) return "Expired";
+    if (agoMins < 1440) return `Expired ${Math.floor(agoMins / 60)}h ago`;
+    return `Expired ${Math.floor(agoMins / 1440)}d ago`;
+  }
+  const mins = Math.max(1, Math.round(diffMs / 60000));
+  if (mins < 60) return `In ${mins} min`;
+  const hours = Math.round(mins / 60);
+  if (hours === 1) return "In 1 hour";
+  if (hours < 48) return `In ${hours} hours`;
+  const days = Math.round(hours / 24);
+  return days === 1 ? "In 1 day" : `In ${days} days`;
+}
+function preAuthKeyType(k) {
+  const base = k?.reusable ? "Reusable" : "One-time";
+  return k?.ephemeral ? `${base} · Ephemeral` : base;
+}
+function updatePreAuthKeysMount() {
+  const mount = document.querySelector("#pre-auth-keys-body");
+  if (!mount) return;
+  mount.replaceChildren(renderPreAuthKeysBody());
+}
+async function loadPreAuthKeys({ force = false } = {}) {
+  if (!data) return;
+  if (!force && preAuthKeysState.loading) return;
+  const epoch = authEpoch;
+  const seq = ++preAuthKeysReqSeq;
+  const hadLoaded = preAuthKeysState.loaded;
+  const hadError = Boolean(preAuthKeysState.error);
+  preAuthKeysState = { ...preAuthKeysState, loading: true, error: "" };
+  if (!hadLoaded || hadError) {
+    updatePreAuthKeysMount();
+  }
+  try {
+    const result = await request("/api/preauth-keys");
+    if (epoch !== authEpoch || seq !== preAuthKeysReqSeq) return;
+    preAuthKeysState = {
+      keys: Array.isArray(result?.preAuthKeys) ? result.preAuthKeys : [],
+      loading: false,
+      error: "",
+      loaded: true,
+    };
+    updatePreAuthKeysMount();
+  } catch (e) {
+    if (epoch !== authEpoch || seq !== preAuthKeysReqSeq || e instanceof StaleRequest || e?.name === "AbortError") {
+      return;
+    }
+    preAuthKeysState = {
+      ...preAuthKeysState,
+      loading: false,
+      error: e?.message || "Pre-auth keys are unavailable",
+      loaded: false,
+    };
+    updatePreAuthKeysMount();
+  }
+}
+function showGeneratedKeySecret(rawKey, keyMeta) {
+  let secretKey = String(rawKey || "");
+  const controlURL = String(data?.settings?.controlURL || "").trim();
+  const hasControlURL = Boolean(controlURL);
+  const displayText = hasControlURL
+    ? `sudo tailscale up --login-server=${controlURL} --auth-key=${secretKey}`
+    : secretKey;
+  const commandCode = el("code", { class: "preauth-secret-code" }, displayText);
+  const copyCommandBtn = hasControlURL
+    ? button("Copy command", "primary", () => {
+        if (!secretKey) return;
+        void TailgateOnboarding.copyText(commandCode.textContent, {
+          targetElement: commandCode,
+          onStatus: toast,
+          label: "Command",
+        });
+      })
+    : null;
+  const copyKeyBtn = button("Copy key", hasControlURL ? "secondary" : "primary", () => {
+    if (!secretKey) return;
+    void TailgateOnboarding.copyText(secretKey, {
+      targetElement: hasControlURL ? null : commandCode,
+      onStatus: toast,
+      label: "Pre-auth key",
+    });
+  });
+  const doneBtn = button("Done", "secondary", () => modal.close());
+  let secretCleared = false;
+  const clearSecret = () => {
+    if (secretCleared) return;
+    secretCleared = true;
+    secretKey = "";
+    commandCode.textContent = "";
+    if (typeof modal.removeEventListener === "function") {
+      modal.removeEventListener("close", clearSecret);
+    }
+    modal.replaceChildren();
+  };
+  showDialog(
+    "Pre-auth key generated",
+    el(
+      "p",
+      { class: "preauth-secret-warning" },
+      "Copy this key now. Raw secrets are shown only once and cannot be retrieved after you close this dialog.",
+    ),
+    !hasControlURL
+      ? el(
+          "p",
+          { class: "preauth-footer-note", role: "alert" },
+          "Control server URL is unavailable in the current configuration. Copy the raw key below and pass your server URL to --login-server.",
+        )
+      : null,
+    keyMeta?.aclTags?.length
+      ? el(
+          "p",
+          { class: "secondary-text" },
+          `Scope: ${keyMeta.aclTags.join(", ")} · ${preAuthKeyType(keyMeta)} · ${formatKeyExpiry(keyMeta.expiration)}`,
+        )
+      : null,
+    el(
+      "div",
+      { class: "preauth-secret-box" },
+      commandCode,
+      el("div", { class: "preauth-secret-actions" }, copyKeyBtn, copyCommandBtn),
+    ),
+    el(
+      "p",
+      { class: "preauth-footer-note" },
+      "On shared hosts, store the key in a 0600 file and pass --auth-key=file:/path/to/key instead of exposing it in shell history or process lists.",
+    ),
+    data?.workflow
+      ? el(
+          "p",
+          { class: "preauth-footer-note workflow-active" },
+          "Approval workflow is active: pre-tagged servers also require a workload pin before they can be reviewed and granted access.",
+        )
+      : null,
+    el("div", { class: "dialog-actions" }, doneBtn),
+  );
+  modal.addEventListener("close", clearSecret);
+}
+function openGenerateKeyDialog(returnFocusTarget) {
+  const tagInput = el("input", {
+    type: "text",
+    placeholder: "tag:build",
+    autocomplete: "off",
+    spellcheck: "false",
+    autocapitalize: "none",
+  });
+  const expirySelect = el(
+    "select",
+    {},
+    el("option", { value: "1" }, "1 hour"),
+    el("option", { value: "12" }, "12 hours"),
+    el("option", { value: "24" }, "24 hours"),
+    el("option", { value: "168" }, "7 days"),
+    el("option", { value: "720", selected: "" }, "30 days"),
+    el("option", { value: "2160" }, "90 days"),
+  );
+  expirySelect.value = "720";
+  const reusableInput = el("input", { type: "checkbox", id: "preauth-reusable" });
+  const ephemeralInput = el("input", { type: "checkbox", id: "preauth-ephemeral" });
+  const error = el("p", { class: "error", role: "alert", hidden: "" });
+  const cancel = button("Cancel", "secondary", () => modal.close());
+  const submit = button("Generate key", "primary", async () => {
+    const tag = tagInput.value.trim();
+    if (!tag) {
+      error.textContent = "Enter a tag (for example, tag:build)";
+      error.hidden = false;
+      tagInput.focus();
+      return;
+    }
+    const hours = Number(expirySelect.value || "720");
+    if (!Number.isFinite(hours) || hours < 1 || hours > 2160) {
+      error.textContent = "Choose an expiration between 1 hour and 90 days";
+      error.hidden = false;
+      return;
+    }
+    const epoch = authEpoch;
+    submit.disabled = true;
+    error.hidden = true;
+    try {
+      const expiration = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+      const result = await request("/api/preauth-keys", {
+        aclTags: [tag],
+        reusable: Boolean(reusableInput.checked),
+        ephemeral: Boolean(ephemeralInput.checked),
+        expiration,
+      });
+      if (epoch !== authEpoch) return;
+      showGeneratedKeySecret(result.key, result.preAuthKey);
+      void loadPreAuthKeys({ force: true });
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  showDialog(
+    "Generate pre-auth key",
+    el(
+      "p",
+      {},
+      "Create a scoped enrollment key for unattended Linux servers. The raw secret is shown only once.",
+    ),
+    labeledField(
+      "preauth-tag",
+      "Tag",
+      tagInput,
+      "Lowercase tag:name format (for example, tag:build). Reserved tag:tailgate-* tags are not allowed.",
+    ),
+    labeledField(
+      "preauth-expiry",
+      "Expiration",
+      expirySelect,
+      "Finite lifetime between 1 hour and 90 days.",
+    ),
+    el(
+      "label",
+      { class: "checkbox-field", for: "preauth-reusable" },
+      reusableInput,
+      el("span", {}, "Reusable — allow multiple servers to enroll before this key expires"),
+    ),
+    el(
+      "label",
+      { class: "checkbox-field", for: "preauth-ephemeral" },
+      ephemeralInput,
+      el("span", {}, "Ephemeral — automatically remove servers when they go offline"),
+    ),
+    error,
+    el("div", { class: "dialog-actions" }, cancel, submit),
+    { returnFocusTarget },
+  );
+  tagInput.focus();
+}
+function openRevokeKeyDialog(keyMeta, returnFocusTarget) {
+  const error = el("p", { class: "error", role: "alert", hidden: "" });
+  const cancel = button("Cancel", "secondary", () => modal.close());
+  const confirm = button("Revoke key", "danger", async () => {
+    const epoch = authEpoch;
+    confirm.disabled = true;
+    error.hidden = true;
+    try {
+      await request(`/api/preauth-keys/${encodeURIComponent(keyMeta.id)}/expire`, {
+        confirm: true,
+      });
+      if (epoch !== authEpoch) return;
+      modal.close();
+      await loadPreAuthKeys({ force: true });
+      if (epoch !== authEpoch) return;
+      toast("Pre-auth key revoked");
+    } catch (e) {
+      if (epoch === authEpoch && !(e instanceof StaleRequest)) {
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    } finally {
+      confirm.disabled = false;
+    }
+  });
+  showDialog(
+    "Revoke pre-auth key",
+    el(
+      "p",
+      {},
+      `Revoke ${keyMeta.prefix}? Servers that have not enrolled yet will no longer be able to use this key. Already-enrolled servers remain connected.`,
+    ),
+    error,
+    el("div", { class: "dialog-actions" }, cancel, confirm),
+    { returnFocusTarget },
+  );
+  cancel.focus();
+}
+function renderPreAuthKeysBody() {
+  if (preAuthKeysState.loading && !preAuthKeysState.loaded) {
+    return el("p", { class: "preauth-empty" }, "Loading pre-auth keys…");
+  }
+  if (preAuthKeysState.error) {
+    return el(
+      "div",
+      {},
+      el("p", { class: "error", role: "alert" }, preAuthKeysState.error),
+      button("Try again", "secondary", () => void loadPreAuthKeys({ force: true })),
+    );
+  }
+  const keys = preAuthKeysState.keys || [];
+  if (!keys.length) {
+    return el("p", { class: "preauth-empty" }, "No pre-auth keys have been created yet.");
+  }
+  const rows = keys.map((k) => {
+    const active = isPreAuthKeyActive(k);
+    const expiredKey = isPreAuthKeyExpired(k);
+    const statusLabel = expiredKey ? "Expired" : !k.reusable && k.used ? "Used" : "Active";
+    const statusPill = el("span", { class: active ? "pill" : "pill muted" }, statusLabel);
+    const tags = (k.aclTags || []).length
+      ? el(
+          "div",
+          { class: "preauth-tags" },
+          ...(k.aclTags || []).map((t) => el("span", { class: "badge mono" }, t)),
+        )
+      : el("span", { class: "preauth-revoked-label" }, "Untagged");
+    let actionCell;
+    if (active && data.keyWrites) {
+      const revokeBtn = button(
+        "Revoke",
+        "secondary preauth-revoke-btn",
+        () => openRevokeKeyDialog(k, revokeBtn),
+        { "data-key-id": k.id },
+      );
+      actionCell = revokeBtn;
+    } else if (!active) {
+      actionCell = el("span", { class: "preauth-revoked-label" }, expiredKey ? "Revoked" : "Used");
+    } else {
+      actionCell = el("span", { class: "preauth-revoked-label" }, "Read-only");
+    }
+    return el(
+      "tr",
+      { "data-key-id": k.id },
+      el("td", { class: "mono" }, k.prefix || "key…"),
+      el("td", {}, tags),
+      el("td", {}, preAuthKeyType(k)),
+      el("td", {}, formatKeyExpiry(k.expiration)),
+      el("td", {}, statusPill),
+      el("td", { class: "preauth-actions-col" }, actionCell),
+    );
+  });
+  return el(
+    "div",
+    { class: "preauth-table-scroll" },
+    dataTable(
+      [
+        "Key prefix",
+        "Tags",
+        "Type",
+        "Expires",
+        "Status",
+        { label: "Actions", class: "preauth-actions-col" },
+      ],
+      rows,
+      { id: "pre-auth-keys-table", class: "preauth-table" },
+    ),
+  );
+}
+function preAuthKeysCard() {
+  const generateBtn = data.keyWrites
+    ? button(
+        "Generate key",
+        "primary",
+        () => openGenerateKeyDialog(generateBtn),
+        { "data-focus-key": "preauth-generate-key" },
+      )
+    : el("span", { class: "pill muted" }, "Read-only");
+  const workflowNote = data.workflow
+    ? el(
+        "p",
+        { class: "preauth-footer-note workflow-active" },
+        "Approval workflow is active: pre-tagged servers also require a workload pin before they can be reviewed and granted access.",
+      )
+    : el(
+        "p",
+        { class: "preauth-footer-note" },
+        "Pre-tagged servers also require a workload pin when the approval workflow is enabled.",
+      );
+  return el(
+    "article",
+    { class: "card full", id: "pre-auth-keys-card" },
+    el(
+      "div",
+      { class: "preauth-card-header" },
+      el(
+        "div",
+        {},
+        el("h2", {}, "Pre-auth keys"),
+        el(
+          "p",
+          { class: "preauth-subtitle" },
+          "Issue scoped enrollment keys for unattended Linux servers. Raw secrets are shown only once at creation.",
+        ),
+      ),
+      generateBtn,
+    ),
+    el("div", { id: "pre-auth-keys-body" }, renderPreAuthKeysBody()),
+    workflowNote,
+  );
+}
 function settings() {
   const s = data.settings;
+  void loadPreAuthKeys({ force: true });
   return el(
     "section",
     {},
@@ -3260,6 +6504,8 @@ function settings() {
           ),
           el("dt", {}, "Device changes"),
           el("dd", {}, data.writes ? "Enabled" : "Read-only"),
+          el("dt", {}, "Pre-auth keys"),
+          el("dd", {}, data.keyWrites ? "Enabled" : "Read-only"),
           el("dt", {}, "Access controls"),
           el("dd", {}, data.workflow ? "Reviewed approvals" : "Read-only policy"),
           el("dt", {}, "DNS settings"),
@@ -3273,10 +6519,219 @@ function settings() {
             : "Only authorized administrators should use this console.",
         ),
       ),
+      preAuthKeysCard(),
       systemHealth(),
     ),
   );
 }
+const BRIDGE_EMAIL_LOCAL_RE = /^[a-z0-9._+-]{1,64}$/;
+const BRIDGE_EMAIL_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function validateBridgeEmail(raw) {
+  const trimmed = String(raw || "").trim();
+  const normalized = trimmed.toLowerCase();
+  if (!normalized) {
+    return { ok: false, email: "", error: "Enter an email address." };
+  }
+  const parts = normalized.split("@");
+  if (
+    normalized.length > 254 ||
+    parts.length !== 2 ||
+    !BRIDGE_EMAIL_LOCAL_RE.test(parts[0]) ||
+    !parts[1].includes(".")
+  ) {
+    return {
+      ok: false,
+      email: trimmed,
+      error: `Invalid email "${trimmed}": use a lowercase account email without groups or wildcards.`,
+    };
+  }
+  for (const label of parts[1].split(".")) {
+    if (!BRIDGE_EMAIL_LABEL_RE.test(label)) {
+      return {
+        ok: false,
+        email: trimmed,
+        error: `Invalid domain in "${trimmed}".`,
+      };
+    }
+  }
+  return { ok: true, email: normalized, normalizedCase: normalized !== trimmed };
+}
+
+function bridgeDirectoryUsers() {
+  const byEmail = new Map();
+  const statusLabels = { approved: "Approved", revoked: "Revoked", legacy: "Legacy" };
+  const add = (u, fromWorkflow) => {
+    const email = String(u?.email || "").trim().toLowerCase();
+    if (!email || !validateBridgeEmail(email).ok) return;
+    const existing = byEmail.get(email);
+    const displayName = u?.displayName || personName(u);
+    const name = displayName && displayName.toLowerCase() !== email ? displayName : existing?.name || "";
+    let statusLabel = existing?.statusLabel || "";
+    if (fromWorkflow && data?.workflow) {
+      const st = userAdmissionStatus(u);
+      statusLabel = statusLabels[st] || "";
+    }
+    byEmail.set(email, { email, name, statusLabel });
+  };
+  for (const u of data?.workflow?.users || []) add(u, true);
+  for (const u of data?.users || []) add(u, false);
+  return [...byEmail.values()].sort((a, b) =>
+    (a.name || a.email).localeCompare(b.name || b.email),
+  );
+}
+
+function formatHeartbeatAge(iso) {
+  if (!iso) return "";
+  const ts = new Date(iso).valueOf();
+  if (Number.isNaN(ts)) return "";
+  const secs = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (secs < 60) return `${Math.max(1, secs)}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.floor(hours / 24)}d ago`;
+}
+
+function bridgeTelemetryStatusMeta(status) {
+  switch (status) {
+    case "connected":
+      return { label: "Connected · Synced", tone: "connected" };
+    case "syncing":
+      return { label: "Syncing", tone: "syncing" };
+    case "polling":
+      return { label: "Polling", tone: "polling" };
+    case "client_not_ready":
+      return { label: "Client not ready", tone: "warning" };
+    case "offline":
+      return { label: "Offline", tone: "offline" };
+    default:
+      return { label: "Never seen", tone: "muted" };
+  }
+}
+
+function buildBridgeReconciliationStrip(id, telemetry, savedRevision) {
+  const t = telemetry || { status: "never_seen" };
+  const meta = bridgeTelemetryStatusMeta(t.status);
+  const segments = [
+    el(
+      "span",
+      { class: `bridge-strip-status ${meta.tone}` },
+      el("span", { class: "bridge-strip-dot", "aria-hidden": "true" }),
+      meta.label,
+    ),
+  ];
+  const hasApplied =
+    t.applied_revision !== undefined && t.applied_revision !== null;
+  if (hasApplied) {
+    segments.push(
+      el("span", { class: "bridge-strip-item" }, `Applied revision ${t.applied_revision} of ${savedRevision}`),
+    );
+  } else if (t.served_revision) {
+    segments.push(
+      el(
+        "span",
+        { class: "bridge-strip-item" },
+        `Served revision ${t.served_revision} of ${savedRevision} (poll-only)`,
+      ),
+    );
+  } else {
+    segments.push(el("span", { class: "bridge-strip-item" }, "No polls recorded yet"));
+  }
+  const clientParts = [];
+  if (t.client_state) clientParts.push(`Client: ${t.client_state}`);
+  if (t.permitted_devices !== undefined && t.permitted_devices !== null) {
+    clientParts.push(
+      `${t.permitted_devices} permitted ${t.permitted_devices === 1 ? "device" : "devices"}`,
+    );
+  }
+  if (clientParts.length) {
+    segments.push(el("span", { class: "bridge-strip-item" }, clientParts.join(" · ")));
+  }
+  if (t.last_poll_at) {
+    segments.push(
+      el(
+        "span",
+        { class: "bridge-strip-item" },
+        "Heartbeat ",
+        el("time", { datetime: t.last_poll_at, title: t.last_poll_at }, formatHeartbeatAge(t.last_poll_at)),
+      ),
+    );
+  }
+  const children = [];
+  segments.forEach((seg, idx) => {
+    if (idx > 0) children.push(el("span", { class: "bridge-strip-sep", "aria-hidden": "true" }));
+    children.push(seg);
+  });
+  return el(
+    "div",
+    {
+      class: `bridge-reconciliation-strip ${meta.tone}`,
+      "data-gateway-id": id,
+      "data-status": t.status || "never_seen",
+    },
+    ...children,
+  );
+}
+
+function updateBridgeTelemetryDOM(latest) {
+  if (!latest || !data?.bridge) return;
+  if (latest.telemetry) {
+    data.bridge.telemetry = latest.telemetry;
+  }
+  const revisionChanged =
+    typeof latest.revision === "number" && latest.revision !== data.bridge.revision;
+  if (revisionChanged) {
+    const hasDraft =
+      Boolean(main.querySelector(".bridge-diff-pill")) ||
+      [...main.querySelectorAll(".bridge-picker-input")].some((el) => el.value.trim() !== "");
+    if (!hasDraft && !inFlightRefreshes && !pollDeferred) {
+      if (isUserBusy()) {
+        pollDeferred = true;
+      } else {
+        void refresh({ background: true });
+      }
+    }
+  }
+  const savedRev = latest.revision || data.bridge.revision;
+  for (const strip of main.querySelectorAll(".bridge-reconciliation-strip")) {
+    const id = strip.getAttribute("data-gateway-id");
+    if (!id) continue;
+    const next = buildBridgeReconciliationStrip(id, latest.telemetry?.[id], savedRev);
+    strip.className = next.className;
+    strip.setAttribute("data-status", next.getAttribute("data-status"));
+    strip.replaceChildren(...(next.children || next.childNodes || []));
+  }
+}
+
+function scheduleBridgeTelemetryPoll() {
+  clearTimeout(bridgeTelemetryTimer);
+  bridgeTelemetryTimer = undefined;
+  if (!data || !data.bridge || data.bridge.error || document.hidden) return;
+  if (parseRoute().page !== "bridge") return;
+  const epoch = authEpoch;
+  bridgeTelemetryTimer = setTimeout(async () => {
+    bridgeTelemetryTimer = undefined;
+    if (epoch !== authEpoch || !data || document.hidden || parseRoute().page !== "bridge") return;
+    try {
+      const latest = await request("/api/bridge-config");
+      if (epoch !== authEpoch || !data || parseRoute().page !== "bridge") return;
+      updateBridgeTelemetryDOM(latest);
+    } catch {
+      // Ignore transient telemetry poll errors; next tick will retry.
+    }
+    if (epoch === authEpoch && data && !document.hidden && parseRoute().page === "bridge") {
+      scheduleBridgeTelemetryPoll();
+    }
+  }, BRIDGE_TELEMETRY_INTERVAL_MS);
+}
+
+function formatBridgeDiffList(items) {
+  if (items.length <= 2) return items.join(", ");
+  return `${items.slice(0, 2).join(", ")}, +${items.length - 2} more`;
+}
+
 function bridge() {
   const config = data.bridge;
   const content = el("div", {class:"bridge-page"}, heading("Migration bridge", "Choose which hosted-network accounts may access this network during migration."));
@@ -3287,26 +6742,336 @@ function bridge() {
   content.append(el("div", {class:"bridge-notice"},
     el("strong", {}, "Access is limited to listed accounts."),
     el("span", {}, " Destination permissions are managed in ", el("a", {href:"#access"}, "Access controls"), ".")));
+  const directory = bridgeDirectoryUsers();
   const rules = el("div", {class:"bridge-rules"});
   for (const [id, rule] of Object.entries(config.gateways)) {
-    const accounts = el("textarea", {id:`bridge-users-${id}`, rows:"5", placeholder:"alice@example.com", spellcheck:"false", autocapitalize:"none", "aria-describedby":`bridge-users-help-${id}`});
-    accounts.disabled = !config.writes;
-    accounts.value = (rule.allowed_users || []).join("\n");
+    const savedUsers = [...(rule.allowed_users || [])];
+    const savedSet = new Set(savedUsers);
+    let selectedUsers = [...savedUsers];
+    let activeOptionIndex = 0;
+    let currentOptions = [];
+    let listboxOpen = false;
+
     const enabled = el("input", {type:"checkbox", id:`bridge-enabled-${id}`, "aria-labelledby":`bridge-enable-label-${id}`, "aria-describedby":`bridge-enable-help-${id}`});
     enabled.checked = rule.enabled;
     enabled.disabled = !config.writes;
+
+    const chipsHost = el("div", {class:"bridge-chips"});
+    const input = el("input", {
+      type: "text",
+      id: `bridge-users-${id}`,
+      class: "bridge-picker-input",
+      role: "combobox",
+      "aria-autocomplete": "list",
+      "aria-expanded": "false",
+      "aria-controls": `bridge-listbox-${id}`,
+      "aria-describedby": `bridge-users-help-${id}`,
+      placeholder: selectedUsers.length ? "Add account…" : "Search users or add email…",
+      autocomplete: "off",
+      spellcheck: "false",
+      autocapitalize: "none",
+    });
+    input.disabled = !config.writes;
+
+    const pickerBox = el("div", {class:`bridge-picker-box${!config.writes ? " disabled" : ""}`}, chipsHost, input);
+    const listbox = el("div", {
+      id: `bridge-listbox-${id}`,
+      class: "bridge-listbox",
+      role: "listbox",
+      "aria-label": "Matching workspace accounts",
+      hidden: true,
+    });
+    const pickerError = el("p", {class:"bridge-picker-error", role:"alert"});
+    const diffHost = el("div", {class:"bridge-diff", "aria-live":"polite"});
     const feedback = el("p", {class:"bridge-feedback", role:"status", "aria-live":"polite"});
+
+    const parseUncommitted = () => {
+      const raw = input.value.trim();
+      if (!raw) return { emails: [], error: "" };
+      const tokens = raw.split(/[\r\n,;]+/).map(t => t.trim()).filter(Boolean);
+      const seen = new Set(selectedUsers);
+      const added = [];
+      for (const token of tokens) {
+        const res = validateBridgeEmail(token);
+        if (!res.ok) return { emails: [], error: res.error };
+        if (seen.has(res.email)) {
+          return { emails: [], error: `Duplicate account email "${res.email}" is already in the list.` };
+        }
+        seen.add(res.email);
+        added.push(res.email);
+      }
+      return { emails: added, error: "" };
+    };
+
+    const updateDiff = () => {
+      const draftSet = new Set(selectedUsers);
+      const uncommitted = parseUncommitted();
+      if (!uncommitted.error) {
+        for (const email of uncommitted.emails) draftSet.add(email);
+      }
+      const added = [...draftSet].filter(u => !savedSet.has(u));
+      const removed = savedUsers.filter(u => !draftSet.has(u));
+      const pills = [];
+      if (enabled.checked !== rule.enabled) {
+        pills.push(el("span", {class:"bridge-diff-pill toggle"}, enabled.checked ? "Bridging enabled" : "Bridging disabled"));
+      }
+      if (added.length) {
+        pills.push(el("span", {class:"bridge-diff-pill added"}, `+${added.length} added (${formatBridgeDiffList(added)})`));
+      }
+      if (removed.length) {
+        pills.push(el("span", {class:"bridge-diff-pill removed"}, `-${removed.length} removed (${formatBridgeDiffList(removed)})`));
+      }
+      diffHost.replaceChildren(...pills);
+    };
+
+    const renderChips = () => {
+      const nodes = selectedUsers.map(email => {
+        const removeBtn = el("button", {
+          type: "button",
+          class: "bridge-chip-remove",
+          "aria-label": `Remove ${email}`,
+          disabled: !config.writes,
+          onclick: () => {
+            if (!config.writes) return;
+            selectedUsers = selectedUsers.filter(u => u !== email);
+            pickerError.textContent = "";
+            renderChips();
+            renderListbox();
+            updateDiff();
+            input.focus();
+          },
+        }, "×");
+        return el("span", {class:"bridge-chip", "data-email":email}, el("span", {}, email), removeBtn);
+      });
+      chipsHost.replaceChildren(...nodes);
+      input.placeholder = selectedUsers.length ? "Add account…" : "Search users or add email…";
+    };
+
+    const commitTokens = (rawText) => {
+      const tokens = String(rawText || "").split(/[\r\n,;]+/).map(t => t.trim()).filter(Boolean);
+      if (!tokens.length) return true;
+      const errors = [];
+      const seen = new Set(selectedUsers);
+      let addedCount = 0;
+      for (const token of tokens) {
+        const res = validateBridgeEmail(token);
+        if (!res.ok) {
+          errors.push(res.error);
+          continue;
+        }
+        if (seen.has(res.email)) {
+          errors.push(`"${res.email}" is already in the list.`);
+          continue;
+        }
+        seen.add(res.email);
+        selectedUsers.push(res.email);
+        addedCount++;
+      }
+      if (addedCount > 0) {
+        renderChips();
+        updateDiff();
+      }
+      if (errors.length) {
+        pickerError.textContent = errors[0];
+        return false;
+      }
+      pickerError.textContent = "";
+      return true;
+    };
+
+    const closeListbox = () => {
+      listboxOpen = false;
+      listbox.hidden = true;
+      input.setAttribute("aria-expanded", "false");
+    };
+
+    const renderListbox = () => {
+      if (!config.writes || !listboxOpen) {
+        listbox.hidden = true;
+        input.setAttribute("aria-expanded", "false");
+        return;
+      }
+      const q = input.value.trim().toLowerCase();
+      const selectedSet = new Set(selectedUsers);
+      const matches = directory.filter(u => {
+        if (selectedSet.has(u.email)) return false;
+        if (!q) return true;
+        return u.email.includes(q) || (u.name && u.name.toLowerCase().includes(q));
+      }).slice(0, 8);
+
+      currentOptions = matches.map(u => ({ kind: "user", email: u.email, user: u }));
+      const customCheck = q ? validateBridgeEmail(q) : { ok: false };
+      if (
+        customCheck.ok &&
+        !selectedSet.has(customCheck.email) &&
+        !matches.some(u => u.email === customCheck.email)
+      ) {
+        currentOptions.push({ kind: "custom", email: customCheck.email });
+      }
+
+      if (!currentOptions.length) {
+        listbox.hidden = true;
+        input.setAttribute("aria-expanded", "false");
+        return;
+      }
+      if (activeOptionIndex >= currentOptions.length) activeOptionIndex = 0;
+      if (activeOptionIndex < 0) activeOptionIndex = currentOptions.length - 1;
+
+      const optionNodes = currentOptions.map((opt, idx) => {
+        const selected = idx === activeOptionIndex;
+        const choose = (e) => {
+          e?.preventDefault?.();
+          if (commitTokens(opt.email)) {
+            input.value = "";
+            closeListbox();
+            updateDiff();
+            input.focus();
+          }
+        };
+        const preventBlur = (e) => {
+          e?.preventDefault?.();
+        };
+        if (opt.kind === "user") {
+          const u = opt.user;
+          return el(
+            "button",
+            {
+              type: "button",
+              role: "option",
+              tabindex: "-1",
+              class: `bridge-option${selected ? " active" : ""}`,
+              "aria-selected": String(selected),
+              onmousedown: preventBlur,
+              onclick: choose,
+            },
+            el(
+              "span",
+              {},
+              u.name ? `${u.name} — ` : "",
+              el("span", {class:"bridge-option-email"}, u.email),
+              u.statusLabel ? el("span", {class:"bridge-option-status"}, ` (${u.statusLabel})`) : null,
+            ),
+          );
+        }
+        return el(
+          "button",
+          {
+            type: "button",
+            role: "option",
+            tabindex: "-1",
+            class: `bridge-option custom${selected ? " active" : ""}`,
+            "aria-selected": String(selected),
+            onmousedown: preventBlur,
+            onclick: choose,
+          },
+          "Add custom hosted email: ",
+          el("strong", {}, opt.email),
+        );
+      });
+      listbox.replaceChildren(...optionNodes);
+      listbox.hidden = false;
+      input.setAttribute("aria-expanded", "true");
+    };
+
+    pickerBox.addEventListener("click", (e) => {
+      if (!config.writes) return;
+      if (e.target === pickerBox || e.target === chipsHost) input.focus();
+    });
+    input.addEventListener("focus", () => {
+      if (!config.writes) return;
+      listboxOpen = true;
+      renderListbox();
+    });
+    input.addEventListener("blur", () => {
+      closeListbox();
+    });
+    input.addEventListener("input", () => {
+      pickerError.textContent = "";
+      activeOptionIndex = 0;
+      listboxOpen = true;
+      renderListbox();
+      updateDiff();
+    });
+    input.addEventListener("paste", (e) => {
+      if (!config.writes) return;
+      const text = e.clipboardData?.getData?.("text") || "";
+      if (/[\r\n,;]/.test(text)) {
+        e.preventDefault();
+        if (commitTokens(text)) {
+          input.value = "";
+          closeListbox();
+        }
+        updateDiff();
+      }
+    });
+    input.addEventListener("keydown", (e) => {
+      if (!config.writes) return;
+      if (e.key === "ArrowDown" && listboxOpen && currentOptions.length) {
+        e.preventDefault();
+        activeOptionIndex = (activeOptionIndex + 1) % currentOptions.length;
+        renderListbox();
+        return;
+      }
+      if (e.key === "ArrowUp" && listboxOpen && currentOptions.length) {
+        e.preventDefault();
+        activeOptionIndex = (activeOptionIndex - 1 + currentOptions.length) % currentOptions.length;
+        renderListbox();
+        return;
+      }
+      if (e.key === "Escape") {
+        closeListbox();
+        return;
+      }
+      if (e.key === "Backspace" && !input.value && selectedUsers.length) {
+        e.preventDefault();
+        selectedUsers.pop();
+        pickerError.textContent = "";
+        renderChips();
+        renderListbox();
+        updateDiff();
+        return;
+      }
+      if (e.key === "Enter" || e.key === ",") {
+        e.preventDefault();
+        if (e.key === "Enter" && listboxOpen && currentOptions[activeOptionIndex] && !/[\r\n,;]/.test(input.value)) {
+          if (commitTokens(currentOptions[activeOptionIndex].email)) {
+            input.value = "";
+            closeListbox();
+            updateDiff();
+          }
+          return;
+        }
+        if (input.value.trim()) {
+          if (commitTokens(input.value)) {
+            input.value = "";
+            closeListbox();
+            updateDiff();
+          }
+        }
+      }
+    });
+    enabled.addEventListener("change", () => updateDiff());
+
     const save = button("Save bridge rules", "btn primary", async () => {
       const epoch = authEpoch;
       const focusKey = focusKeyOf(save);
       if (document.activeElement === save && focusKey) {
         pendingFocusRestore = { target: { element: save, focusKey }, fallback: main };
       }
+      feedback.textContent = "";
+      pickerError.textContent = "";
+      const uncommitted = parseUncommitted();
+      if (uncommitted.error) {
+        pickerError.textContent = uncommitted.error;
+        pendingFocusRestore = null;
+        return;
+      }
+      const allowedUsers = [...selectedUsers, ...uncommitted.emails];
       save.disabled = true;
       try {
         await request("/api/bridge-config", {
-          id, revision:config.revision, enabled:enabled.checked,
-          allowed_users:accounts.value.split(/\r?\n/).map(v => v.trim()).filter(Boolean),
+          id, revision: config.revision, enabled: enabled.checked,
+          allowed_users: allowedUsers,
         });
         if (epoch !== authEpoch) return;
         await refresh();
@@ -3322,22 +7087,31 @@ function bridge() {
       } finally { save.disabled = !config.writes; }
     }, { "data-focus-key": `bridge-save:${id}` });
     save.disabled = !config.writes;
+
+    renderChips();
+    updateDiff();
+
+    const strip = buildBridgeReconciliationStrip(id, config.telemetry?.[id], config.revision);
     rules.append(el("section", {class:"bridge-config", "aria-labelledby":`bridge-title-${id}`},
       el("div", {class:"bridge-card-head"},
         el("div", {}, el("h2", {id:`bridge-title-${id}`}, id), el("p", {class:"bridge-meta"}, `Saved revision ${config.revision}`)),
         el("span", {class:`bridge-state${rule.enabled ? " enabled" : ""}`}, rule.enabled ? "Enabled" : "Disabled")),
+      strip,
       el("div", {class:"bridge-card-body"},
         el("label", {class:"bridge-enable", for:`bridge-enabled-${id}`}, enabled,
           el("span", {}, el("strong", {id:`bridge-enable-label-${id}`}, "Enable bridging for listed accounts"),
             el("span", {class:"bridge-control-help", id:`bridge-enable-help-${id}`}, "When disabled, no accounts can cross through this gateway."))),
         el("div", {class:"bridge-field"},
           el("label", {for:`bridge-users-${id}`}, "Allowed account emails"),
-          el("p", {class:"bridge-field-hint"}, "Enter one hosted-network account email per line."), accounts,
+          el("p", {class:"bridge-field-hint"}, "Search workspace accounts, type a hosted-network email, or paste a list."),
+          pickerBox,
+          listbox,
+          pickerError,
           el("p", {class:"bridge-field-help", id:`bridge-users-help-${id}`}, "An empty list blocks everyone. Only devices owned by these accounts can bridge; tagged and shared devices remain excluded."))),
       el("div", {class:"bridge-card-footer"},
-        el("div", {class:"bridge-save-row"}, save,
-          el("p", {}, config.writes ? "Saved rules are fetched automatically by gateways." : "Bridge rules are read-only in this console.")),
-        el("p", {class:"bridge-connection-note"}, "Saving rules does not confirm that the gateway is connected."), feedback)));
+        el("div", {class:"bridge-save-row"}, save, diffHost,
+          el("p", {class:"bridge-reconcile-note"}, config.writes ? "Gateway reconciles applied revision automatically within 2 seconds." : "Bridge rules are read-only in this console.")),
+        feedback)));
   }
   const audit = el("section", {class:"bridge-audit", "aria-labelledby":"bridge-audit-title"},
     el("div", {class:"bridge-audit-head"}, el("h2", {id:"bridge-audit-title"}, "Recent changes"),
@@ -3372,8 +7146,14 @@ function buildAuditParams({ includePagination = true, format = "" } = {}) {
   if (format) push("format", format);
   if (auditQuery.trim()) push("q", auditQuery.trim());
   if (auditCategory && auditCategory !== "all") push("category", auditCategory);
+  if (auditAction && auditAction !== "all") push("action", auditAction);
   if (auditActor && auditActor !== "all") push("actor", auditActor);
-  if (auditRange && auditRange !== "all") push("range", auditRange);
+  if (auditRange === "custom") {
+    if (auditFrom) push("from", auditFrom);
+    if (auditTo) push("to", auditTo);
+  } else if (auditRange && auditRange !== "all") {
+    push("range", auditRange);
+  }
   if (includePagination) {
     push("limit", auditLimit);
     push("offset", auditOffset);
@@ -3384,10 +7164,15 @@ function auditCategoryLabel(category) {
   return { access: "Access", bridge: "Bridge", device: "Device" }[category] || category || "Event";
 }
 function auditPage() {
+  const hasInvalidDateRange = () =>
+    auditRange === "custom" && Boolean(auditFrom && auditTo && auditFrom > auditTo);
+
   const exportCSV = button("Export CSV", "secondary", () => {
+    if (hasInvalidDateRange()) return;
     location.assign("/api/audit/export?" + buildAuditParams({ includePagination: false, format: "csv" }));
   });
   const exportJSON = button("Export JSON", "secondary", () => {
+    if (hasInvalidDateRange()) return;
     location.assign("/api/audit/export?" + buildAuditParams({ includePagination: false, format: "json" }));
   });
   const exportActions = el("div", { class: "audit-export-actions" }, exportCSV, exportJSON);
@@ -3408,6 +7193,11 @@ function auditPage() {
   );
   categorySelect.value = auditCategory;
 
+  const actionSelect = el(
+    "select",
+    { "aria-label": "Filter by action" },
+    el("option", { value: "all" }, "All actions"),
+  );
   const actorSelect = el(
     "select",
     { "aria-label": "Filter by actor" },
@@ -3420,8 +7210,72 @@ function auditPage() {
     el("option", { value: "7d" }, "Last 7 days"),
     el("option", { value: "24h" }, "Last 24 hours"),
     el("option", { value: "all" }, "All time"),
+    el("option", { value: "custom" }, "Custom range"),
   );
   rangeSelect.value = auditRange;
+
+  const fromInput = el("input", {
+    type: "date",
+    id: "audit-date-from",
+    value: auditFrom,
+  });
+  const toInput = el("input", {
+    type: "date",
+    id: "audit-date-to",
+    value: auditTo,
+  });
+  const dateRangeRow = el(
+    "div",
+    { class: "audit-date-range" },
+    el("div", { class: "audit-date-field" }, el("label", { for: "audit-date-from" }, "From"), fromInput),
+    el("div", { class: "audit-date-field" }, el("label", { for: "audit-date-to" }, "To"), toInput),
+  );
+
+  const hasActiveFilters = () =>
+    Boolean(
+      auditQuery.trim() ||
+        auditCategory !== "all" ||
+        auditAction !== "all" ||
+        auditActor !== "all" ||
+        auditRange !== "30d" ||
+        auditFrom ||
+        auditTo,
+    );
+
+  const secondaryRow = el("div", { class: "audit-toolbar-secondary" });
+  const clearBtn = button("Clear filters", "secondary clear-filters", () => {
+    auditQuery = "";
+    auditCategory = "all";
+    auditAction = "all";
+    auditActor = "all";
+    auditRange = "30d";
+    auditFrom = "";
+    auditTo = "";
+    auditOffset = 0;
+    searchInput.value = "";
+    categorySelect.value = "all";
+    actionSelect.value = "all";
+    actorSelect.value = "all";
+    rangeSelect.value = "30d";
+    fromInput.value = "";
+    toInput.value = "";
+    syncFilterControls();
+    loadAudit();
+    searchInput.focus();
+  });
+  secondaryRow.append(dateRangeRow, clearBtn);
+
+  const syncFilterControls = () => {
+    const isCustom = auditRange === "custom";
+    const active = hasActiveFilters();
+    const invalidRange = hasInvalidDateRange();
+    dateRangeRow.hidden = !isCustom;
+    clearBtn.hidden = !active;
+    secondaryRow.hidden = !isCustom && !active;
+    exportCSV.disabled = invalidRange;
+    exportJSON.disabled = invalidRange;
+  };
+  syncFilterControls();
 
   const body = el("tbody");
   const statusContainer = el("div", { class: "audit-status" });
@@ -3447,11 +7301,20 @@ function auditPage() {
     );
     actorSelect.value = auditActor;
   };
+  const populateActions = (actions) => {
+    const list = [...new Set([...(actions || []), ...(auditAction !== "all" ? [auditAction] : [])])];
+    actionSelect.replaceChildren(
+      el("option", { value: "all" }, "All actions"),
+      ...list.map((a) => el("option", { value: a }, a)),
+    );
+    actionSelect.value = auditAction;
+  };
 
   const renderRows = (res) => {
     statusContainer.replaceChildren();
     body.replaceChildren();
     populateActors(res.actors);
+    populateActions(res.actions);
     const events = res.events || [];
     const total = res.total || 0;
     if (!events.length) {
@@ -3490,6 +7353,16 @@ function auditPage() {
   const loadAudit = async () => {
     const epoch = authEpoch;
     const seq = ++auditReqSeq;
+    if (hasInvalidDateRange()) {
+      body.replaceChildren();
+      statusContainer.replaceChildren(
+        el("div", { class: "error", role: "alert" }, "From date must not be after To date."),
+      );
+      summary.textContent = "Invalid date range";
+      prevBtn.disabled = true;
+      nextBtn.disabled = true;
+      return;
+    }
     try {
       const res = await request("/api/audit?" + buildAuditParams({ includePagination: true }));
       if (epoch !== authEpoch || seq !== auditReqSeq) return;
@@ -3508,21 +7381,49 @@ function auditPage() {
   searchInput.addEventListener("input", () => {
     auditQuery = searchInput.value;
     auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   categorySelect.addEventListener("change", () => {
     auditCategory = categorySelect.value;
     auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  actionSelect.addEventListener("change", () => {
+    auditAction = actionSelect.value;
+    auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   actorSelect.addEventListener("change", () => {
     auditActor = actorSelect.value;
     auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
   rangeSelect.addEventListener("change", () => {
     auditRange = rangeSelect.value;
+    if (auditRange !== "custom") {
+      auditFrom = "";
+      auditTo = "";
+      fromInput.value = "";
+      toInput.value = "";
+    }
     auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  fromInput.addEventListener("change", () => {
+    auditFrom = fromInput.value;
+    auditOffset = 0;
+    syncFilterControls();
+    loadAudit();
+  });
+  toInput.addEventListener("change", () => {
+    auditTo = toInput.value;
+    auditOffset = 0;
+    syncFilterControls();
     loadAudit();
   });
 
@@ -3551,8 +7452,13 @@ function auditPage() {
     el(
       "div",
       { class: "audit-toolbar" },
-      el("div", { class: "search audit-search" }, el("span", { "aria-hidden": "true" }, "⌕"), searchInput),
-      el("div", { class: "audit-filters" }, categorySelect, actorSelect, rangeSelect),
+      el(
+        "div",
+        { class: "audit-toolbar-primary" },
+        el("div", { class: "search audit-search" }, el("span", { "aria-hidden": "true" }, "⌕"), searchInput),
+        el("div", { class: "audit-filters" }, categorySelect, actionSelect, actorSelect, rangeSelect),
+      ),
+      secondaryRow,
     ),
     statusContainer,
     el("div", { class: "table-scroll audit-table-scroll" }, table),
@@ -3564,7 +7470,10 @@ function auditPage() {
     ),
   );
 
-  if (auditResult) populateActors(auditResult.actors);
+  if (auditResult) {
+    populateActors(auditResult.actors);
+    populateActions(auditResult.actions);
+  }
   loadAudit();
 
   return el(
@@ -3633,12 +7542,7 @@ function render() {
   healthLink.className = "local-badge health-summary" + (!data.demo && health.healthy ? " healthy" : !data.demo && (paused || degraded || health.checks.length) ? " attention" : "");
   healthLink.setAttribute("href", paused || degraded ? "#access" : "#settings");
   healthLink.setAttribute("aria-label", healthLink.textContent + (paused || degraded ? ". Review access approvals" : ". View system health"));
-  document.querySelector("#updated").textContent =
-    "Updated " +
-    new Date(data.updatedAt).toLocaleTimeString(undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+  updateUpdatedTimestamp(data.updatedAt);
   updateFreshnessLabel();
   const alerts = operationalAlerts();
   const pending = pendingFocusRestore;
@@ -3654,6 +7558,12 @@ function render() {
     { fallback: main, pending },
   );
   setConsoleVisible(true);
+  if (page === "bridge") {
+    scheduleBridgeTelemetryPoll();
+  } else {
+    clearTimeout(bridgeTelemetryTimer);
+    bridgeTelemetryTimer = undefined;
+  }
 }
 async function refresh({ background = false } = {}) {
   const epoch = authEpoch,
@@ -3663,13 +7573,33 @@ async function refresh({ background = false } = {}) {
   inFlightRefreshes++;
   setRefreshButtonState();
   try {
-    const snapshot = await request("/api/snapshot");
+    const useETag = background && Boolean(data && snapshotETag);
+    const result = await request("/api/snapshot", undefined, {
+      ifNoneMatch: useETag ? snapshotETag : "",
+      returnMeta: true,
+    });
     if (epoch !== authEpoch || currentRefresh !== refreshID) return;
     if (background && isUserBusy()) {
       pollDeferred = true;
       return;
     }
-    data = snapshot;
+    if (result.notModified) {
+      if (result.etag) snapshotETag = result.etag;
+      lastUpdatedAt = Date.now();
+      if (data) data.updatedAt = new Date(lastUpdatedAt).toISOString();
+      lastRefreshFailed = false;
+      pollDeferred = false;
+      clearRefreshBanner();
+      updateUpdatedTimestamp(lastUpdatedAt);
+      updateFreshnessLabel();
+      if (!document.hidden) {
+        schedulePoll();
+        scheduleFreshnessTimer();
+      }
+      return;
+    }
+    data = result.value;
+    snapshotETag = result.etag;
     lastUpdatedAt = Date.now();
     lastRefreshFailed = false;
     pollDeferred = false;
@@ -3840,6 +7770,7 @@ document.addEventListener("visibilitychange", () => {
   if (!data) return;
   updateFreshnessLabel();
   scheduleFreshnessTimer();
+  if (parseRoute().page === "bridge") scheduleBridgeTelemetryPoll();
   const elapsed = lastUpdatedAt ? Date.now() - lastUpdatedAt : POLL_INTERVAL_MS;
   if (pollDeferred || elapsed >= POLL_INTERVAL_MS) {
     if (isUserBusy()) {
@@ -3927,6 +7858,7 @@ function trapTabInDialog(dialogEl) {
   });
 }
 drawer.addEventListener("close", () => {
+  clearDrawerFooterSync();
   const target = drawerRestoreFocus ? drawerReturnFocus : null;
   drawerReturnFocus = null;
   drawerRestoreFocus = true;
@@ -3934,6 +7866,7 @@ drawer.addEventListener("close", () => {
   resumeDeferredPoll();
 });
 modal.addEventListener("close", () => {
+  clearLiveStatusTimers(modal);
   const target = modalRestoreFocus ? modalReturnFocus : null;
   modalReturnFocus = null;
   modalRestoreFocus = true;

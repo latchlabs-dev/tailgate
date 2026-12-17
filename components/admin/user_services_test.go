@@ -318,7 +318,7 @@ func TestPermissionUsersEnrichesRequestMetadataAndRejectsRevokedServiceGrants(t 
 	}
 }
 
-func TestRevokeDevicePrunesServicesAndUserAccess(t *testing.T) {
+func TestRevokeDevicePreservesServicesAndUserAccess(t *testing.T) {
 	f := newApprovalFixture(t)
 	f.approve(t)
 	alice := permissionIdentity("accounts.google.com/subject-1")
@@ -365,29 +365,30 @@ func TestRevokeDevicePrunesServicesAndUserAccess(t *testing.T) {
 		t.Fatal(r.Body.String())
 	}
 
-	// Revoke device 2 via /api/workflow/revoke.
+	// Revoking device 2 removes its active network grants from Plan while preserving
+	// catalog Services and UserAccess so user-to-service access survives withdrawal.
 	if r := f.request("revoke", map[string]string{"id": "2"}); r.Code != 200 {
 		t.Fatalf("revoke failed: %d %s", r.Code, r.Body.String())
 	}
-	for _, s := range f.a.workflow.state.Services {
-		if s.Destination == "2" {
-			t.Fatalf("revoked device service was not pruned: %+v", f.a.workflow.state.Services)
-		}
+	if planHasSource(f.a.workflow.state.Plan, "1", "2", "tcp:443") {
+		t.Fatal("revoked device still had active grant in Plan")
 	}
-	for _, ua := range f.a.workflow.state.UserAccess {
-		if ua.Destination == "2" {
-			t.Fatalf("revoked device user access was not pruned: %+v", f.a.workflow.state.UserAccess)
-		}
+	if len(f.a.workflow.state.Services) != 2 || len(f.a.workflow.state.UserAccess) != 2 {
+		t.Fatalf("revoking device unexpectedly deleted Services or UserAccess: services=%+v access=%+v", f.a.workflow.state.Services, f.a.workflow.state.UserAccess)
 	}
-	if len(f.a.workflow.state.Services) != 1 || f.a.workflow.state.Services[0].Destination != "1" {
-		t.Fatalf("unrelated service was affected: %+v", f.a.workflow.state.Services)
-	}
-	if len(f.a.workflow.state.UserAccess) != 1 || f.a.workflow.state.UserAccess[0].Destination != "1" {
-		t.Fatalf("unrelated user access was affected: %+v", f.a.workflow.state.UserAccess)
+	// Operators can explicitly delete the orphaned service via service-delete.
+	v, _ = f.a.workflowSnapshot(context.Background())
+	if r := f.request("service-delete", map[string]any{
+		"revision":       v.Revision,
+		"inventory":      v.Inventory,
+		"destination_id": "2",
+		"port":           "tcp:443",
+	}); r.Code != 200 {
+		t.Fatalf("explicit orphaned service-delete failed: %d %s", r.Code, r.Body.String())
 	}
 	var saved workflowState
-	if ok, err := f.a.workflow.store.read(&saved); err != nil || !ok || len(saved.Services) != 1 || len(saved.UserAccess) != 1 {
-		t.Fatalf("pruned state not durable: err=%v services=%+v access=%+v", err, saved.Services, saved.UserAccess)
+	if ok, err := f.a.workflow.store.read(&saved); err != nil || !ok || len(saved.Services) != 1 || len(saved.UserAccess) != 1 || saved.Services[0].Destination != "1" {
+		t.Fatalf("explicit orphaned delete not durable: err=%v services=%+v access=%+v", err, saved.Services, saved.UserAccess)
 	}
 }
 

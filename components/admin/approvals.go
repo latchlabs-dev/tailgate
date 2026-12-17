@@ -74,18 +74,22 @@ type workloadPin struct {
 	Expiry      string `json:"expiry"`
 }
 type accessProposal struct {
-	UserAccess      []userServiceAccess `json:"user_access,omitempty"`
-	ClearUserAccess bool                `json:"clear_user_access,omitempty"`
-	Services        []serviceDefinition `json:"services,omitempty"`
-	ClearServices   bool                `json:"clear_services,omitempty"`
-	ID              string              `json:"id"`
-	Revision        uint64              `json:"revision"`
-	Inventory       string              `json:"inventory"`
-	Plan            accessPlan          `json:"plan"`
-	Comment         string              `json:"comment"`
-	Status          string              `json:"status"`
-	CreatedAt       string              `json:"created_at"`
-	Actor           string              `json:"actor"`
+	UserAccess        []userServiceAccess    `json:"user_access,omitempty"`
+	ClearUserAccess   bool                   `json:"clear_user_access,omitempty"`
+	Services          []serviceDefinition    `json:"services,omitempty"`
+	ClearServices     bool                   `json:"clear_services,omitempty"`
+	ServiceMigration  *serviceAutoAccessSync `json:"service_migration,omitempty"`
+	InventoryPolicy   *inventoryPolicy       `json:"inventory_policy,omitempty"`
+	SSHAccess         *[]sshAccessPin        `json:"ssh_access,omitempty"`
+	SSHIdentityAccess *[]sshIdentityAccess   `json:"ssh_identity_access,omitempty"`
+	ID                string                 `json:"id"`
+	Revision          uint64                 `json:"revision"`
+	Inventory         string                 `json:"inventory"`
+	Plan              accessPlan             `json:"plan"`
+	Comment           string                 `json:"comment"`
+	Status            string                 `json:"status"`
+	CreatedAt         string                 `json:"created_at"`
+	Actor             string                 `json:"actor"`
 }
 type workflowAudit struct {
 	At       string `json:"at"`
@@ -96,38 +100,44 @@ type workflowAudit struct {
 	Detail   string `json:"detail,omitempty"`
 }
 type workflowState struct {
-	InventoryGeneration string                       `json:"inventory_generation,omitempty"`
-	InventoryDigest     string                       `json:"inventory_digest,omitempty"`
-	InventoryExpires    int64                        `json:"inventory_expires,omitempty"`
-	InventoryOrigins    []inventoryAccessRule        `json:"inventory_origins,omitempty"`
-	InventoryGrants     []compiledGrant              `json:"inventory_grants,omitempty"`
-	UserAccess          []userServiceAccess          `json:"user_access,omitempty"`
-	Services            []serviceDefinition          `json:"services,omitempty"`
-	Version             int                          `json:"version"`
-	Revision            uint64                       `json:"revision"`
-	Plan                accessPlan                   `json:"plan"`
-	Receipts            map[string]deviceReceipt     `json:"receipts"`
-	Proposals           []accessProposal             `json:"proposals"`
-	Audit               []workflowAudit              `json:"audit"`
-	MemberAudit         []workflowAudit              `json:"member_audit,omitempty"`
-	PolicyHash          string                       `json:"policy_hash"`
-	Pending             string                       `json:"pending"`
-	Blocked             string                       `json:"blocked"`
-	BlockedDetail       string                       `json:"blocked_detail,omitempty"`
-	DenialVerified      bool                         `json:"denial_verified"`
-	LastPlan            *accessPlan                  `json:"last_plan,omitempty"`
-	EffectivePlan       *accessPlan                  `json:"effective_plan,omitempty"`
-	Quarantined         map[string]quarantinedDevice `json:"quarantined,omitempty"`
-	Degraded            string                       `json:"degraded,omitempty"`
-	WritesPaused        bool                         `json:"writes_paused,omitempty"`
-	Requests            []companyRequest             `json:"requests,omitempty"`
-	AutoExcluded        map[string]string            `json:"auto_excluded,omitempty"`
+	InventoryGeneration    string                       `json:"inventory_generation,omitempty"`
+	InventoryDigest        string                       `json:"inventory_digest,omitempty"`
+	InventoryExpires       int64                        `json:"inventory_expires,omitempty"`
+	InventoryOrigins       []inventoryAccessRule        `json:"inventory_origins,omitempty"`
+	InventoryGrants        []compiledGrant              `json:"inventory_grants,omitempty"`
+	InventoryPolicy        *inventoryPolicy             `json:"inventory_policy,omitempty"`
+	UserAccess             []userServiceAccess          `json:"user_access,omitempty"`
+	Services               []serviceDefinition          `json:"services,omitempty"`
+	SSHAccess              []sshAccessPin               `json:"ssh_access,omitempty"`
+	SSHIdentityAccess      []sshIdentityAccess          `json:"ssh_identity_access,omitempty"`
+	Version                int                          `json:"version"`
+	Revision               uint64                       `json:"revision"`
+	Plan                   accessPlan                   `json:"plan"`
+	Receipts               map[string]deviceReceipt     `json:"receipts"`
+	Proposals              []accessProposal             `json:"proposals"`
+	Audit                  []workflowAudit              `json:"audit"`
+	MemberAudit            []workflowAudit              `json:"member_audit,omitempty"`
+	PolicyHash             string                       `json:"policy_hash"`
+	Pending                string                       `json:"pending"`
+	Blocked                string                       `json:"blocked"`
+	BlockedDetail          string                       `json:"blocked_detail,omitempty"`
+	DenialVerified         bool                         `json:"denial_verified"`
+	LastPlan               *accessPlan                  `json:"last_plan,omitempty"`
+	EffectivePlan          *accessPlan                  `json:"effective_plan,omitempty"`
+	Quarantined            map[string]quarantinedDevice `json:"quarantined,omitempty"`
+	Degraded               string                       `json:"degraded,omitempty"`
+	WritesPaused           bool                         `json:"writes_paused,omitempty"`
+	Requests               []companyRequest             `json:"requests,omitempty"`
+	Invites                []companyInvite              `json:"invites,omitempty"`
+	AutoExcluded           map[string]string            `json:"auto_excluded,omitempty"`
+	CompanyRevokedExcluded map[string]string            `json:"company_revoked_excluded,omitempty"`
 }
 type workflow struct {
-	guardHeartbeat    string
-	inventoryAccess   *inventoryAccessConfig
-	sshAccess         []sshAccessPin
-	sshIdentityAccess []sshIdentityAccess
+	guardHeartbeat     string
+	inventoryAccess    *inventoryAccessConfig
+	inventoryLastError *inventoryError
+	sshAccess          []sshAccessPin
+	sshIdentityAccess  []sshIdentityAccess
 	// Lock hierarchy: opMu serializes multi-step Headscale transactions and
 	// must always be acquired before mu. Never acquire opMu while holding mu,
 	// and never hold mu across outbound Headscale HTTP calls or disk config reads.
@@ -139,19 +149,19 @@ type workflow struct {
 	state     workflowState
 }
 type pendingDevice struct {
-	TransferTo        string `json:"transfer_to,omitempty"`
-	ApprovalExpiry    string `json:"approval_expiry,omitempty"`
-	ExpiryDisabled    bool   `json:"expiry_disabled,omitempty"`
-	CanToggleExpiry   bool   `json:"can_toggle_expiry,omitempty"`
-	DeviceClass       string `json:"device_class,omitempty"`
-	ExcludeUserGrants bool   `json:"exclude_user_grants,omitempty"`
-	CanSetDeviceClass bool   `json:"can_set_device_class,omitempty"`
-	ID                string `json:"id"`
-	Name              string `json:"name"`
-	Email             string `json:"email"`
-	Eligible          bool   `json:"eligible"`
-	Reason            string `json:"reason"`
-	Approved          bool   `json:"approved"`
+	TransferTo           string           `json:"transfer_to,omitempty"`
+	ApprovalExpiry       string           `json:"approval_expiry,omitempty"`
+	ExpiryDisabled       bool             `json:"expiry_disabled,omitempty"`
+	CanToggleExpiry      bool             `json:"can_toggle_expiry,omitempty"`
+	DeviceClass          string           `json:"device_class,omitempty"`
+	ExcludeUserGrants    bool             `json:"exclude_user_grants,omitempty"`
+	CanSetDeviceClass    bool             `json:"can_set_device_class,omitempty"`
+	ID                   string           `json:"id"`
+	Name                 string           `json:"name"`
+	Email                string           `json:"email"`
+	Eligible             bool             `json:"eligible"`
+	Reason               string           `json:"reason"`
+	Approved             bool             `json:"approved"`
 	Quarantined          bool             `json:"quarantined,omitempty"`
 	QuarantineReason     string           `json:"quarantine_reason,omitempty"`
 	Readiness            *deviceReadiness `json:"readiness,omitempty"`
@@ -163,6 +173,9 @@ type workflowView struct {
 	InheritedUnverified  bool                         `json:"inherited_unverified,omitempty"`
 	Inherited            []inventoryAudience          `json:"inherited_access,omitempty"`
 	InventoryRules       []inventoryAccessRule        `json:"inventory_rules,omitempty"`
+	InventoryGroups      map[string][]string          `json:"inventory_groups,omitempty"`
+	InventoryBindings    []inventoryBindingView       `json:"inventory_bindings,omitempty"`
+	InventoryStatus      *inventoryStatusView         `json:"inventory_status,omitempty"`
 	InventoryUnavailable bool                         `json:"inventory_unavailable,omitempty"`
 	InventoryCounts      map[string]int               `json:"inventory_counts,omitempty"`
 	InventoryTags        map[string][]string          `json:"inventory_tags,omitempty"`
@@ -187,11 +200,50 @@ type workflowView struct {
 	Audit                []workflowAudit              `json:"audit"`
 	Owners               map[string]user              `json:"original_owners"`
 	Requests             []companyRequest             `json:"requests"`
+	Invites              []companyInvite              `json:"invites,omitempty"`
 	// SSH logins the applied plan activates, and those each pending proposal
 	// would activate, so reviewers see host-account access before approving.
 	SSHAccess     []sshAccessStatus            `json:"ssh_access"`
+	SSHRules      []sshRuleView                `json:"ssh_rules,omitempty"`
 	ProposalSSH   map[string][]sshAccessStatus `json:"proposal_ssh_access"`
 	ProposalEdges map[string]planEdgeDiff      `json:"proposal_edges,omitempty"`
+	ProposalDiffs map[string]planDiff          `json:"proposal_diffs,omitempty"`
+}
+
+type teamDiff struct {
+	Name           string   `json:"name"`
+	AddedDevices   []string `json:"added_devices"`
+	RemovedDevices []string `json:"removed_devices"`
+}
+
+type transportDiff struct {
+	Kind           string   `json:"kind"`
+	Destination    string   `json:"destination_id"`
+	AddedSources   []string `json:"added_sources"`
+	RemovedSources []string `json:"removed_sources"`
+}
+
+type deviceGrantDiff struct {
+	Destination    string   `json:"destination_id"`
+	Port           string   `json:"port"`
+	AddedDevices   []string `json:"added_devices"`
+	RemovedDevices []string `json:"removed_devices"`
+}
+
+type planDiff struct {
+	AddedDevices        []string             `json:"added_devices"`
+	RemovedDevices      []string             `json:"removed_devices"`
+	AddedTeams          []accessTeam         `json:"added_teams"`
+	RemovedTeams        []accessTeam         `json:"removed_teams"`
+	UpdatedTeams        []teamDiff           `json:"updated_teams"`
+	AddedGrants         []accessGrant        `json:"added_grants"`
+	RemovedGrants       []accessGrant        `json:"removed_grants"`
+	AddedDeviceGrants   []deviceServiceGrant `json:"added_device_grants"`
+	RemovedDeviceGrants []deviceServiceGrant `json:"removed_device_grants"`
+	UpdatedDeviceGrants []deviceGrantDiff    `json:"updated_device_grants"`
+	AddedTransport      []transportGrant     `json:"added_transport"`
+	RemovedTransport    []transportGrant     `json:"removed_transport"`
+	UpdatedTransport    []transportDiff      `json:"updated_transport"`
 }
 type compiledGrant struct {
 	Src []string         `json:"src"`
@@ -295,7 +347,7 @@ func loadWorkflow(path string) (*workflow, error) {
 			return nil, err
 		}
 	}
-	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.AutoExcluded) > 512 {
+	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.Invites) > 512 || len(w.state.AutoExcluded) > 512 || len(w.state.CompanyRevokedExcluded) > 512 {
 		w.store.close()
 		return nil, errors.New("invalid approval ledger")
 	}
@@ -307,7 +359,23 @@ func loadWorkflow(path string) (*workflow, error) {
 		w.store.close()
 		return nil, err
 	}
+	if err := validateSSHAccess(w.state.SSHAccess); err != nil {
+		w.store.close()
+		return nil, err
+	}
+	if err := w.validateSSHIdentityAccess(w.state.SSHIdentityAccess); err != nil {
+		w.store.close()
+		return nil, err
+	}
 	if err := validateCompanyRequests(w.state.Requests); err != nil {
+		w.store.close()
+		return nil, err
+	}
+	if err := validateCompanyInvites(w.state.Invites); err != nil {
+		w.store.close()
+		return nil, err
+	}
+	if err := w.state.InventoryPolicy.validate(); err != nil {
 		w.store.close()
 		return nil, err
 	}
@@ -315,6 +383,12 @@ func loadWorkflow(path string) (*workflow, error) {
 		if !idPattern.MatchString(id) || !sha256Hex.MatchString(fingerprint) {
 			w.store.close()
 			return nil, errors.New("invalid automatic admission exclusion")
+		}
+	}
+	for id, fingerprint := range w.state.CompanyRevokedExcluded {
+		if !idPattern.MatchString(id) || !sha256Hex.MatchString(fingerprint) {
+			w.store.close()
+			return nil, errors.New("invalid company revocation exclusion")
 		}
 	}
 	for id, receipt := range w.state.Receipts {
@@ -736,6 +810,242 @@ func sortGrantsByDigest(grants []accessGrant) {
 		grants[i] = item.grant
 	}
 }
+
+func diffStringSets(before, after []string) (added, removed []string) {
+	bSet := make(map[string]bool, len(before))
+	for _, s := range before {
+		bSet[s] = true
+	}
+	aSet := make(map[string]bool, len(after))
+	for _, s := range after {
+		aSet[s] = true
+	}
+	added = []string{}
+	removed = []string{}
+	for s := range aSet {
+		if !bSet[s] {
+			added = append(added, s)
+		}
+	}
+	for s := range bSet {
+		if !aSet[s] {
+			removed = append(removed, s)
+		}
+	}
+	slices.Sort(added)
+	slices.Sort(removed)
+	return added, removed
+}
+
+func canonicalGrantKey(g accessGrant) (accessGrant, string) {
+	cg := accessGrant{
+		Team:         g.Team,
+		Destinations: append([]string{}, g.Destinations...),
+		Ports:        append([]string{}, g.Ports...),
+	}
+	slices.Sort(cg.Destinations)
+	slices.Sort(cg.Ports)
+	return cg, cg.Team + "\x00" + strings.Join(cg.Destinations, ",") + "\x00" + strings.Join(cg.Ports, ",")
+}
+
+func compareGrants(a, b accessGrant) int {
+	if c := strings.Compare(a.Team, b.Team); c != 0 {
+		return c
+	}
+	if c := strings.Compare(strings.Join(a.Destinations, ","), strings.Join(b.Destinations, ",")); c != 0 {
+		return c
+	}
+	return strings.Compare(strings.Join(a.Ports, ","), strings.Join(b.Ports, ","))
+}
+
+func diffPlans(before, after accessPlan) planDiff {
+	addedDevices, removedDevices := diffStringSets(before.Devices, after.Devices)
+	out := planDiff{
+		AddedDevices:        addedDevices,
+		RemovedDevices:      removedDevices,
+		AddedTeams:          []accessTeam{},
+		RemovedTeams:        []accessTeam{},
+		UpdatedTeams:        []teamDiff{},
+		AddedGrants:         []accessGrant{},
+		RemovedGrants:       []accessGrant{},
+		AddedDeviceGrants:   []deviceServiceGrant{},
+		RemovedDeviceGrants: []deviceServiceGrant{},
+		UpdatedDeviceGrants: []deviceGrantDiff{},
+		AddedTransport:      []transportGrant{},
+		RemovedTransport:    []transportGrant{},
+		UpdatedTransport:    []transportDiff{},
+	}
+
+	beforeTeams := make(map[string][]string, len(before.Teams))
+	for _, t := range before.Teams {
+		devs := append([]string{}, t.Devices...)
+		slices.Sort(devs)
+		beforeTeams[t.Name] = devs
+	}
+	afterTeams := make(map[string][]string, len(after.Teams))
+	for _, t := range after.Teams {
+		devs := append([]string{}, t.Devices...)
+		slices.Sort(devs)
+		afterTeams[t.Name] = devs
+	}
+	for name, aDevs := range afterTeams {
+		bDevs, exists := beforeTeams[name]
+		if !exists {
+			out.AddedTeams = append(out.AddedTeams, accessTeam{Name: name, Devices: aDevs})
+			continue
+		}
+		added, removed := diffStringSets(bDevs, aDevs)
+		if len(added) > 0 || len(removed) > 0 {
+			out.UpdatedTeams = append(out.UpdatedTeams, teamDiff{
+				Name:           name,
+				AddedDevices:   added,
+				RemovedDevices: removed,
+			})
+		}
+	}
+	for name, bDevs := range beforeTeams {
+		if _, exists := afterTeams[name]; !exists {
+			out.RemovedTeams = append(out.RemovedTeams, accessTeam{Name: name, Devices: bDevs})
+		}
+	}
+	slices.SortFunc(out.AddedTeams, func(a, b accessTeam) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(out.RemovedTeams, func(a, b accessTeam) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(out.UpdatedTeams, func(a, b teamDiff) int { return strings.Compare(a.Name, b.Name) })
+
+	beforeGrants := make(map[string]accessGrant, len(before.Grants))
+	for _, g := range before.Grants {
+		cg, key := canonicalGrantKey(g)
+		beforeGrants[key] = cg
+	}
+	afterGrants := make(map[string]accessGrant, len(after.Grants))
+	for _, g := range after.Grants {
+		cg, key := canonicalGrantKey(g)
+		afterGrants[key] = cg
+	}
+	for key, g := range afterGrants {
+		if _, exists := beforeGrants[key]; !exists {
+			out.AddedGrants = append(out.AddedGrants, g)
+		}
+	}
+	for key, g := range beforeGrants {
+		if _, exists := afterGrants[key]; !exists {
+			out.RemovedGrants = append(out.RemovedGrants, g)
+		}
+	}
+	slices.SortFunc(out.AddedGrants, compareGrants)
+	slices.SortFunc(out.RemovedGrants, compareGrants)
+
+	type deviceGrantKey struct {
+		dst  string
+		port string
+	}
+	beforeDeviceGrants := make(map[deviceGrantKey]deviceServiceGrant, len(before.DeviceGrants))
+	for _, dg := range before.DeviceGrants {
+		devs := append([]string{}, dg.Devices...)
+		slices.Sort(devs)
+		beforeDeviceGrants[deviceGrantKey{dst: dg.Destination, port: dg.Port}] = deviceServiceGrant{
+			Destination: dg.Destination,
+			Port:        dg.Port,
+			Devices:     devs,
+		}
+	}
+	afterDeviceGrants := make(map[deviceGrantKey]deviceServiceGrant, len(after.DeviceGrants))
+	for _, dg := range after.DeviceGrants {
+		devs := append([]string{}, dg.Devices...)
+		slices.Sort(devs)
+		afterDeviceGrants[deviceGrantKey{dst: dg.Destination, port: dg.Port}] = deviceServiceGrant{
+			Destination: dg.Destination,
+			Port:        dg.Port,
+			Devices:     devs,
+		}
+	}
+	for key, aDg := range afterDeviceGrants {
+		bDg, exists := beforeDeviceGrants[key]
+		if !exists {
+			out.AddedDeviceGrants = append(out.AddedDeviceGrants, aDg)
+			continue
+		}
+		added, removed := diffStringSets(bDg.Devices, aDg.Devices)
+		if len(added) > 0 || len(removed) > 0 {
+			out.UpdatedDeviceGrants = append(out.UpdatedDeviceGrants, deviceGrantDiff{
+				Destination:    key.dst,
+				Port:           key.port,
+				AddedDevices:   added,
+				RemovedDevices: removed,
+			})
+		}
+	}
+	for key, bDg := range beforeDeviceGrants {
+		if _, exists := afterDeviceGrants[key]; !exists {
+			out.RemovedDeviceGrants = append(out.RemovedDeviceGrants, bDg)
+		}
+	}
+	slices.SortFunc(out.AddedDeviceGrants, func(a, b deviceServiceGrant) int {
+		return strings.Compare(a.Destination+"/"+a.Port, b.Destination+"/"+b.Port)
+	})
+	slices.SortFunc(out.RemovedDeviceGrants, func(a, b deviceServiceGrant) int {
+		return strings.Compare(a.Destination+"/"+a.Port, b.Destination+"/"+b.Port)
+	})
+	slices.SortFunc(out.UpdatedDeviceGrants, func(a, b deviceGrantDiff) int {
+		return strings.Compare(a.Destination+"/"+a.Port, b.Destination+"/"+b.Port)
+	})
+
+	type transportKey struct {
+		kind string
+		dst  string
+	}
+	beforeTransport := make(map[transportKey]transportGrant, len(before.Transport))
+	for _, tg := range before.Transport {
+		sources := append([]string{}, tg.Sources...)
+		slices.Sort(sources)
+		beforeTransport[transportKey{kind: tg.Kind, dst: tg.Destination}] = transportGrant{
+			Kind:        tg.Kind,
+			Sources:     sources,
+			Destination: tg.Destination,
+		}
+	}
+	afterTransport := make(map[transportKey]transportGrant, len(after.Transport))
+	for _, tg := range after.Transport {
+		sources := append([]string{}, tg.Sources...)
+		slices.Sort(sources)
+		afterTransport[transportKey{kind: tg.Kind, dst: tg.Destination}] = transportGrant{
+			Kind:        tg.Kind,
+			Sources:     sources,
+			Destination: tg.Destination,
+		}
+	}
+	for key, aTg := range afterTransport {
+		bTg, exists := beforeTransport[key]
+		if !exists {
+			out.AddedTransport = append(out.AddedTransport, aTg)
+			continue
+		}
+		added, removed := diffStringSets(bTg.Sources, aTg.Sources)
+		if len(added) > 0 || len(removed) > 0 {
+			out.UpdatedTransport = append(out.UpdatedTransport, transportDiff{
+				Kind:           key.kind,
+				Destination:    key.dst,
+				AddedSources:   added,
+				RemovedSources: removed,
+			})
+		}
+	}
+	for key, bTg := range beforeTransport {
+		if _, exists := afterTransport[key]; !exists {
+			out.RemovedTransport = append(out.RemovedTransport, bTg)
+		}
+	}
+	slices.SortFunc(out.AddedTransport, func(a, b transportGrant) int {
+		return strings.Compare(a.Kind+"/"+a.Destination, b.Kind+"/"+b.Destination)
+	})
+	slices.SortFunc(out.RemovedTransport, func(a, b transportGrant) int {
+		return strings.Compare(a.Kind+"/"+a.Destination, b.Kind+"/"+b.Destination)
+	})
+	slices.SortFunc(out.UpdatedTransport, func(a, b transportDiff) int {
+		return strings.Compare(a.Kind+"/"+a.Destination, b.Kind+"/"+b.Destination)
+	})
+	return out
+}
 func compileAccess(p accessPlan, receipts map[string]deviceReceipt) (string, error) {
 	v := compiledPolicy{TagOwners: map[string][]string{}, Grants: []compiledGrant{}}
 	for _, r := range receipts {
@@ -793,42 +1103,56 @@ func actor(s session) string {
 	}
 	return "private operator"
 }
+type prefetchedPolicy struct {
+	raw string
+	err error
+}
+
 func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return a.workflowSnapshotFromNodes(ctx, nodes)
+	return a.workflowSnapshotFromNodes(ctx, nodes, nil)
 }
-func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode) (*workflowView, error) {
-	return a.workflowSnapshotFromNodesWithPolicy(ctx, nodes, "", nil, false)
-}
-func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []approvalNode, prefetchedPolicy string, prefetchedPolicyErr error, hasPrefetchedPolicy bool) (*workflowView, error) {
+func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNode, prefetched *prefetchedPolicy) (*workflowView, error) {
 	w := a.workflow
-	// Perform outbound Headscale HTTP and inventory snapshot disk reads before
-	// taking w.mu.RLock so slow I/O can never stall workflow state writers.
+	// Perform outbound Headscale HTTP, policy parsing, and inventory snapshot
+	// disk reads before taking w.mu.RLock so slow I/O can never stall workflow
+	// state writers.
 	w.mu.RLock()
 	needPolicy := len(w.state.InventoryGrants) > 0
-	invCfg := w.inventoryAccess
+	invConfig := w.inventoryAccess
 	w.mu.RUnlock()
 
-	policyRaw := prefetchedPolicy
-	policyErr := prefetchedPolicyErr
-	policyAttempted := hasPrefetchedPolicy
-	if needPolicy && !policyAttempted {
-		policyRaw, policyErr = a.currentPolicy(ctx)
-		policyAttempted = true
+	var parsedPolicy parsedLivePolicy
+	if needPolicy {
+		var raw string
+		var err error
+		if prefetched != nil {
+			raw, err = prefetched.raw, prefetched.err
+		} else {
+			raw, err = a.currentPolicy(ctx)
+		}
+		if err == nil {
+			parsedPolicy = parseLivePolicy(raw)
+		}
 	}
+
 	now := time.Now()
 	var (
-		invSnapshot inventorySnapshot
-		invErr      error
-		guardOK     bool
+		invSnap   inventorySnapshot
+		invDigest string
+		snapErr   *inventoryError
+		guardOK   bool
+		guardMod  time.Time
+		guardErr  *inventoryError
 	)
-	if invCfg != nil {
-		invSnapshot, invErr = invCfg.load(now)
-		guardOK = w.guardReady(now)
+	if invConfig != nil {
+		invSnap, invDigest, snapErr = invConfig.loadDetailedCached(now)
+		guardOK, guardMod, guardErr = w.guardStatus(now)
 	}
+	inventory := inventoryDigest(nodes)
 
 	w.mu.RLock()
 	services := serviceInventory(w.state)
@@ -837,12 +1161,11 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...)}
-	if !policyAttempted && len(w.state.InventoryGrants) > 0 {
-		v.InheritedUnverified = true
-	} else {
-		v.Inherited, v.InheritedUnverified = w.inventoryAudienceFromPolicy(policyRaw, policyErr)
+	v := &workflowView{Users: w.permissionUsersWithAccess(nodes, services, access), ServiceAccess: access, Services: services, Revision: w.state.Revision, Inventory: inventory, Writes: a.o.accessWrites, Blocked: w.state.Blocked, BlockedDetail: w.state.BlockedDetail, DenialVerified: w.state.DenialVerified, Plan: w.state.Plan, LastPlan: w.state.LastPlan, EffectivePlan: w.state.EffectivePlan, Quarantined: w.state.Quarantined, Degraded: w.state.Degraded, WritesPaused: w.state.WritesPaused, Devices: []pendingDevice{}, Proposals: append([]accessProposal{}, w.state.Proposals...), Audit: append([]workflowAudit{}, w.state.Audit...), Owners: map[string]user{}, Requests: append([]companyRequest{}, w.state.Requests...), Invites: activeCompanyInvites(w.state.Invites, now)}
+	for i := range v.Users {
+		v.Users[i].Role = a.userRole(v.Users[i].Email)
 	}
+	v.Inherited, v.InheritedUnverified = w.inventoryAudience(parsedPolicy)
 	usersByID := map[string]*permissionUser{}
 	for i := range v.Users {
 		usersByID[v.Users[i].ID] = &v.Users[i]
@@ -859,29 +1182,12 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 			}
 		}
 	}
-	if invCfg != nil {
-		v.InventoryRules = invCfg.Rules
-		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-		v.InventoryUnavailable = invErr != nil || invSnapshot.Generated.Before(prior) || (invSnapshot.Generated.Equal(prior) && digest(invSnapshot) != w.state.InventoryDigest)
-		if !v.InventoryUnavailable {
-			v.InventoryTags = make(map[string][]string)
-			v.InventoryLabels = invSnapshot.Labels
-			v.InventoryCounts = make(map[string]int)
-			for _, tags := range invSnapshot.Devices {
-				for _, tag := range tags {
-					v.InventoryCounts[tag]++
-				}
-			}
-			effectiveDevices := w.effectiveBaselinePlan().Devices
-			for external, b := range invCfg.Bindings {
-				if invSnapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(effectiveDevices, b.Node) {
-					v.InventoryTags[b.Node] = invSnapshot.Devices[external]
-				}
-			}
-		}
+	if invConfig != nil {
+		v.InventoryRules, v.InventoryGroups, v.InventoryBindings, v.InventoryStatus, v.InventoryUnavailable, v.InventoryCounts, v.InventoryTags, v.InventoryLabels = w.buildInventoryView(nodes, invSnap, invDigest, snapErr, guardOK, guardMod, guardErr)
 	}
 	effectivePlan := w.effectiveBaselinePlan()
 	v.SSHAccess = w.sshAccessUnder(effectivePlan)
+	v.SSHRules = w.sshRuleViews(effectivePlan, w.state.Receipts)
 	activeInvGrants := w.activeInventoryGrantsFor(effectivePlan, w.state.InventoryGrants, w.state.InventoryExpires, guardOK, now)
 	grantCounts := activeGrantCounts(effectivePlan, activeInvGrants, v.SSHAccess, w.state.Receipts)
 	dupHostnames := duplicateHostnamesByNode(nodes)
@@ -931,11 +1237,13 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 	}
 	v.ProposalSSH = map[string][]sshAccessStatus{}
 	v.ProposalEdges = map[string]planEdgeDiff{}
+	v.ProposalDiffs = map[string]planDiff{}
 	for _, p := range w.state.Proposals {
 		if p.Status == "pending" {
-			v.ProposalSSH[p.ID] = w.sshAccessProjected(p.Plan, nodes)
+			v.ProposalSSH[p.ID] = w.sshAccessProjectedFor(p.Plan, nodes, p.SSHAccess, p.SSHIdentityAccess)
 			added, removed := diffPlanEdges(w.state.Plan, p.Plan)
 			v.ProposalEdges[p.ID] = planEdgeDiff{Added: added, Removed: removed}
+			v.ProposalDiffs[p.ID] = diffPlans(w.state.Plan, p.Plan)
 		}
 	}
 	// HTTP encoding happens after this lock is released. Never expose mutable
@@ -1090,6 +1398,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	p := w.state.Proposals[index]
 	p.Plan = copyPlan(p.Plan)
+	if p.InventoryPolicy != nil {
+		cp := cloneInventoryPolicy(*p.InventoryPolicy)
+		p.InventoryPolicy = &cp
+	}
 	revision := w.state.Revision
 	services := append([]serviceDefinition{}, w.state.Services...)
 	if p.Services != nil || p.ClearServices {
@@ -1103,6 +1415,16 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	if err := validateUserAccessAgainstServices(p.UserAccess, services); err != nil {
 		return err
+	}
+	if p.SSHAccess != nil {
+		if err := validateSSHAccess(*p.SSHAccess); err != nil {
+			return err
+		}
+	}
+	if p.SSHIdentityAccess != nil {
+		if err := w.validateSSHIdentityAccess(*p.SSHIdentityAccess); err != nil {
+			return err
+		}
 	}
 	if p.Revision != revision {
 		return errors.New("proposal revision is stale")
@@ -1128,6 +1450,67 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	if inventoryDigest(nodes) != p.Inventory {
 		return errors.New("device inventory changed; create and review a fresh proposal")
+	}
+	if p.InventoryPolicy != nil {
+		if w.inventoryAccess == nil {
+			return errors.New("inventory access is not configured")
+		}
+		if guardErr != nil {
+			return guardErr
+		}
+		snap, snapErr := w.inventoryAccess.loadDetailed(time.Now())
+		var snapPtr *inventorySnapshot
+		if snapErr == nil {
+			snapPtr = &snap
+		}
+		w.mu.Lock()
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			w.mu.Unlock()
+			return errors.New("workflow is blocked; reconcile first")
+		}
+		if w.state.WritesPaused {
+			w.mu.Unlock()
+			return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+		}
+		if p.Revision != w.state.Revision || index >= len(w.state.Proposals) || w.state.Proposals[index].ID != p.ID || w.state.Proposals[index].Status != "pending" {
+			w.mu.Unlock()
+			return errors.New("proposal revision is stale")
+		}
+		snapPtr, snapErr = w.checkSnapshotFreshness(snapPtr, snapErr)
+		if err := w.validateInventoryPolicyContext(p.InventoryPolicy, snapPtr, snapErr); err != nil {
+			w.mu.Unlock()
+			return err
+		}
+		normalized := normalizeInventoryPolicy(*p.InventoryPolicy)
+		candidate := w.state
+		candidate.InventoryPolicy = &normalized
+		candidate.Proposals = append([]accessProposal(nil), w.state.Proposals...)
+		candidate.Proposals[index].Status = "approved"
+		candidate.Revision++
+		candidate.Audit = append([]workflowAudit(nil), w.state.Audit...)
+		candidate.Audit = append(candidate.Audit, workflowAudit{
+			At:       time.Now().UTC().Format(time.RFC3339),
+			Actor:    who,
+			Action:   "inventory policy approved",
+			Proposal: p.ID,
+			Revision: candidate.Revision,
+		})
+		if len(candidate.Audit) > 512 {
+			candidate.Audit = candidate.Audit[len(candidate.Audit)-512:]
+		}
+		if encoded, err := json.MarshalIndent(candidate, "", "  "); err != nil || len(encoded) > maxResponse-4096 {
+			w.mu.Unlock()
+			return errors.New("inventory policy exceeds approval ledger capacity")
+		}
+		err := w.store.write(candidate)
+		if err == nil {
+			w.state = candidate
+		}
+		w.mu.Unlock()
+		if err != nil {
+			return errors.New("inventory policy persistence could not be confirmed")
+		}
+		return a.reconcileWorkflow(ctx, false, who)
 	}
 	w.mu.RLock()
 	if p.UserAccess == nil && !p.ClearUserAccess && len(w.state.UserAccess) > 0 {
@@ -1289,7 +1672,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			err = validatePlan(&effectivePlan, nodes, w)
 		}
 		if err == nil {
-			final, err = w.compileAccess(effectivePlan)
+			final, err = w.compileAccessWithSSH(effectivePlan, w.allSSHAccess(p.SSHAccess), w.allSSHIdentityAccess(p.SSHIdentityAccess))
 		}
 		w.mu.RUnlock()
 	}
@@ -1304,6 +1687,14 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	w.mu.Lock()
 	w.state.Plan = p.Plan
+	if len(w.state.CompanyRevokedExcluded) > 0 {
+		for _, id := range p.Plan.Devices {
+			delete(w.state.CompanyRevokedExcluded, id)
+		}
+		if len(w.state.CompanyRevokedExcluded) == 0 {
+			w.state.CompanyRevokedExcluded = nil
+		}
+	}
 	if hasQuarantined {
 		nextQ := map[string]quarantinedDevice{}
 		for qid, q := range w.state.Quarantined {
@@ -1332,6 +1723,19 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	if p.UserAccess != nil || p.ClearUserAccess {
 		w.state.UserAccess = p.UserAccess
+	}
+	if p.ServiceMigration != nil {
+		if p.ServiceMigration.Target == nil {
+			w.state.Requests, w.state.Invites = clearCompanyAutoAccess(w.state.Requests, w.state.Invites, p.ServiceMigration.OrigDestination, p.ServiceMigration.OrigPort)
+		} else {
+			w.state.Requests, w.state.Invites = syncCompanyAutoAccessOnUpdate(w.state.Requests, w.state.Invites, p.ServiceMigration.OrigDestination, p.ServiceMigration.OrigPort, *p.ServiceMigration.Target)
+		}
+	}
+	if p.SSHAccess != nil {
+		w.state.SSHAccess = slices.Clone(*p.SSHAccess)
+	}
+	if p.SSHIdentityAccess != nil {
+		w.state.SSHIdentityAccess = slices.Clone(*p.SSHIdentityAccess)
 	}
 	w.state.PolicyHash, _ = canonicalPolicy(final)
 	w.state.Pending = ""
@@ -1375,6 +1779,10 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		OriginalPort        string            `json:"original_port"`
 		UserIDs             []string          `json:"user_ids"`
 		Service             serviceDefinition `json:"service"`
+		SSHOperation        string            `json:"ssh_operation"`
+		SSHRule             *sshRuleRequest   `json:"ssh_rule"`
+		SSHTarget           *sshRuleRequest   `json:"ssh_target"`
+		InventoryPolicy     *inventoryPolicy  `json:"inventory_policy"`
 		Revision            uint64            `json:"revision"`
 		Inventory           string            `json:"inventory"`
 		Plan                accessPlan        `json:"plan"`
@@ -1431,7 +1839,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			response["added_edges"] = res.AddedEdges
 			response["removed_edges"] = res.RemovedEdges
 		}
-	case "/api/workflow/propose", "/api/workflow/service-propose":
+	case "/api/workflow/propose", "/api/workflow/service-propose", "/api/workflow/ssh-propose":
 		w.mu.RLock()
 		blocked := w.state.Blocked != ""
 		paused := w.state.WritesPaused
@@ -1465,9 +1873,20 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			w.mu.Unlock()
 			break
 		}
-		var userAccess []userServiceAccess
+		var (
+			userAccess        []userServiceAccess
+			sshAccess         *[]sshAccessPin
+			sshIdentityAccess *[]sshIdentityAccess
+		)
 		if r.URL.Path == "/api/workflow/service-propose" {
 			in.Plan, userAccess, err = a.servicePermissionPlan(nodes, in.Destination, in.Port, in.UserIDs)
+			if err != nil {
+				w.mu.Unlock()
+				break
+			}
+		} else if r.URL.Path == "/api/workflow/ssh-propose" {
+			in.Plan = copyPlan(w.state.Plan)
+			sshAccess, sshIdentityAccess, err = w.proposeSSHRule(nodes, in.SSHOperation, in.SSHRule, in.SSHTarget)
 			if err != nil {
 				w.mu.Unlock()
 				break
@@ -1481,7 +1900,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		if userAccess == nil && len(w.state.UserAccess) > 0 {
 			in.Plan = compileUserServices(in.Plan, w.state.UserAccess, nodes, w)
 		}
-		if r.URL.Path == "/api/workflow/service-propose" && len(w.state.Quarantined) > 0 {
+		if (r.URL.Path == "/api/workflow/service-propose" || r.URL.Path == "/api/workflow/ssh-propose") && len(w.state.Quarantined) > 0 {
 			if err = canonicalizePlan(&in.Plan); err != nil {
 				w.mu.Unlock()
 				break
@@ -1498,29 +1917,311 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			w.mu.Unlock()
 			break
 		}
+		candidate := w.state
+		proposals := make([]accessProposal, 0, len(w.state.Proposals)+1)
 		if len(w.state.Proposals) >= 128 {
-			pruned := []accessProposal{}
 			for _, p := range w.state.Proposals {
 				if p.Status == "pending" {
-					pruned = append(pruned, p)
+					proposals = append(proposals, p)
 				}
 			}
-			w.state.Proposals = pruned
+		} else {
+			proposals = append(proposals, w.state.Proposals...)
 		}
-		if len(w.state.Proposals) >= 128 {
+		if len(proposals) >= 128 {
 			err = errors.New("pending proposal limit reached")
 			w.mu.Unlock()
 			break
 		}
 		id := randomToken()
+		planDiffResult := diffPlans(w.state.Plan, in.Plan)
 		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, in.Plan)
-		w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
-		w.record(actor(s), "proposed", id)
-		err = w.store.write(w.state)
+		projectedSSH := w.sshAccessProjectedFor(in.Plan, nodes, sshAccess, sshIdentityAccess)
+		candidate.Proposals = append(proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, SSHAccess: sshAccess, SSHIdentityAccess: sshIdentityAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
+		audit := make([]workflowAudit, 0, len(w.state.Audit)+1)
+		audit = append(audit, w.state.Audit...)
+		audit = append(audit, workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: actor(s), Action: "proposed", Proposal: id, Revision: candidate.Revision})
+		if len(audit) > 512 {
+			audit = audit[len(audit)-512:]
+		}
+		candidate.Audit = audit
+		encoded, marshalErr := json.MarshalIndent(candidate, "", "  ")
+		if marshalErr != nil {
+			err = marshalErr
+			w.mu.Unlock()
+			break
+		}
+		if len(encoded) > maxResponse-4096 {
+			err = errors.New("workflow ledger capacity exceeded")
+			w.mu.Unlock()
+			break
+		}
+		if err = w.store.write(candidate); err == nil {
+			w.state = candidate
+		}
 		w.mu.Unlock()
 		response["proposal_id"] = id
+		response["diff"] = planDiffResult
 		response["added_edges"] = addedEdges
 		response["removed_edges"] = removedEdges
+		response["projected_ssh"] = projectedSSH
+	case "/api/workflow/device-approve":
+		if !idPattern.MatchString(in.ID) {
+			err = errors.New("invalid device")
+			break
+		}
+		if len(in.Comment) > 512 {
+			err = errors.New("comment exceeds 512 characters")
+			break
+		}
+		w.mu.RLock()
+		blocked := w.state.Blocked != ""
+		paused := w.state.WritesPaused
+		w.mu.RUnlock()
+		if blocked {
+			err = errors.New("workflow is blocked; reconcile first")
+			break
+		}
+		if paused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			break
+		}
+		var nodes []approvalNode
+		nodes, err = a.approvalInventory(ctx)
+		if err != nil {
+			break
+		}
+		w.mu.Lock()
+		if w.state.Blocked != "" {
+			err = errors.New("workflow is blocked; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if w.state.WritesPaused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if in.Revision != w.state.Revision || in.Inventory != inventoryDigest(nodes) {
+			err = errors.New("inventory or revision changed; refresh before proposing")
+			w.mu.Unlock()
+			break
+		}
+		var target approvalNode
+		foundNode := false
+		for _, n := range nodes {
+			if n.ID == in.ID {
+				target = n
+				foundNode = true
+				break
+			}
+		}
+		if !foundNode {
+			err = errors.New("device not found")
+			w.mu.Unlock()
+			break
+		}
+		if slices.Contains(w.state.Plan.Devices, in.ID) {
+			err = errors.New("device is already approved")
+			w.mu.Unlock()
+			break
+		}
+		if ok, reason := w.eligible(target); !ok {
+			err = fmt.Errorf("device %s: %s", target.ID, reason)
+			w.mu.Unlock()
+			break
+		}
+		candidatePlan := clonePlan(w.state.Plan)
+		candidatePlan.Devices = append(candidatePlan.Devices, in.ID)
+		if len(w.state.UserAccess) > 0 {
+			candidatePlan = compileUserServices(candidatePlan, w.state.UserAccess, nodes, w)
+		}
+		if len(w.state.Quarantined) > 0 {
+			if err = canonicalizePlan(&candidatePlan); err != nil {
+				w.mu.Unlock()
+				break
+			}
+			effectiveCandidate := copyPlan(candidatePlan)
+			for qid := range w.state.Quarantined {
+				effectiveCandidate = withoutDevice(effectiveCandidate, qid)
+			}
+			if err = validatePlan(&effectiveCandidate, nodes, w); err != nil {
+				w.mu.Unlock()
+				break
+			}
+		} else if err = validatePlan(&candidatePlan, nodes, w); err != nil {
+			w.mu.Unlock()
+			break
+		}
+		proposals := slices.Clone(w.state.Proposals)
+		if len(proposals) >= 128 {
+			pruned := make([]accessProposal, 0, len(proposals))
+			for _, p := range proposals {
+				if p.Status == "pending" {
+					pruned = append(pruned, p)
+				}
+			}
+			proposals = pruned
+		}
+		if len(proposals) >= 128 {
+			err = errors.New("pending proposal limit reached")
+			w.mu.Unlock()
+			break
+		}
+		displayName := target.GivenName
+		if displayName == "" {
+			displayName = target.Name
+		}
+		comment := strings.TrimSpace(in.Comment)
+		if comment == "" {
+			comment = fmt.Sprintf("Approve device %s (#%s)", displayName, target.ID)
+		}
+		id := randomToken()
+		planDiffResult := diffPlans(w.state.Plan, candidatePlan)
+		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, candidatePlan)
+		sshProjected := w.sshAccessProjected(candidatePlan, nodes)
+		proposals = append(proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: candidatePlan, Comment: comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
+		audit := append(slices.Clone(w.state.Audit), workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: actor(s), Action: "proposed", Proposal: id, Revision: w.state.Revision})
+		if len(audit) > 512 {
+			audit = audit[len(audit)-512:]
+		}
+		candidate := w.state
+		candidate.Proposals = proposals
+		candidate.Audit = audit
+		err = w.store.write(candidate)
+		if err == nil {
+			w.state = candidate
+		}
+		w.mu.Unlock()
+		response["proposal_id"] = id
+		response["diff"] = planDiffResult
+		response["added_edges"] = addedEdges
+		response["removed_edges"] = removedEdges
+		response["ssh_access"] = sshProjected
+	case "/api/workflow/inventory-propose":
+		if w.inventoryAccess == nil {
+			err = errors.New("inventory access is not configured")
+			break
+		}
+		w.mu.RLock()
+		blocked := w.state.Blocked != "" || w.state.Pending != ""
+		paused := w.state.WritesPaused
+		w.mu.RUnlock()
+		if blocked {
+			err = errors.New("workflow is blocked; reconcile first")
+			break
+		}
+		if paused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			break
+		}
+		var nodes []approvalNode
+		nodes, err = a.approvalInventory(ctx)
+		if err != nil {
+			break
+		}
+		snap, snapErr := w.inventoryAccess.loadDetailed(time.Now())
+		var snapPtr *inventorySnapshot
+		if snapErr == nil {
+			snapPtr = &snap
+		}
+		w.mu.Lock()
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			err = errors.New("workflow is blocked; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if w.state.WritesPaused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if in.Revision != w.state.Revision || in.Inventory != inventoryDigest(nodes) {
+			err = errors.New("inventory or revision changed; refresh before proposing")
+			w.mu.Unlock()
+			break
+		}
+		if len(in.Comment) > 512 {
+			err = errors.New("comment exceeds 512 characters")
+			w.mu.Unlock()
+			break
+		}
+		snapPtr, snapErr = w.checkSnapshotFreshness(snapPtr, snapErr)
+		if err = w.validateInventoryPolicyContext(in.InventoryPolicy, snapPtr, snapErr); err != nil {
+			w.mu.Unlock()
+			break
+		}
+		normalized := normalizeInventoryPolicy(*in.InventoryPolicy)
+		candidate := w.state
+		if len(w.state.Proposals) >= 128 {
+			pruned := make([]accessProposal, 0, len(w.state.Proposals)+1)
+			for _, p := range w.state.Proposals {
+				if p.Status == "pending" {
+					pruned = append(pruned, p)
+				}
+			}
+			candidate.Proposals = pruned
+		} else {
+			candidate.Proposals = append([]accessProposal(nil), w.state.Proposals...)
+		}
+		if len(candidate.Proposals) >= 128 {
+			err = errors.New("pending proposal limit reached")
+			w.mu.Unlock()
+			break
+		}
+		id := randomToken()
+		proposal := accessProposal{
+			ID:              id,
+			Revision:        w.state.Revision,
+			Inventory:       in.Inventory,
+			Plan:            copyPlan(w.state.Plan),
+			InventoryPolicy: &normalized,
+			Comment:         in.Comment,
+			Status:          "pending",
+			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+			Actor:           actor(s),
+		}
+		candidate.Proposals = append(candidate.Proposals, proposal)
+		candidate.Audit = append([]workflowAudit(nil), w.state.Audit...)
+		candidate.Audit = append(candidate.Audit, workflowAudit{
+			At:       time.Now().UTC().Format(time.RFC3339),
+			Actor:    actor(s),
+			Action:   "inventory policy proposed",
+			Proposal: id,
+			Revision: candidate.Revision,
+		})
+		if len(candidate.Audit) > 512 {
+			candidate.Audit = candidate.Audit[len(candidate.Audit)-512:]
+		}
+		if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
+			err = errors.New("inventory policy proposal exceeds approval ledger capacity")
+			w.mu.Unlock()
+			break
+		}
+		err = w.store.write(candidate)
+		if err == nil {
+			w.state = candidate
+			response["proposal_id"] = id
+		}
+		w.mu.Unlock()
+	case "/api/workflow/inventory-sync":
+		if w.inventoryAccess == nil {
+			err = errors.New("inventory access is not configured")
+			break
+		}
+		w.mu.RLock()
+		blocked := w.state.Blocked != "" || w.state.Pending != ""
+		paused := w.state.WritesPaused
+		w.mu.RUnlock()
+		if blocked {
+			err = errors.New("workflow is blocked; reconcile first")
+			break
+		}
+		if paused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			break
+		}
+		err = a.reconcileWorkflow(ctx, false, actor(s))
 	case "/api/workflow/approve":
 		err = a.applyProposal(ctx, in.ID, actor(s))
 	case "/api/workflow/reject":
@@ -1593,9 +2294,15 @@ func (a *app) withdrawDevices(ctx context.Context, ids []string) error {
 	return a.withdrawDevicesLocked(bounded, ids, "private administrator")
 }
 func (a *app) withdrawDeviceLocked(ctx context.Context, id, who string) error {
-	return a.withdrawDevicesLocked(ctx, []string{id}, who)
+	return a.withdrawDevicesLockedWithScope(ctx, []string{id}, who, false)
+}
+func (a *app) withdrawCompanyRevokedDeviceLocked(ctx context.Context, id, who string) error {
+	return a.withdrawDevicesLockedWithScope(ctx, []string{id}, who, true)
 }
 func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who string) error {
+	return a.withdrawDevicesLockedWithScope(ctx, ids, who, false)
+}
+func (a *app) withdrawDevicesLockedWithScope(ctx context.Context, ids []string, who string, companyRevoked bool) error {
 	w := a.workflow
 	var unique []string
 	seen := make(map[string]struct{}, len(ids))
@@ -1657,17 +2364,9 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 	}
 	w.mu.Lock()
 	w.state.Plan = plan
-	targetSet := make(map[string]bool, len(targets))
 	for _, id := range targets {
-		targetSet[id] = true
 		delete(w.state.Quarantined, id)
 	}
-	w.state.Services = slices.DeleteFunc(append([]serviceDefinition{}, w.state.Services...), func(s serviceDefinition) bool {
-		return targetSet[s.Destination]
-	})
-	w.state.UserAccess = slices.DeleteFunc(append([]userServiceAccess{}, w.state.UserAccess...), func(u userServiceAccess) bool {
-		return targetSet[u.Destination]
-	})
 	if len(w.state.Quarantined) == 0 {
 		w.state.Quarantined = nil
 		w.state.EffectivePlan = nil
@@ -1683,6 +2382,17 @@ func (a *app) withdrawDevicesLocked(ctx context.Context, ids []string, who strin
 				w.state.AutoExcluded = map[string]string{}
 			}
 			w.state.AutoExcluded[id] = receipt.Fingerprint
+			if companyRevoked && !receipt.Workload && !receipt.excludesUserGrants() {
+				if w.state.CompanyRevokedExcluded == nil {
+					w.state.CompanyRevokedExcluded = map[string]string{}
+				}
+				w.state.CompanyRevokedExcluded[id] = receipt.Fingerprint
+			} else if len(w.state.CompanyRevokedExcluded) > 0 {
+				delete(w.state.CompanyRevokedExcluded, id)
+				if len(w.state.CompanyRevokedExcluded) == 0 {
+					w.state.CompanyRevokedExcluded = nil
+				}
+			}
 			// An exception belongs only to the approval that was withdrawn.
 			receipt.ExpiryDisabled = false
 			if receipt.PendingRenewal != "" {

@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestServiceCatalogDoesNotGrantAccessAndUsesRevisionGuard(t *testing.T) {
@@ -538,6 +541,177 @@ func TestServiceUpdatePrivilegedEdgeCases(t *testing.T) {
 	}
 	if f.policy != policyBeforeDirectUnpriv || isPrivilegedService(f.a.workflow.state.Services, "2", "tcp:22") {
 		t.Fatal("direct unprivilege did not update catalog without policy change")
+	}
+}
+
+func TestServiceLifecycleSynchronizesCompanyAutoAccessAndPreservesRevokedCatalog(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+
+	// Save a service on node 2 tcp:443.
+	v, _ := f.a.workflowSnapshot(context.Background())
+	if r := f.request("service-save", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"service":   serviceDefinition{Name: "Portal", Destination: "2", Port: "tcp:443"},
+	}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+
+	// Attach an approved companyRequest AND pending companyInvite with AutoAccess to (2, tcp:443),
+	// and run admitApprovedCompanyDevices so node 1 gets the company-* team grant.
+	now := time.Now().UTC()
+	req := approvedCompanyRequest("alice@example.com", "subject-1", &companyAccess{
+		Service:       "Portal",
+		DestinationID: "2",
+		Port:          "tcp:443",
+	})
+	inv := companyInvite{
+		ID:        randomToken(),
+		Email:     "newbie@example.com",
+		InvitedBy: "admin@example.com",
+		CreatedAt: now.Format(time.RFC3339),
+		ExpiresAt: now.Add(24 * time.Hour).Format(time.RFC3339),
+		AutoAccess: &companyAccess{
+			Service:       "Portal",
+			DestinationID: "2",
+			Port:          "tcp:443",
+		},
+	}
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Requests = []companyRequest{req}
+	f.a.workflow.state.Invites = []companyInvite{inv}
+	if err := f.a.workflow.store.write(f.a.workflow.state); err != nil {
+		f.a.workflow.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.a.workflow.mu.Unlock()
+
+	if err := f.a.admitApprovedCompanyDevices(context.Background()); err != nil {
+		t.Fatalf("initial admitApprovedCompanyDevices failed: %v", err)
+	}
+	if !planHasSource(f.a.workflow.state.Plan, "1", "2", "tcp:443") {
+		t.Fatal("expected company auto-access grant on 2 tcp:443")
+	}
+
+	// 1. Migrate service from tcp:443 -> tcp:8443 with a >64-char name; verify AutoAccess updates
+	//    on both Request and Invite, passes ledger validation, and subsequent auto-admission succeeds.
+	longName := strings.Repeat("Portal-", 10) + "Edge" // 74 chars (>64, <=80)
+	v, _ = f.a.workflowSnapshot(context.Background())
+	r := f.request("service-update", map[string]any{
+		"revision":                v.Revision,
+		"inventory":               v.Inventory,
+		"original_destination_id": "2",
+		"original_port":           "tcp:443",
+		"service":                 serviceDefinition{Name: longName, Destination: "2", Port: "tcp:8443"},
+	})
+	if r.Code != 200 {
+		t.Fatalf("service-update migrate failed: %d %s", r.Code, r.Body.String())
+	}
+	var updResp struct {
+		ProposalID string `json:"proposal_id"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &updResp)
+	if updResp.ProposalID == "" {
+		t.Fatal("expected proposal for active company-grant migration")
+	}
+	if r := f.request("approve", map[string]string{"id": updResp.ProposalID}); r.Code != 200 {
+		t.Fatalf("approve migration failed: %d %s", r.Code, r.Body.String())
+	}
+	if err := validateCompanyRequests(f.a.workflow.state.Requests); err != nil {
+		t.Fatalf("requests invalid after migration: %v", err)
+	}
+	if err := validateCompanyInvites(f.a.workflow.state.Invites); err != nil {
+		t.Fatalf("invites invalid after migration: %v", err)
+	}
+	if got := f.a.workflow.state.Requests[0].AutoAccess; got == nil || got.Port != "tcp:8443" || len(got.Service) > 64 {
+		t.Fatalf("expected migrated request AutoAccess on tcp:8443 with <=64 name, got %+v", got)
+	}
+	if got := f.a.workflow.state.Invites[0].AutoAccess; got == nil || got.Port != "tcp:8443" || len(got.Service) > 64 {
+		t.Fatalf("expected migrated invite AutoAccess on tcp:8443 with <=64 name, got %+v", got)
+	}
+	// Re-running auto-admission must succeed cleanly without "differs from the approved company request".
+	if err := f.a.admitApprovedCompanyDevices(context.Background()); err != nil {
+		t.Fatalf("admitApprovedCompanyDevices after migration failed: %v", err)
+	}
+	if planHasSource(f.a.workflow.state.Plan, "1", "2", "tcp:443") || !planHasSource(f.a.workflow.state.Plan, "1", "2", "tcp:8443") {
+		t.Fatalf("unexpected plan after migration + auto-admission: %+v", f.a.workflow.state.Plan.Grants)
+	}
+
+	// 2. Delete the migrated service; verify AutoAccess is cleared and auto-admission does NOT resurrect it.
+	v, _ = f.a.workflowSnapshot(context.Background())
+	r = f.request("service-delete", map[string]any{
+		"revision":       v.Revision,
+		"inventory":      v.Inventory,
+		"destination_id": "2",
+		"port":           "tcp:8443",
+	})
+	if r.Code != 200 {
+		t.Fatalf("service-delete failed: %d %s", r.Code, r.Body.String())
+	}
+	var delResp struct {
+		ProposalID string `json:"proposal_id"`
+	}
+	_ = json.Unmarshal(r.Body.Bytes(), &delResp)
+	if delResp.ProposalID == "" {
+		t.Fatal("expected proposal for active service deletion")
+	}
+	if r := f.request("approve", map[string]string{"id": delResp.ProposalID}); r.Code != 200 {
+		t.Fatalf("approve delete failed: %d %s", r.Code, r.Body.String())
+	}
+	if f.a.workflow.state.Requests[0].AutoAccess != nil || f.a.workflow.state.Invites[0].AutoAccess != nil {
+		t.Fatalf("expected AutoAccess cleared after delete, req=%+v inv=%+v", f.a.workflow.state.Requests[0].AutoAccess, f.a.workflow.state.Invites[0].AutoAccess)
+	}
+	if err := f.a.admitApprovedCompanyDevices(context.Background()); err != nil {
+		t.Fatalf("admitApprovedCompanyDevices after delete failed: %v", err)
+	}
+	if planHasSource(f.a.workflow.state.Plan, "1", "2", "tcp:8443") {
+		t.Fatal("deleted service grant was resurrected by admitApprovedCompanyDevices")
+	}
+
+	// 3. Device withdrawal must preserve catalog Services and UserAccess (user access survives withdrawal).
+	alice := permissionIdentity("accounts.google.com/subject-1")
+	v, _ = f.a.workflowSnapshot(context.Background())
+	if r := f.request("service-save", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"service":   serviceDefinition{Name: "Persistent App", Destination: "2", Port: "tcp:9443"},
+	}); r.Code != 200 {
+		t.Fatal(r.Body.String())
+	}
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.UserAccess = []userServiceAccess{{Destination: "2", Port: "tcp:9443", Users: []string{alice}}}
+	f.a.workflow.mu.Unlock()
+	if err := f.a.withdrawDevice(context.Background(), "2"); err != nil {
+		t.Fatalf("withdrawDevice failed: %v", err)
+	}
+	if len(f.a.workflow.state.Services) != 1 || len(f.a.workflow.state.UserAccess) != 1 {
+		t.Fatalf("withdrawDevice wiped Services or UserAccess: services=%+v access=%+v", f.a.workflow.state.Services, f.a.workflow.state.UserAccess)
+	}
+}
+
+func TestServiceStoreWriteFailureLeavesEmptySlicesUntouched(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	if len(f.a.workflow.state.Services) != 0 {
+		t.Fatalf("expected empty initial Services, got %+v", f.a.workflow.state.Services)
+	}
+	revBefore := f.a.workflow.state.Revision
+	v, _ := f.a.workflowSnapshot(context.Background())
+
+	// Make store write fail.
+	f.a.workflow.store.path = filepath.Join(t.TempDir(), "missing-dir", "ledger.json")
+	r := f.request("service-save", map[string]any{
+		"revision":  v.Revision,
+		"inventory": v.Inventory,
+		"service":   serviceDefinition{Name: "ShouldNotPersist", Destination: "2", Port: "tcp:443"},
+	})
+	if r.Code != 409 {
+		t.Fatalf("expected 409 on store.write failure, got %d %s", r.Code, r.Body.String())
+	}
+	if len(f.a.workflow.state.Services) != 0 || f.a.workflow.state.Revision != revBefore {
+		t.Fatalf("failed store.write polluted in-memory Services or Revision: services=%+v rev=%d (want %d)",
+			f.a.workflow.state.Services, f.a.workflow.state.Revision, revBefore)
 	}
 }
 
