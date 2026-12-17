@@ -3099,6 +3099,208 @@ dialog > h2 {
   color: #6b460e;
   background: #fffbeb;
 }
+.access-workspace-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 9px;
+  background: #eef1eb;
+  border: 1px solid var(--line);
+  overflow-x: auto;
+}
+.access-workspace-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: #3a4037;
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 560;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.access-workspace-tab:hover {
+  background: #f8faf6;
+  color: #242622;
+}
+.access-workspace-tab[aria-selected="true"] {
+  background: #fff;
+  color: #1d4a36;
+  border-color: #cfd8ca;
+  font-weight: 650;
+  box-shadow: 0 1px 2px rgba(27, 37, 25, 0.08);
+}
+.access-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  background: #e5ebe0;
+  color: #323a2f;
+}
+.access-tab-count.attention {
+  background: #991b1b;
+  color: #fff;
+}
+.access-tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.access-tab-panel[hidden] {
+  display: none;
+}
+.access-tab-panel > .card {
+  margin-bottom: 0;
+}
+.proposal-risk-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 7px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(36, 38, 34, 0.12);
+  background: #fff;
+}
+.proposal-risk-bar.risk-bar-high {
+  background: #fef2f2;
+  border-color: #f4b8b8;
+}
+.proposal-risk-bar.risk-bar-medium {
+  background: #fffbeb;
+  border-color: #ecd08b;
+}
+.proposal-risk-bar.risk-bar-low {
+  background: #eefaf2;
+  border-color: #b7e2c5;
+}
+.proposal-risk-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.risk-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 720;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.risk-badge.risk-high {
+  background: #991b1b;
+  color: #fff;
+}
+.risk-badge.risk-medium {
+  background: #92400e;
+  color: #fff;
+}
+.risk-badge.risk-low {
+  background: #166534;
+  color: #fff;
+}
+.proposal-risk-reason {
+  font-size: 12.5px;
+  font-weight: 560;
+  color: #242622;
+}
+.proposal-risk-bar.risk-bar-high .proposal-risk-reason {
+  color: #7f1d1d;
+}
+.proposal-risk-bar.risk-bar-medium .proposal-risk-reason {
+  color: #6b460e;
+}
+.proposal-risk-bar.risk-bar-low .proposal-risk-reason {
+  color: #14532d;
+}
+.proposal-risk-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.risk-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+.risk-chip-add {
+  background: #dcfce7;
+  color: #14532d;
+  border-color: #9edcb4;
+}
+.risk-chip-rem {
+  background: #fee2e2;
+  color: #991b1b;
+  border-color: #f4b8b8;
+}
+.risk-chip-ssh {
+  background: #fef3c7;
+  color: #7a4b00;
+  border-color: #e6c678;
+}
+.risk-chip-skip {
+  background: #f3eefe;
+  color: #5b21b6;
+  border-color: #d2c1f7;
+}
+.risk-chip-muted {
+  background: #f1f3ee;
+  color: #4a5248;
+  border-color: #d9dfd4;
+}
+.proposal-details-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.proposal-details-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.proposal-details-btn {
+  border: 1px solid rgba(36, 38, 34, 0.18);
+  border-radius: 6px;
+  background: #fff;
+  color: #242622;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.proposal-details-btn:hover {
+  background: #f5f7f3;
+  border-color: #9ba595;
+}
+.proposal-impact-grid[hidden] {
+  display: none;
+}
 .access-section-card {
   padding: 12px 14px;
 }

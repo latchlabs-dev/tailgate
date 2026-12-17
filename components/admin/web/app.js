@@ -27,6 +27,7 @@ let data = null,
   showAllRequests = false,
   accessDeviceQuery = "",
   accessDeviceFilter = "all",
+  accessActiveTab = "",
   auditQuery = "",
   auditCategory = "all",
   auditAction = "all",
@@ -479,6 +480,7 @@ function clearProtectedState() {
   showAllRequests = false;
   accessDeviceQuery = "";
   accessDeviceFilter = "all";
+  accessActiveTab = "";
   auditQuery = "";
   auditCategory = "all";
   auditAction = "all";
@@ -1901,6 +1903,7 @@ function showDevice(n, returnFocusTarget, { focusRoutes = false } = {}) {
               closeDrawer({ restoreFocus: false });
               accessDeviceQuery = deviceName(n);
               accessDeviceFilter = "all";
+              accessActiveTab = "devices";
               location.hash = "#access";
               render();
             },
@@ -2955,6 +2958,7 @@ function showUser(u, returnFocusTarget) {
               e.preventDefault();
               closeDrawer({ restoreFocus: false });
               dynamicActiveTab = "identities";
+              accessActiveTab = "autogroups";
               location.hash = "#access";
               render();
             },
@@ -7429,6 +7433,78 @@ function hasPlanDiffEntries(diff) {
   return Object.values(diff).some((v) => Array.isArray(v) && v.length > 0);
 }
 
+function assessProposalRisk(p, w) {
+  const isPriv = Boolean(p.privileged_only || p.privileged_impact);
+  const edges = (w.proposal_edges || {})[p.id] || {};
+  const addedEdges = (edges.added_edges || []).length;
+  const removedEdges = (edges.removed_edges || []).length;
+  const sshRows = (w.proposal_ssh_access || {})[p.id] || [];
+  const activeSSH = sshRows.filter((s) => s.active).length;
+  const taxDiffs = (w.proposal_taxonomy || {})[p.id] || [];
+  const privElevations = taxDiffs.filter((t) => !t.before_privileged && t.after_privileged).length;
+  const classChanges = taxDiffs.filter((t) => t.before_class !== t.after_class).length;
+  const dynDiff = (w.proposal_dynamic_diffs || {})[p.id] || {};
+  const skippedCount = (p.rollback_skipped_devices || []).length + (p.rollback_skipped_users || 0);
+
+  let tier = "low";
+  let label = "LOW RISK";
+  let reason = "Scoped non-SSH change";
+
+  if (isPriv || privElevations > 0) {
+    tier = "high";
+    label = "HIGH RISK";
+    if (p.rollback_from_revision) {
+      reason = "Privileged rollback — restores or changes SSH / privileged access";
+    } else if (privElevations > 0) {
+      reason = activeSSH > 0
+        ? `Authorizes privileged device access & activates ${activeSSH} SSH login${activeSSH === 1 ? "" : "s"}`
+        : "Authorizes device for privileged rules & SSH";
+    } else if (activeSSH > 0) {
+      reason = `Modifies SSH / privileged policy (${activeSSH} active SSH login${activeSSH === 1 ? "" : "s"})`;
+    } else {
+      reason = "Modifies privileged dynamic rules or sensitive-role scope";
+    }
+  } else if (p.rollback_from_revision || removedEdges > 0 || classChanges > 0 || p.inventory_policy || (dynDiff.removed_rules || []).length > 0) {
+    tier = "medium";
+    label = "MEDIUM RISK";
+    if (p.rollback_from_revision) {
+      reason = `Reverts policy to revision ${p.rollback_from_revision}` + (removedEdges ? ` (−${removedEdges} connections)` : "");
+    } else if (classChanges > 0) {
+      reason = "Changes personal/shared device trust boundary";
+    } else if (removedEdges > 0) {
+      reason = `Withdraws ${removedEdges} active connection${removedEdges === 1 ? "" : "s"}`;
+    } else if (p.inventory_policy) {
+      reason = "Updates automated inventory-driven access grants";
+    } else {
+      reason = "Removes or alters existing dynamic rules";
+    }
+  } else if (addedEdges > 0) {
+    reason = `Adds ${addedEdges} scoped non-SSH connection${addedEdges === 1 ? "" : "s"}`;
+  } else if (taxDiffs.length > 0) {
+    reason = "Metadata classification update (no connection expansion)";
+  }
+
+  return { tier, label, reason, addedEdges, removedEdges, activeSSH, skippedCount };
+}
+
+function proposalRiskBar(risk) {
+  const chips = [];
+  if (risk.addedEdges > 0) chips.push(el("span", { class: "risk-chip risk-chip-add" }, `+${risk.addedEdges} added`));
+  if (risk.removedEdges > 0) chips.push(el("span", { class: "risk-chip risk-chip-rem" }, `−${risk.removedEdges} removed`));
+  if (risk.addedEdges === 0 && risk.removedEdges === 0) chips.push(el("span", { class: "risk-chip risk-chip-muted" }, "0 edge changes"));
+  chips.push(risk.activeSSH > 0
+    ? el("span", { class: "risk-chip risk-chip-ssh" }, `SSH: ${risk.activeSSH} active`)
+    : el("span", { class: "risk-chip risk-chip-muted" }, "No SSH"));
+  if (risk.skippedCount > 0) {
+    chips.push(el("span", { class: "risk-chip risk-chip-skip" }, `${risk.skippedCount} excluded`));
+  }
+  return el("div", { class: `proposal-risk-bar risk-bar-${risk.tier}` },
+    el("div", { class: "proposal-risk-main" },
+      el("span", { class: `risk-badge risk-${risk.tier}` }, risk.label),
+      el("span", { class: "proposal-risk-reason" }, risk.reason)),
+    el("div", { class: "proposal-risk-chips" }, ...chips));
+}
+
 function approvals() {
   const w = data.workflow;
   const canMutate = Boolean(w.writes && !w.blocked && !w.writes_paused);
@@ -7531,22 +7607,33 @@ function approvals() {
 
   let proposalsCardEl, requestsCardEl, dynamicCardEl, devicesCardEl;
   let applyDeviceFilterAndScroll = null;
+  let switchAccessTab = null;
+
+  const totalQueueCount = pendingProposals.length + pendingRequests.length;
+  const activeTabInitial = accessActiveTab || (totalQueueCount > 0 ? "queue" : "autogroups");
+  const sshRuleCount = (w.ssh_rules !== undefined ? w.ssh_rules : (w.ssh_access || [])).length;
 
   const kpiStrip = el("div", { class: "access-kpi-strip", role: "navigation", "aria-label": "Access overview quick jump" },
     el("button", {
       type: "button",
       class: "access-kpi" + (pendingProposals.length ? " kpi-attention" : ""),
       "data-kpi": "proposals",
-      onclick: () => scrollToEl(proposalsCardEl),
+      onclick: () => {
+        switchAccessTab?.("queue");
+        scrollToEl(proposalsCardEl);
+      },
     },
       el("span", { class: "access-kpi-label" }, "Pending proposals"),
       el("strong", { class: "access-kpi-value" }, String(pendingProposals.length)),
-      el("span", { class: "access-kpi-sub" }, pendingProposals.length ? "Ready for review" : "All applied")),
+      el("span", { class: "access-kpi-sub" }, pendingProposals.length ? "Needs review" : "All applied")),
     el("button", {
       type: "button",
       class: "access-kpi" + (pendingRequests.length ? " kpi-attention" : ""),
       "data-kpi": "requests",
-      onclick: () => scrollToEl(requestsCardEl),
+      onclick: () => {
+        switchAccessTab?.("queue");
+        scrollToEl(requestsCardEl);
+      },
     },
       el("span", { class: "access-kpi-label" }, "Company requests"),
       el("strong", { class: "access-kpi-value" }, String(pendingRequests.length)),
@@ -7556,6 +7643,7 @@ function approvals() {
       class: "access-kpi" + (pendingDevices.length ? " kpi-attention" : ""),
       "data-kpi": "devices",
       onclick: () => {
+        switchAccessTab?.("devices");
         if (applyDeviceFilterAndScroll) {
           applyDeviceFilterAndScroll(pendingDevices.length ? "pending" : "all");
         } else {
@@ -7570,7 +7658,10 @@ function approvals() {
       type: "button",
       class: "access-kpi",
       "data-kpi": "dynamic",
-      onclick: () => scrollToEl(dynamicCardEl),
+      onclick: () => {
+        switchAccessTab?.("autogroups");
+        scrollToEl(dynamicCardEl);
+      },
     },
       el("span", { class: "access-kpi-label" }, "Dynamic rules"),
       el("strong", { class: "access-kpi-value" }, String(activeDynRules)),
@@ -7580,6 +7671,7 @@ function approvals() {
       class: "access-kpi",
       "data-kpi": "checkpoints",
       onclick: () => {
+        switchAccessTab?.("autogroups");
         dynamicCardEl?._switchTab?.("history");
         scrollToEl(dynamicCardEl);
       },
@@ -7588,6 +7680,17 @@ function approvals() {
       el("strong", { class: "access-kpi-value" }, String(checkpoints.length)),
       el("span", { class: "access-kpi-sub" }, `Rev ${w.revision}`)));
   section.append(kpiStrip);
+
+  // Top-level workspace tabs to keep #access focused and compact
+  const workspaceTabDefs = [
+    { id: "queue", label: "Review queue", count: totalQueueCount, attention: totalQueueCount > 0 },
+    { id: "autogroups", label: "Autogroups & rules", count: activeDynRules, attention: false },
+    { id: "devices", label: "Devices", count: devicesList.length, attention: pendingDevices.length > 0 },
+    { id: "policy", label: "Policy & SSH", count: sshRuleCount, attention: false },
+  ];
+  const workspaceTabButtons = [];
+  const workspaceTabBar = el("div", { class: "access-workspace-tabs", role: "tablist", "aria-label": "Access workspace sections" });
+  section.append(workspaceTabBar);
 
   // 1. Pending proposals FIRST (Action Queue)
   const formatTaxSummary = (t) => {
@@ -7634,6 +7737,7 @@ function approvals() {
     ...(pendingProposals.length
       ? pendingProposals.map((p) => {
           const isPrivProposal = Boolean(p.privileged_only || p.privileged_impact);
+          const risk = assessProposalRisk(p, w);
           const pDiff = (w.proposal_diffs || {})[p.id];
           const showPlanDiff = !p.inventory_policy && (!p.dynamic_policy || hasPlanDiffEntries(pDiff));
           const titleText = p.comment || (
@@ -7706,6 +7810,7 @@ function approvals() {
                   confirmBox = el("label", { class: "route-item priv-confirm-box" }, privConfirm, el("span", {}, "I have verified the privileged scope, authorized devices, and projected SSH / connection changes."));
                 }
                 showDialog(modalTitle,
+                  proposalRiskBar(risk),
                   el("p", { class: "proposal-modal-desc" }, modalDesc),
                   el("div", { class: "proposal-body" },
                     taxonomyDiffCard((w.proposal_taxonomy || {})[p.id], isPrivProposal),
@@ -7729,7 +7834,37 @@ function approvals() {
               workflowAction("reject", { id: p.id }, { submitBtn: rejectBtn }), { "data-focus-key": `proposal-reject:${p.id}` });
           }
 
-          return el("article", { class: "proposal-card " + cardToneClass },
+          let detailsPanel = null;
+          if (p.inventory_policy) {
+            detailsPanel = el("pre", { class: "code" }, JSON.stringify(p.inventory_policy, null, 2));
+          } else {
+            let detailsOpen = pendingProposals.length === 1;
+            const impactGrid = el("div", { class: "proposal-impact-grid", hidden: !detailsOpen },
+              edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
+              sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames));
+            const toggleDetailsBtn = el("button", {
+              type: "button",
+              class: "proposal-details-btn",
+              "aria-expanded": detailsOpen ? "true" : "false",
+              onclick: () => {
+                detailsOpen = !detailsOpen;
+                impactGrid.hidden = !detailsOpen;
+                toggleDetailsBtn.setAttribute("aria-expanded", detailsOpen ? "true" : "false");
+                toggleDetailsBtn.textContent = detailsOpen
+                  ? `Hide connection & SSH breakdown`
+                  : `Show connection & SSH breakdown (+${risk.addedEdges} / −${risk.removedEdges} edges · ${risk.activeSSH ? `${risk.activeSSH} SSH` : "no SSH"})`;
+              },
+            }, detailsOpen
+              ? `Hide connection & SSH breakdown`
+              : `Show connection & SSH breakdown (+${risk.addedEdges} / −${risk.removedEdges} edges · ${risk.activeSSH ? `${risk.activeSSH} SSH` : "no SSH"})`);
+            detailsPanel = el("div", { class: "proposal-details-wrap" },
+              el("div", { class: "proposal-details-bar" },
+                toggleDetailsBtn,
+                p.dynamic_policy ? rawJsonDisclosure(p.dynamic_policy) : rawJsonDisclosure(p.plan)),
+              impactGrid);
+          }
+
+          return el("article", { class: `proposal-card ${cardToneClass} proposal-risk-${risk.tier}` },
             el("div", { class: "proposal-head" },
               el("div", { class: "proposal-title-block" },
                 el("div", { class: "proposal-title-row" },
@@ -7737,20 +7872,15 @@ function approvals() {
                   el("div", { class: "proposal-pills" }, ...typePills)),
                 el("p", { class: "proposal-meta" }, "Proposed by " + p.actor + " · revision " + p.revision + " · " + humanDate(p.created_at))),
               (reviewBtn || rejectBtn) ? el("div", { class: "proposal-actions" }, reviewBtn, rejectBtn) : null),
+            proposalRiskBar(risk),
             el("div", { class: "proposal-body" },
               taxonomyDiffCard((w.proposal_taxonomy || {})[p.id], isPrivProposal),
               dynamicDiffCard((w.proposal_dynamic_diffs || {})[p.id], isPrivProposal, p.dynamic_policy),
               rollbackSkippedCard(p, deviceNames),
               showPlanDiff ? planDiffCard("Proposed changes", pDiff, deviceNames) : null,
-              p.inventory_policy
-                ? el("pre", { class: "code" }, JSON.stringify(p.inventory_policy, null, 2))
-                : el("div", { class: "proposal-impact-grid" },
-                    edgeDiffCard("Connection changes (exact device edges)", (w.proposal_edges || {})[p.id], deviceNames),
-                    sshAccessCard("SSH logins after approval", (w.proposal_ssh_access || {})[p.id], deviceNames)),
-              p.inventory_policy ? null : (p.dynamic_policy ? rawJsonDisclosure(p.dynamic_policy) : rawJsonDisclosure(p.plan))));
+              detailsPanel));
         })
       : [el("div", { class: "access-empty-inline" }, el("p", {}, "No pending proposals — all changes are applied."))]));
-  section.append(proposalsCardEl);
 
   // 2. Company access requests SECOND
   requestsCardEl = el("div", { id: "access-requests", class: "card access-section-card" },
@@ -7869,15 +7999,14 @@ function approvals() {
       reviewedList,
     );
   }
-  section.append(requestsCardEl);
 
   // 3. Dynamic groups & rules THIRD
   dynamicCardEl = dynamicAccessCard(w, {
     onJumpUnprivileged: () => {
+      switchAccessTab?.("devices");
       if (applyDeviceFilterAndScroll) applyDeviceFilterAndScroll("unprivileged");
     },
   });
-  section.append(dynamicCardEl);
 
   // 4. Redesigned Devices panel FOURTH (with inline search, filter pills, classification & privileged actions)
   const deviceSearch = el("input", {
@@ -8051,13 +8180,9 @@ function approvals() {
       el("div", { class: "search" }, el("span", { "aria-hidden": "true" }, "⌕"), deviceSearch),
       el("div", { class: "filter-pills", role: "group", "aria-label": "Filter approval devices by status" }, ...filterButtons)),
     devicesListEl);
-  section.append(devicesCardEl);
 
-  // 5. Inventory access card (only rendered when configured)
+  // 5. Policy & SSH tab contents
   const invCard = inventoryAccessCard(w);
-  if (invCard) section.append(invCard);
-
-  // 6. Compact Applied plan (summary metrics + collapsible raw JSON)
   const planDeviceCount = (w.plan?.device_ids || []).length;
   const planTeamCount = (w.plan?.teams || []).length;
   const planGrantCount = (w.plan?.grants || []).length;
@@ -8065,24 +8190,22 @@ function approvals() {
   const appliedPlanDisclosure = el("details", { class: "raw-json-disclosure" },
     el("summary", {}, "View applied plan JSON"),
     el("pre", { class: "code" }, JSON.stringify(w.plan, null, 2)));
-  section.append(card("Applied plan",
+  const appliedPlanCard = card("Applied plan",
     el("div", { class: "applied-plan-summary" },
       el("div", { class: "applied-metric" }, el("span", { class: "applied-metric-label" }, "Approved devices"), el("strong", {}, String(planDeviceCount))),
       el("div", { class: "applied-metric" }, el("span", { class: "applied-metric-label" }, "Teams"), el("strong", {}, String(planTeamCount))),
       el("div", { class: "applied-metric" }, el("span", { class: "applied-metric-label" }, "Team grants"), el("strong", {}, String(planGrantCount))),
       el("div", { class: "applied-metric" }, el("span", { class: "applied-metric-label" }, "Device grants"), el("strong", {}, String(planDeviceGrantCount)))),
     el("p", { class: "secondary-text" }, "Only enrolled destination devices and concrete ports are supported. Subnet, exit-node and server-key provisioning remain separate administrator operations."),
-    appliedPlanDisclosure));
+    appliedPlanDisclosure);
 
-  // 7. SSH logins (applied plan)
-  section.append(sshAccessCard("SSH logins (applied plan)", w.ssh_access, deviceNames, {
+  const sshAppliedCard = sshAccessCard("SSH logins (applied plan)", w.ssh_access, deviceNames, {
     rules: w.ssh_rules !== undefined ? w.ssh_rules : (w.ssh_access || []).map((s) => ({ ...s, type: "device", origin: "config" })),
     canManage: canMutate,
-  }));
+  });
 
-  // 8. Recent approval journal
   const recentAudit = (w.audit || []).slice(-12).reverse();
-  section.append(card("Recent approval journal",
+  const journalCard = card("Recent approval journal",
     el("div", { class: "card-header" },
       el("p", { class: "subtitle" }, "Latest 12 policy and membership decisions."),
       el("a", { href: "#audit?category=access", class: "audit-view-all" }, "View all in Audit logs")),
@@ -8093,7 +8216,43 @@ function approvals() {
             el("span", { class: "journal-actor" }, a.actor),
             el("span", { class: "badge" }, a.action),
             el("span", { class: "mono secondary-text journal-rev" }, "revision " + a.revision))))
-      : el("p", { class: "secondary-text" }, "No approval decisions recorded yet.")));
+      : el("p", { class: "secondary-text" }, "No approval decisions recorded yet."));
+
+  // Assemble the 4 focused workspace tab panels
+  const panels = {
+    queue: el("div", { class: "access-tab-panel", role: "tabpanel", "data-access-panel": "queue" }, proposalsCardEl, requestsCardEl),
+    autogroups: el("div", { class: "access-tab-panel", role: "tabpanel", "data-access-panel": "autogroups" }, dynamicCardEl),
+    devices: el("div", { class: "access-tab-panel", role: "tabpanel", "data-access-panel": "devices" }, devicesCardEl),
+    policy: el("div", { class: "access-tab-panel", role: "tabpanel", "data-access-panel": "policy" }, invCard, sshAppliedCard, appliedPlanCard, journalCard),
+  };
+
+  switchAccessTab = (tabId) => {
+    if (!panels[tabId]) return;
+    accessActiveTab = tabId;
+    for (const btn of workspaceTabButtons) {
+      btn.setAttribute("aria-selected", btn.dataset.accessTab === tabId ? "true" : "false");
+    }
+    for (const [id, panelEl] of Object.entries(panels)) {
+      panelEl.hidden = id !== tabId;
+    }
+  };
+
+  for (const def of workspaceTabDefs) {
+    const btn = el("button", {
+      type: "button",
+      role: "tab",
+      class: "access-workspace-tab",
+      "data-access-tab": def.id,
+      "aria-selected": activeTabInitial === def.id ? "true" : "false",
+      onclick: () => switchAccessTab(def.id),
+    },
+      el("span", {}, def.label),
+      el("span", { class: "access-tab-count" + (def.attention ? " attention" : "") }, String(def.count)));
+    workspaceTabButtons.push(btn);
+    workspaceTabBar.append(btn);
+  }
+  switchAccessTab(activeTabInitial);
+  section.append(panels.queue, panels.autogroups, panels.devices, panels.policy);
 
   return section;
 }
