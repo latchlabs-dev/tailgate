@@ -74,15 +74,16 @@ type workloadPin struct {
 	Expiry      string `json:"expiry"`
 }
 type accessProposal struct {
-	UserAccess []userServiceAccess `json:"user_access,omitempty"`
-	ID         string              `json:"id"`
-	Revision   uint64              `json:"revision"`
-	Inventory  string              `json:"inventory"`
-	Plan       accessPlan          `json:"plan"`
-	Comment    string              `json:"comment"`
-	Status     string              `json:"status"`
-	CreatedAt  string              `json:"created_at"`
-	Actor      string              `json:"actor"`
+	UserAccess      []userServiceAccess `json:"user_access,omitempty"`
+	InventoryPolicy *inventoryPolicy    `json:"inventory_policy,omitempty"`
+	ID              string              `json:"id"`
+	Revision        uint64              `json:"revision"`
+	Inventory       string              `json:"inventory"`
+	Plan            accessPlan          `json:"plan"`
+	Comment         string              `json:"comment"`
+	Status          string              `json:"status"`
+	CreatedAt       string              `json:"created_at"`
+	Actor           string              `json:"actor"`
 }
 type workflowAudit struct {
 	At       string `json:"at"`
@@ -98,6 +99,7 @@ type workflowState struct {
 	InventoryExpires    int64                        `json:"inventory_expires,omitempty"`
 	InventoryOrigins    []inventoryAccessRule        `json:"inventory_origins,omitempty"`
 	InventoryGrants     []compiledGrant              `json:"inventory_grants,omitempty"`
+	InventoryPolicy     *inventoryPolicy             `json:"inventory_policy,omitempty"`
 	UserAccess          []userServiceAccess          `json:"user_access,omitempty"`
 	Services            []serviceDefinition          `json:"services,omitempty"`
 	Version             int                          `json:"version"`
@@ -121,10 +123,11 @@ type workflowState struct {
 	AutoExcluded        map[string]string            `json:"auto_excluded,omitempty"`
 }
 type workflow struct {
-	guardHeartbeat    string
-	inventoryAccess   *inventoryAccessConfig
-	sshAccess         []sshAccessPin
-	sshIdentityAccess []sshIdentityAccess
+	guardHeartbeat     string
+	inventoryAccess    *inventoryAccessConfig
+	inventoryLastError *inventoryError
+	sshAccess          []sshAccessPin
+	sshIdentityAccess  []sshIdentityAccess
 	// Lock hierarchy: opMu serializes multi-step Headscale transactions and
 	// must always be acquired before mu. Never acquire opMu while holding mu,
 	// and never hold mu across outbound Headscale HTTP calls or disk config reads.
@@ -160,6 +163,9 @@ type workflowView struct {
 	InheritedUnverified  bool                         `json:"inherited_unverified,omitempty"`
 	Inherited            []inventoryAudience          `json:"inherited_access,omitempty"`
 	InventoryRules       []inventoryAccessRule        `json:"inventory_rules,omitempty"`
+	InventoryGroups      map[string][]string          `json:"inventory_groups,omitempty"`
+	InventoryBindings    []inventoryBindingView       `json:"inventory_bindings,omitempty"`
+	InventoryStatus      *inventoryStatusView         `json:"inventory_status,omitempty"`
 	InventoryUnavailable bool                         `json:"inventory_unavailable,omitempty"`
 	InventoryCounts      map[string]int               `json:"inventory_counts,omitempty"`
 	InventoryTags        map[string][]string          `json:"inventory_tags,omitempty"`
@@ -305,6 +311,10 @@ func loadWorkflow(path string) (*workflow, error) {
 		return nil, err
 	}
 	if err := validateCompanyRequests(w.state.Requests); err != nil {
+		w.store.close()
+		return nil, err
+	}
+	if err := w.state.InventoryPolicy.validate(); err != nil {
 		w.store.close()
 		return nil, err
 	}
@@ -818,15 +828,16 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 	}
 	now := time.Now()
 	var (
-		invSnapshot inventorySnapshot
-		invErr      error
-		guardOK     bool
+		invSnap  inventorySnapshot
+		snapErr  *inventoryError
+		guardOK  bool
+		guardMod time.Time
+		guardErr *inventoryError
 	)
 	if invCfg != nil {
-		invSnapshot, invErr = invCfg.load(now)
-		guardOK = w.guardReady(now)
+		invSnap, snapErr = invCfg.loadDetailed(now)
+		guardOK, guardMod, guardErr = w.guardStatus(now)
 	}
-
 	w.mu.RLock()
 	services := serviceInventory(w.state)
 	access := w.effectiveUserAccessWithServices(nodes, services)
@@ -857,25 +868,7 @@ func (a *app) workflowSnapshotFromNodesWithPolicy(ctx context.Context, nodes []a
 		}
 	}
 	if invCfg != nil {
-		v.InventoryRules = invCfg.Rules
-		prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
-		v.InventoryUnavailable = invErr != nil || invSnapshot.Generated.Before(prior) || (invSnapshot.Generated.Equal(prior) && digest(invSnapshot) != w.state.InventoryDigest)
-		if !v.InventoryUnavailable {
-			v.InventoryTags = make(map[string][]string)
-			v.InventoryLabels = invSnapshot.Labels
-			v.InventoryCounts = make(map[string]int)
-			for _, tags := range invSnapshot.Devices {
-				for _, tag := range tags {
-					v.InventoryCounts[tag]++
-				}
-			}
-			effectiveDevices := w.effectiveBaselinePlan().Devices
-			for external, b := range invCfg.Bindings {
-				if invSnapshot.Identities[external] == b.ExternalFingerprint && w.state.Receipts[b.Node].Fingerprint == b.Fingerprint && slices.Contains(effectiveDevices, b.Node) {
-					v.InventoryTags[b.Node] = invSnapshot.Devices[external]
-				}
-			}
-		}
+		v.InventoryRules, v.InventoryGroups, v.InventoryBindings, v.InventoryStatus, v.InventoryUnavailable, v.InventoryCounts, v.InventoryTags, v.InventoryLabels = w.buildInventoryView(nodes, invSnap, snapErr, guardOK, guardMod, guardErr)
 	}
 	effectivePlan := w.effectiveBaselinePlan()
 	v.SSHAccess = w.sshAccessUnder(effectivePlan)
@@ -1087,6 +1080,10 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	p := w.state.Proposals[index]
 	p.Plan = copyPlan(p.Plan)
+	if p.InventoryPolicy != nil {
+		cp := cloneInventoryPolicy(*p.InventoryPolicy)
+		p.InventoryPolicy = &cp
+	}
 	revision := w.state.Revision
 	services := append([]serviceDefinition{}, w.state.Services...)
 	w.mu.RUnlock()
@@ -1117,6 +1114,67 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	if inventoryDigest(nodes) != p.Inventory {
 		return errors.New("device inventory changed; create and review a fresh proposal")
+	}
+	if p.InventoryPolicy != nil {
+		if w.inventoryAccess == nil {
+			return errors.New("inventory access is not configured")
+		}
+		if guardErr != nil {
+			return guardErr
+		}
+		snap, snapErr := w.inventoryAccess.loadDetailed(time.Now())
+		var snapPtr *inventorySnapshot
+		if snapErr == nil {
+			snapPtr = &snap
+		}
+		w.mu.Lock()
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			w.mu.Unlock()
+			return errors.New("workflow is blocked; reconcile first")
+		}
+		if w.state.WritesPaused {
+			w.mu.Unlock()
+			return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+		}
+		if p.Revision != w.state.Revision || index >= len(w.state.Proposals) || w.state.Proposals[index].ID != p.ID || w.state.Proposals[index].Status != "pending" {
+			w.mu.Unlock()
+			return errors.New("proposal revision is stale")
+		}
+		snapPtr, snapErr = w.checkSnapshotFreshness(snapPtr, snapErr)
+		if err := w.validateInventoryPolicyContext(p.InventoryPolicy, snapPtr, snapErr); err != nil {
+			w.mu.Unlock()
+			return err
+		}
+		normalized := normalizeInventoryPolicy(*p.InventoryPolicy)
+		candidate := w.state
+		candidate.InventoryPolicy = &normalized
+		candidate.Proposals = append([]accessProposal(nil), w.state.Proposals...)
+		candidate.Proposals[index].Status = "approved"
+		candidate.Revision++
+		candidate.Audit = append([]workflowAudit(nil), w.state.Audit...)
+		candidate.Audit = append(candidate.Audit, workflowAudit{
+			At:       time.Now().UTC().Format(time.RFC3339),
+			Actor:    who,
+			Action:   "inventory policy approved",
+			Proposal: p.ID,
+			Revision: candidate.Revision,
+		})
+		if len(candidate.Audit) > 512 {
+			candidate.Audit = candidate.Audit[len(candidate.Audit)-512:]
+		}
+		if encoded, err := json.MarshalIndent(candidate, "", "  "); err != nil || len(encoded) > maxResponse-4096 {
+			w.mu.Unlock()
+			return errors.New("inventory policy exceeds approval ledger capacity")
+		}
+		err := w.store.write(candidate)
+		if err == nil {
+			w.state = candidate
+		}
+		w.mu.Unlock()
+		if err != nil {
+			return errors.New("inventory policy persistence could not be confirmed")
+		}
+		return a.reconcileWorkflow(ctx, false, who)
 	}
 	w.mu.RLock()
 	if p.UserAccess == nil && len(w.state.UserAccess) > 0 {
@@ -1359,6 +1417,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		Port              string            `json:"port"`
 		UserIDs           []string          `json:"user_ids"`
 		Service           serviceDefinition `json:"service"`
+		InventoryPolicy   *inventoryPolicy  `json:"inventory_policy"`
 		Revision          uint64            `json:"revision"`
 		Inventory         string            `json:"inventory"`
 		Plan              accessPlan        `json:"plan"`
@@ -1489,6 +1548,130 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		response["proposal_id"] = id
 		response["added_edges"] = addedEdges
 		response["removed_edges"] = removedEdges
+	case "/api/workflow/inventory-propose":
+		if w.inventoryAccess == nil {
+			err = errors.New("inventory access is not configured")
+			break
+		}
+		w.mu.RLock()
+		blocked := w.state.Blocked != "" || w.state.Pending != ""
+		paused := w.state.WritesPaused
+		w.mu.RUnlock()
+		if blocked {
+			err = errors.New("workflow is blocked; reconcile first")
+			break
+		}
+		if paused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			break
+		}
+		var nodes []approvalNode
+		nodes, err = a.approvalInventory(ctx)
+		if err != nil {
+			break
+		}
+		snap, snapErr := w.inventoryAccess.loadDetailed(time.Now())
+		var snapPtr *inventorySnapshot
+		if snapErr == nil {
+			snapPtr = &snap
+		}
+		w.mu.Lock()
+		if w.state.Blocked != "" || w.state.Pending != "" {
+			err = errors.New("workflow is blocked; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if w.state.WritesPaused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			w.mu.Unlock()
+			break
+		}
+		if in.Revision != w.state.Revision || in.Inventory != inventoryDigest(nodes) {
+			err = errors.New("inventory or revision changed; refresh before proposing")
+			w.mu.Unlock()
+			break
+		}
+		if len(in.Comment) > 512 {
+			err = errors.New("comment exceeds 512 characters")
+			w.mu.Unlock()
+			break
+		}
+		snapPtr, snapErr = w.checkSnapshotFreshness(snapPtr, snapErr)
+		if err = w.validateInventoryPolicyContext(in.InventoryPolicy, snapPtr, snapErr); err != nil {
+			w.mu.Unlock()
+			break
+		}
+		normalized := normalizeInventoryPolicy(*in.InventoryPolicy)
+		candidate := w.state
+		if len(w.state.Proposals) >= 128 {
+			pruned := make([]accessProposal, 0, len(w.state.Proposals)+1)
+			for _, p := range w.state.Proposals {
+				if p.Status == "pending" {
+					pruned = append(pruned, p)
+				}
+			}
+			candidate.Proposals = pruned
+		} else {
+			candidate.Proposals = append([]accessProposal(nil), w.state.Proposals...)
+		}
+		if len(candidate.Proposals) >= 128 {
+			err = errors.New("pending proposal limit reached")
+			w.mu.Unlock()
+			break
+		}
+		id := randomToken()
+		proposal := accessProposal{
+			ID:              id,
+			Revision:        w.state.Revision,
+			Inventory:       in.Inventory,
+			Plan:            copyPlan(w.state.Plan),
+			InventoryPolicy: &normalized,
+			Comment:         in.Comment,
+			Status:          "pending",
+			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+			Actor:           actor(s),
+		}
+		candidate.Proposals = append(candidate.Proposals, proposal)
+		candidate.Audit = append([]workflowAudit(nil), w.state.Audit...)
+		candidate.Audit = append(candidate.Audit, workflowAudit{
+			At:       time.Now().UTC().Format(time.RFC3339),
+			Actor:    actor(s),
+			Action:   "inventory policy proposed",
+			Proposal: id,
+			Revision: candidate.Revision,
+		})
+		if len(candidate.Audit) > 512 {
+			candidate.Audit = candidate.Audit[len(candidate.Audit)-512:]
+		}
+		if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
+			err = errors.New("inventory policy proposal exceeds approval ledger capacity")
+			w.mu.Unlock()
+			break
+		}
+		err = w.store.write(candidate)
+		if err == nil {
+			w.state = candidate
+			response["proposal_id"] = id
+		}
+		w.mu.Unlock()
+	case "/api/workflow/inventory-sync":
+		if w.inventoryAccess == nil {
+			err = errors.New("inventory access is not configured")
+			break
+		}
+		w.mu.RLock()
+		blocked := w.state.Blocked != "" || w.state.Pending != ""
+		paused := w.state.WritesPaused
+		w.mu.RUnlock()
+		if blocked {
+			err = errors.New("workflow is blocked; reconcile first")
+			break
+		}
+		if paused {
+			err = errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+			break
+		}
+		err = a.reconcileWorkflow(ctx, false, actor(s))
 	case "/api/workflow/approve":
 		err = a.applyProposal(ctx, in.ID, actor(s))
 	case "/api/workflow/reject":
