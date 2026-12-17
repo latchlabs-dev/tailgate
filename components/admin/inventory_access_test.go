@@ -173,6 +173,126 @@ func TestRestoredEmptyLedgerCannotAttestInstalledGrants(t *testing.T) {
 	}
 }
 
+func TestInventoryAccessConfigLoadCache(t *testing.T) {
+	path := privateFilename(t, "inventory-cache.json")
+	external := digest("cache-hw")
+	c := &inventoryAccessConfig{
+		Snapshot:      path,
+		MaxAgeSeconds: 60,
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	snap1 := inventorySnapshot{
+		Version:    1,
+		Generated:  now,
+		Labels:     map[string]string{"floor-a": "Floor A"},
+		Identities: map[string]string{"dev-1": external},
+		Devices:    map[string][]string{"dev-1": {"floor-a"}},
+	}
+	b1, _ := json.Marshal(snap1)
+	if err := os.WriteFile(path, b1, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Initial load parses from disk; repeated loads on unchanged file hit cache.
+	got1, err := c.load(now.Add(5 * time.Second))
+	if err != nil {
+		t.Fatalf("initial load failed: %v", err)
+	}
+	if c.cacheParses.Load() != 1 {
+		t.Fatalf("expected 1 parse after initial load, got %d", c.cacheParses.Load())
+	}
+	got2, err := c.load(now.Add(10 * time.Second))
+	if err != nil {
+		t.Fatalf("cached load failed: %v", err)
+	}
+	if c.cacheParses.Load() != 1 {
+		t.Fatalf("expected cache hit without reparse, got %d parses", c.cacheParses.Load())
+	}
+	if digest(got1) != digest(got2) {
+		t.Fatal("cached snapshot digest mismatch")
+	}
+
+	// Expiration and future-timestamp checks still run on cache hits without reparsing.
+	if _, err := c.load(now.Add(61 * time.Second)); err == nil {
+		t.Fatal("expected expired cached snapshot to be rejected")
+	}
+	if _, err := c.load(now.Add(-time.Second)); err == nil {
+		t.Fatal("expected future-dated cached snapshot to be rejected")
+	}
+	if c.cacheParses.Load() != 1 {
+		t.Fatalf("expected expiration/future checks on cache hit without reparse, got %d parses", c.cacheParses.Load())
+	}
+
+	// Untrusted permissions must be rejected even when the file was previously cached.
+	if err := os.Chmod(path, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.load(now.Add(15 * time.Second)); err == nil {
+		t.Fatal("expected untrusted cached file to be rejected")
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.load(now.Add(15 * time.Second)); err != nil {
+		t.Fatalf("expected restored trusted file to load, got: %v", err)
+	}
+
+	// Atomic replacement (new inode) invalidates cache and serves updated data.
+	snap2 := inventorySnapshot{
+		Version:    1,
+		Generated:  now.Add(20 * time.Second),
+		Labels:     map[string]string{"floor-b": "Floor B"},
+		Identities: map[string]string{"dev-1": external},
+		Devices:    map[string][]string{"dev-1": {"floor-b"}},
+	}
+	b2, _ := json.Marshal(snap2)
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, b2, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		t.Fatal(err)
+	}
+	got3, err := c.load(now.Add(25 * time.Second))
+	if err != nil {
+		t.Fatalf("load after atomic rename failed: %v", err)
+	}
+	if c.cacheParses.Load() != 2 {
+		t.Fatalf("expected reparse after file update, got %d parses", c.cacheParses.Load())
+	}
+	if len(got3.Devices["dev-1"]) != 1 || got3.Devices["dev-1"][0] != "floor-b" || got3.Labels["floor-b"] != "Floor B" {
+		t.Fatalf("expected updated snapshot data, got %+v", got3)
+	}
+
+	// Concurrent readers share cached snapshot safely without data races or redundant parses.
+	errs := make(chan error, 8)
+	for range 8 {
+		go func() {
+			for range 20 {
+				s, loadErr := c.load(now.Add(25 * time.Second))
+				if loadErr != nil {
+					errs <- loadErr
+					return
+				}
+				if s.Labels["floor-b"] != "Floor B" || len(s.Devices["dev-1"]) != 1 {
+					errs <- os.ErrInvalid
+					return
+				}
+			}
+			errs <- nil
+		}()
+	}
+	for range 8 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent cached load failed: %v", err)
+		}
+	}
+	if c.cacheParses.Load() != 2 {
+		t.Fatalf("expected concurrent cache hits without reparsing, got %d parses", c.cacheParses.Load())
+	}
+}
+
 func TestInventoryPolicyProposeApproveAndSync(t *testing.T) {
 	f := newApprovalFixture(t)
 	f.approve(t)

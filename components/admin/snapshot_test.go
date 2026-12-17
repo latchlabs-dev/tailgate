@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -510,6 +511,153 @@ func TestSnapshotErrorPathsAndCancellation(t *testing.T) {
 			t.Fatalf("unexpected snapshot after policy error: %+v", snap)
 		}
 	})
+}
+
+func TestSnapshotWithActiveInventoryGrantsIssuesSinglePolicyCall(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	if err := w.store.write(w.state); err != nil {
+		t.Fatal(err)
+	}
+
+	invPath := privateFilename(t, "inventory-snapshot.json")
+	external := digest("hardware-1")
+	cfgRaw, _ := json.Marshal(map[string]any{
+		"snapshot":        invPath,
+		"max_age_seconds": 600,
+		"groups":          map[string][]string{"support": {"subject-1"}},
+		"bindings": map[string]any{
+			"device-A": map[string]string{
+				"node_id":              "2",
+				"fingerprint":          w.state.Receipts["2"].Fingerprint,
+				"external_fingerprint": external,
+			},
+		},
+		"rules": []any{
+			map[string]any{"group": "support", "tag": "floor-a", "ports": []string{"tcp:2222"}},
+		},
+	})
+	var invCfg inventoryAccessConfig
+	if err := json.Unmarshal(cfgRaw, &invCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := invCfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	w.inventoryAccess = &invCfg
+
+	invSnap := inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Labels:     map[string]string{"floor-a": "Floor A"},
+		Identities: map[string]string{"device-A": external},
+		Devices:    map[string][]string{"device-A": {"floor-a"}},
+	}
+	b, _ := json.Marshal(invSnap)
+	if err := os.WriteFile(invPath, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.reconcileWorkflow(t.Context(), false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.state.InventoryGrants) == 0 {
+		t.Fatal("expected active InventoryGrants after reconcileWorkflow")
+	}
+
+	var (
+		mu         sync.Mutex
+		counts     = map[string]int{}
+		failPolicy bool
+	)
+	countingServer := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		counts[r.Method+" "+r.URL.Path]++
+		shouldFail := failPolicy && r.URL.Path == "/api/v1/policy"
+		mu.Unlock()
+		if shouldFail {
+			rw.WriteHeader(500)
+			return
+		}
+		f.serve(rw, r)
+	}))
+	defer countingServer.Close()
+
+	f.a.o.upstream = countingServer.URL
+	f.a.o.configFile = credential(t, "headscale-inv.json", `{"policy":{"mode":"database"}}`)
+
+	snapRes := call(f.a, "GET", "/api/snapshot", "", f.cookie, "", f.a.o.origin, "127.0.0.1:18100")
+	if snapRes.Code != 200 {
+		t.Fatalf("GET /api/snapshot failed: %d %s", snapRes.Code, snapRes.Body.String())
+	}
+	mu.Lock()
+	snapPolicyCalls := counts["GET /api/v1/policy"]
+	snapNodeCalls := counts["GET /api/v1/node"]
+	snapUserCalls := counts["GET /api/v1/user"]
+	counts = map[string]int{}
+	mu.Unlock()
+	if snapPolicyCalls != 1 || snapNodeCalls != 1 || snapUserCalls != 1 {
+		t.Fatalf("expected 1 call each to node/user/policy on GET /api/snapshot, got node=%d user=%d policy=%d", snapNodeCalls, snapUserCalls, snapPolicyCalls)
+	}
+
+	var snap snapshot
+	if err := json.Unmarshal(snapRes.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Workflow == nil {
+		t.Fatal("expected workflow view in snapshot")
+	}
+	if snap.Workflow.InheritedUnverified {
+		t.Fatal("expected InheritedUnverified=false with valid prefetched policy")
+	}
+	if len(snap.Workflow.Inherited) != 1 || snap.Workflow.Inherited[0].Rule.Group != "support" {
+		t.Fatalf("unexpected inherited access: %+v", snap.Workflow.Inherited)
+	}
+	if snap.Workflow.InventoryUnavailable || len(snap.Workflow.InventoryTags["2"]) != 1 || snap.Workflow.InventoryCounts["floor-a"] != 1 || snap.Workflow.InventoryLabels["floor-a"] != "Floor A" {
+		t.Fatalf("unexpected inventory projection: unavailable=%v tags=%v counts=%v labels=%v", snap.Workflow.InventoryUnavailable, snap.Workflow.InventoryTags, snap.Workflow.InventoryCounts, snap.Workflow.InventoryLabels)
+	}
+
+	// GET /api/workflow does not prefetch policy; it must fetch once outside lock and produce identical workflowView fields.
+	wfRes := call(f.a, "GET", "/api/workflow", "", f.cookie, "", f.a.o.origin, "127.0.0.1:18100")
+	if wfRes.Code != 200 {
+		t.Fatalf("GET /api/workflow failed: %d %s", wfRes.Code, wfRes.Body.String())
+	}
+	mu.Lock()
+	wfPolicyCalls := counts["GET /api/v1/policy"]
+	counts = map[string]int{}
+	mu.Unlock()
+	if wfPolicyCalls != 1 {
+		t.Fatalf("expected 1 GET /api/v1/policy call on GET /api/workflow, got %d", wfPolicyCalls)
+	}
+	var wf workflowView
+	if err := json.Unmarshal(wfRes.Body.Bytes(), &wf); err != nil {
+		t.Fatal(err)
+	}
+	assertJSONEqual(t, "GET /api/workflow vs GET /api/snapshot workflow", wf, *snap.Workflow)
+
+	// When GET /api/v1/policy fails in GET /api/snapshot, do not issue a second policy call; mark InheritedUnverified=true.
+	mu.Lock()
+	failPolicy = true
+	mu.Unlock()
+	errRes := call(f.a, "GET", "/api/snapshot", "", f.cookie, "", f.a.o.origin, "127.0.0.1:18100")
+	if errRes.Code != 200 {
+		t.Fatalf("GET /api/snapshot on policy error failed: %d %s", errRes.Code, errRes.Body.String())
+	}
+	mu.Lock()
+	errPolicyCalls := counts["GET /api/v1/policy"]
+	mu.Unlock()
+	if errPolicyCalls != 1 {
+		t.Fatalf("expected at most 1 GET /api/v1/policy call on policy failure, got %d", errPolicyCalls)
+	}
+	var errSnap snapshot
+	if err := json.Unmarshal(errRes.Body.Bytes(), &errSnap); err != nil {
+		t.Fatal(err)
+	}
+	if errSnap.Workflow == nil || !errSnap.Workflow.InheritedUnverified || len(errSnap.Workflow.Inherited) != 0 {
+		t.Fatalf("expected InheritedUnverified=true with empty Inherited on policy error, got %+v", errSnap.Workflow)
+	}
 }
 
 func callWithHeaders(a *app, method, path, payload, cookie, csrf, origin, host string, headers map[string]string) *httptest.ResponseRecorder {
