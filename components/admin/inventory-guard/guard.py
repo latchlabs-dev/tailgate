@@ -19,6 +19,11 @@ WITHDRAW = "tailgate-inventory-withdraw.service"
 POLL_INTERVAL = 5.0
 HEARTBEAT_INTERVAL = 15.0
 PENDING_GRACE = 45.0
+MAX_CONSECUTIVE_FAILURES = 3
+
+
+class FatalGuardError(RuntimeError):
+    """Non-transient configuration or security error that must fail immediately."""
 
 
 class GuardState:
@@ -95,7 +100,7 @@ def _verify_units_loaded():
     for unit in (WITHDRAW, VERIFY):
         if systemctl("show", "-p", "LoadState", "--value", unit) != "loaded":
             HEARTBEAT.unlink(missing_ok=True)
-            raise RuntimeError("Missing inventory enforcement service")
+            raise FatalGuardError("Missing inventory enforcement service")
 
 
 def check(cache=None, now=None, monotonic=None):
@@ -117,45 +122,56 @@ def check(cache=None, now=None, monotonic=None):
         units_checked = True
 
     verify_due = False
+    due = False
     try:
-        meta = stat_ledger(ledger)
-        meta_changed = cache is None or cache.ledger_meta != meta or cache.state is None
-        if meta_changed:
-            state, modified, meta = read_state(ledger)
-            if not isinstance(state, dict) or state.get("version") != 1 or "receipts" not in state:
-                raise ValueError("Invalid inventory ledger")
-            if cache is not None:
-                cache.ledger_meta = meta
-                cache.state = state
-                cache.modified = modified
-        else:
-            state = cache.state
-            modified = cache.modified
+        for attempt in range(2):
+            meta = stat_ledger(ledger)
+            meta_changed = cache is None or cache.ledger_meta != meta or cache.state is None
+            if meta_changed:
+                state, modified, meta = read_state(ledger)
+                if not isinstance(state, dict) or state.get("version") != 1 or "receipts" not in state:
+                    raise ValueError("Invalid inventory ledger")
+                if cache is not None:
+                    cache.ledger_meta = meta
+                    cache.state = state
+                    cache.modified = modified
+            else:
+                state = cache.state
+                modified = cache.modified
 
-        due = withdrawal_due(state, modified, now)
-        idle = not due and not state.get("inventory_grants") and not state.get("pending")
-        verify_due = idle and (heartbeat_due or not ARMED.exists() or meta_changed)
-        if verify_due:
+            due = withdrawal_due(state, modified, now)
+            idle = not due and not state.get("inventory_grants") and not state.get("pending")
+            verify_due = idle and (heartbeat_due or not ARMED.exists() or meta_changed)
+            if not verify_due:
+                break
             if not units_checked:
                 _verify_units_loaded()
                 units_checked = True
             try:
                 systemctl("start", VERIFY)
+                break
             except subprocess.CalledProcessError:
                 # The writer may have committed a new policy during verification.
-                # A stable mismatch requires verified withdrawal under its lock.
-                latest, latest_modified, _ = read_state(ledger)
-                due = latest == state
-                if due and not ARMED.exists():
-                    raise RuntimeError("Verify the controller and ledger before arming the guard")
-                if not due and cache is not None:
-                    cache.ledger_meta = None
-                    cache.state = latest
-                    cache.modified = latest_modified
+                # A stable mismatch requires verified withdrawal under its lock;
+                # a changed ledger must be re-validated and re-verified before arming or heartbeating.
+                latest, _, _ = read_state(ledger)
+                if latest == state:
+                    due = True
+                    if not ARMED.exists():
+                        HEARTBEAT.unlink(missing_ok=True)
+                        raise RuntimeError("Verify the controller and ledger before arming the guard")
+                    break
+                if cache is not None:
+                    cache.invalidate()
+                if attempt == 0:
+                    continue
+                HEARTBEAT.unlink(missing_ok=True)
+                raise RuntimeError("Inventory ledger changed during repeated verification failures")
     except (ValueError, OSError, TypeError):
         if cache is not None:
             cache.invalidate()
         if not ARMED.exists():
+            HEARTBEAT.unlink(missing_ok=True)
             raise
         due = True
     if not ARMED.exists():
@@ -169,7 +185,8 @@ def check(cache=None, now=None, monotonic=None):
         finally:
             os.close(fd)
     elif ARMED.read_text() != str(ledger):
-        raise RuntimeError("Pinned ledger changed; complete the previous withdrawal first")
+        HEARTBEAT.unlink(missing_ok=True)
+        raise FatalGuardError("Pinned ledger changed; complete the previous withdrawal first")
     if due:
         if not units_checked:
             _verify_units_loaded()
@@ -199,6 +216,7 @@ def check(cache=None, now=None, monotonic=None):
 
 def run(stop_event=None, sleep=None):
     cache = GuardState()
+    consecutive_failures = 0
     if stop_event is None:
         stop_event = threading.Event()
 
@@ -210,9 +228,23 @@ def run(stop_event=None, sleep=None):
     while not stop_event.is_set():
         try:
             check(cache=cache)
-        except (subprocess.CalledProcessError, RuntimeError, OSError, ValueError, TypeError) as exc:
+            consecutive_failures = 0
+        except FatalGuardError as exc:
+            HEARTBEAT.unlink(missing_ok=True)
             cache.reset()
-            print(f"inventory-guard: check failed: {exc}", file=sys.stderr, flush=True)
+            print(f"inventory-guard: fatal error: {exc}", file=sys.stderr, flush=True)
+            raise
+        except (subprocess.CalledProcessError, RuntimeError, OSError, ValueError, TypeError) as exc:
+            HEARTBEAT.unlink(missing_ok=True)
+            cache.reset()
+            consecutive_failures += 1
+            print(
+                f"inventory-guard: check failed ({consecutive_failures}/{MAX_CONSECUTIVE_FAILURES}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                raise
         delay = next_sleep(cache.state, cache.modified, time.time())
         if sleep is not None:
             sleep(delay)
@@ -220,5 +252,16 @@ def run(stop_event=None, sleep=None):
             break
 
 
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args == ["--daemon"]:
+        run()
+        return
+    if args in ([], ["--once"]):
+        check()
+        return
+    raise SystemExit("usage: inventory-guard.py [--daemon|--once]")
+
+
 if __name__ == "__main__":
-    run()
+    main()

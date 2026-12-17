@@ -373,6 +373,7 @@ class InventoryGuardTest(unittest.TestCase):
         guard_dir = path.parent
         service = (guard_dir / "tailgate-inventory-guard.service").read_text()
         self.assertIn("Type=simple", service)
+        self.assertIn("inventory-guard.py --daemon", service)
         self.assertNotIn("Type=oneshot", service)
         self.assertIn("Restart=always", service)
         self.assertIn("WantedBy=multi-user.target", service)
@@ -381,4 +382,130 @@ class InventoryGuardTest(unittest.TestCase):
         self.assertIn("ProtectSystem=strict", service)
         self.assertIn("NoNewPrivileges=true", service)
         self.assertFalse((guard_dir / "tailgate-inventory-guard.timer").exists())
+
+    def test_main_defaults_to_oneshot_and_requires_daemon_flag_for_loop(self):
+        with (
+            patch.object(guard, "check") as check_mock,
+            patch.object(guard, "run") as run_mock,
+        ):
+            guard.main([])
+            check_mock.assert_called_once_with()
+            run_mock.assert_not_called()
+
+            check_mock.reset_mock()
+            guard.main(["--once"])
+            check_mock.assert_called_once_with()
+            run_mock.assert_not_called()
+
+            check_mock.reset_mock()
+            guard.main(["--daemon"])
+            run_mock.assert_called_once_with()
+            check_mock.assert_not_called()
+
+            with self.assertRaises(SystemExit):
+                guard.main(["--unknown"])
+
+    def test_verify_failure_with_mid_check_ledger_change_revalidates_before_arming(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, heartbeat, armed = [Path(tmp) / n for n in ("ledger", "heartbeat", "armed")]
+            ledger.write_text(json.dumps({"version": 1, "receipts": {}}))
+            verify_calls = [0]
+
+            def control(*args):
+                if "LoadState" in args:
+                    return "loaded"
+                if args == ("start", guard.VERIFY):
+                    verify_calls[0] += 1
+                    if verify_calls[0] == 1:
+                        # Writer commits a corrupted ledger mid-verification: must NOT arm or heartbeat!
+                        ledger.write_text(json.dumps({"version": 999}))
+                        raise subprocess.CalledProcessError(1, ["systemctl", *args])
+                return ""
+
+            cache = guard.GuardState()
+            with patch.multiple(guard, LEDGER=ledger, HEARTBEAT=heartbeat, ARMED=armed, systemctl=control):
+                with self.assertRaises(ValueError):
+                    guard.check(cache=cache, now=1000.0, monotonic=100.0)
+                self.assertFalse(armed.exists())
+                self.assertFalse(heartbeat.exists())
+
+            # Now test a valid mid-check commit: re-check runs VERIFY on the new ledger before arming.
+            ledger.write_text(json.dumps({"version": 1, "receipts": {}}))
+            verify_calls[0] = 0
+
+            def control_valid_change(*args):
+                if "LoadState" in args:
+                    return "loaded"
+                if args == ("start", guard.VERIFY):
+                    verify_calls[0] += 1
+                    if verify_calls[0] == 1:
+                        staged = ledger.with_suffix(".new")
+                        staged.write_text(json.dumps({"version": 1, "receipts": {"n1": {}}}))
+                        os.replace(staged, ledger)
+                        raise subprocess.CalledProcessError(1, ["systemctl", *args])
+                return ""
+
+            cache = guard.GuardState()
+            with patch.multiple(guard, LEDGER=ledger, HEARTBEAT=heartbeat, ARMED=armed, systemctl=control_valid_change):
+                guard.check(cache=cache, now=1000.0, monotonic=100.0)
+                self.assertEqual(verify_calls[0], 2)
+                self.assertTrue(armed.exists())
+                self.assertEqual(heartbeat.read_text(), str(ledger))
+
+    def test_daemon_run_surfaces_fatal_and_sustained_errors_to_systemd(self):
+        # 1. Missing enforcement unit fails immediately on first tick and unlinks heartbeat.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, heartbeat, armed = [Path(tmp) / n for n in ("ledger", "heartbeat", "armed")]
+            ledger.write_text(json.dumps({"version": 1, "receipts": {}}))
+            heartbeat.write_text(str(ledger))
+
+            def missing_unit(*args):
+                return "masked" if "LoadState" in args else ""
+
+            with (
+                patch.multiple(guard, LEDGER=ledger, HEARTBEAT=heartbeat, ARMED=armed, systemctl=missing_unit),
+                patch("sys.stderr"),
+            ):
+                with self.assertRaises(guard.FatalGuardError):
+                    guard.run(stop_event=threading.Event(), sleep=lambda _d: None)
+                self.assertFalse(heartbeat.exists())
+
+        # 2. Pinned ledger mismatch fails immediately and unlinks heartbeat.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, heartbeat, armed = [Path(tmp) / n for n in ("ledger", "heartbeat", "armed")]
+            ledger.write_text(json.dumps({"version": 1, "receipts": {}}))
+            armed.write_text("/some/other/ledger.json")
+            heartbeat.write_text(str(ledger))
+
+            with (
+                patch.multiple(guard, LEDGER=ledger, HEARTBEAT=heartbeat, ARMED=armed, systemctl=lambda *a: "loaded" if "LoadState" in a else ""),
+                patch("sys.stderr"),
+            ):
+                with self.assertRaises(guard.FatalGuardError):
+                    guard.run(stop_event=threading.Event(), sleep=lambda _d: None)
+                self.assertFalse(heartbeat.exists())
+
+        # 3. Sustained transient failures exceed MAX_CONSECUTIVE_FAILURES and exit non-zero.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, heartbeat, armed = [Path(tmp) / n for n in ("ledger", "heartbeat", "armed")]
+            ledger.write_text(json.dumps({"version": 1, "receipts": {}}))
+            heartbeat.write_text(str(ledger))
+            attempts = [0]
+
+            def always_fail(*args):
+                if "LoadState" in args:
+                    return "loaded"
+                if args == ("start", guard.VERIFY):
+                    attempts[0] += 1
+                    raise subprocess.CalledProcessError(1, ["systemctl", *args])
+                return ""
+
+            with (
+                patch.multiple(guard, LEDGER=ledger, HEARTBEAT=heartbeat, ARMED=armed, systemctl=always_fail),
+                patch("sys.stderr"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    guard.run(stop_event=threading.Event(), sleep=lambda _d: None)
+                self.assertEqual(attempts[0], guard.MAX_CONSECUTIVE_FAILURES)
+                self.assertFalse(heartbeat.exists())
 
