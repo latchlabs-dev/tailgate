@@ -170,6 +170,25 @@ func (f *approvalFixture) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.WriteHeader(404)
+	case strings.HasSuffix(r.URL.Path, "/expire") && r.Method == "POST":
+		id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/node/"), "/expire")
+		for i, n := range f.nodes {
+			if n.ID == id {
+				q := r.URL.Query()
+				switch {
+				case q.Get("disableExpiry") == "true":
+					f.nodes[i].Expiry = ""
+				case q.Get("expiry") != "":
+					f.nodes[i].Expiry = q.Get("expiry")
+				default:
+					f.nodes[i].Expiry = time.Now().UTC().Add(-time.Second).Format(time.RFC3339)
+				}
+				f.mutations = append(f.mutations, "expire:"+id)
+				respond(w, 200, map[string]any{"node": f.nodes[i]})
+				return
+			}
+		}
+		w.WriteHeader(404)
 	case strings.HasPrefix(r.URL.Path, "/api/v1/node/") && r.Method == "GET":
 		id := strings.TrimPrefix(r.URL.Path, "/api/v1/node/")
 		for _, n := range f.nodes {
@@ -775,8 +794,8 @@ func TestRouteApprovalWorkflowGateAndAudit(t *testing.T) {
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 || !strings.Contains(w.Body.String(), "Access changes are disabled") {
 		t.Fatalf("route approval without accessWrites: status %d body %s", w.Code, w.Body.String())
 	}
-	if len(f.mutations) != 0 || len(f.a.workflow.state.Audit) != 0 {
-		t.Fatalf("blocked route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.workflow.state.Audit)
+	if len(f.mutations) != 0 || len(f.a.deviceAudit.entries()) != 0 {
+		t.Fatalf("blocked route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.deviceAudit.entries())
 	}
 
 	// Enabling accessWrites still refuses unapproved devices, lockdown, and
@@ -798,37 +817,50 @@ func TestRouteApprovalWorkflowGateAndAudit(t *testing.T) {
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 403 || !strings.Contains(w.Body.String(), "pinned workload") {
 		t.Fatalf("exit route for unpinned device: status %d body %s", w.Code, w.Body.String())
 	}
-	if len(f.mutations) != 0 || len(f.a.workflow.state.Audit) != 0 {
-		t.Fatalf("refused route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.workflow.state.Audit)
+	if len(f.mutations) != 0 || len(f.a.deviceAudit.entries()) != 0 {
+		t.Fatalf("refused route approval should not mutate upstream or audit: mutations=%v audit=%v", f.mutations, f.a.deviceAudit.entries())
 	}
+	auditPath := privateFilename(t, "device-audit.json")
+	devAudit, err := loadDeviceAuditService(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(devAudit.close)
+	f.a.deviceAudit = devAudit
+
 	f.a.workflow.mu.Lock()
 	f.a.workflow.workloads = map[string]workloadPin{"1": {ID: "1"}}
 	f.a.workflow.mu.Unlock()
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["0.0.0.0/0","::/0","10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
 		t.Fatalf("route approval with accessWrites: status %d body %s", w.Code, w.Body.String())
 	}
-	if len(f.a.workflow.state.Audit) != 1 {
-		t.Fatalf("expected 1 audit entry, got %d", len(f.a.workflow.state.Audit))
+	entries := f.a.deviceAudit.entries()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 device audit entry, got %d", len(entries))
 	}
-	entry := f.a.workflow.state.Audit[0]
-	if entry.Actor != "private operator" || entry.Action != "updated routes for device 1: none -> 0.0.0.0/0,::/0,10.20.0.0/16" {
-		t.Fatalf("unexpected audit entry: %+v", entry)
+	entry := entries[0]
+	if entry.Actor != "token-administrator" || entry.Action != "device-routes-updated" || entry.DeviceID != "1" || entry.Device != "device-1" || strings.Join(entry.AddedRoutes, ",") != "0.0.0.0/0,10.20.0.0/16,::/0" || len(entry.RemovedRoutes) != 0 {
+		t.Fatalf("unexpected device route audit entry: %+v", entry)
 	}
-	var persisted workflowState
-	raw, err := os.ReadFile(f.ledgerPath)
+	if len(f.a.workflow.state.Audit) != 0 {
+		t.Fatalf("route approval should not write freeform entries to workflow audit: %+v", f.a.workflow.state.Audit)
+	}
+	var persisted deviceAuditState
+	raw, err := os.ReadFile(auditPath)
 	if err != nil || json.Unmarshal(raw, &persisted) != nil {
-		t.Fatalf("failed to read persisted ledger: %v", err)
+		t.Fatalf("failed to read persisted device audit: %v", err)
 	}
-	if len(persisted.Audit) != 1 || persisted.Audit[0].Action != entry.Action {
-		t.Fatalf("audit entry not persisted durably: %+v", persisted.Audit)
+	if len(persisted.Audit) != 1 || persisted.Audit[0].Action != "device-routes-updated" {
+		t.Fatalf("device route audit entry not persisted durably: %+v", persisted.Audit)
 	}
 
-	// Clearing routes records a clear audit entry.
+	// Clearing routes records removed CIDRs in device audit.
 	if w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":[]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
 		t.Fatalf("clear routes with accessWrites: status %d body %s", w.Code, w.Body.String())
 	}
-	if len(f.a.workflow.state.Audit) != 2 || f.a.workflow.state.Audit[1].Action != "cleared routes for device 1 (was 0.0.0.0/0,::/0,10.20.0.0/16)" {
-		t.Fatalf("unexpected clear routes audit: %+v", f.a.workflow.state.Audit)
+	entries = f.a.deviceAudit.entries()
+	if len(entries) != 2 || entries[1].Action != "device-routes-updated" || len(entries[1].AddedRoutes) != 0 || strings.Join(entries[1].RemovedRoutes, ",") != "0.0.0.0/0,10.20.0.0/16,::/0" {
+		t.Fatalf("unexpected clear routes device audit: %+v", entries)
 	}
 }
 
@@ -840,9 +872,17 @@ func TestRouteApprovalSucceedsWhenAuditWriteFails(t *testing.T) {
 	f.a.o.writes = true
 	f.a.o.accessWrites = true
 
+	auditPath := privateFilename(t, "device-audit.json")
+	devAudit, err := loadDeviceAuditService(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(devAudit.close)
+	// Point the device audit store at a missing directory so the post-mutation audit write fails.
+	devAudit.store.path = filepath.Join(t.TempDir(), "missing", "device-audit.json")
+	f.a.deviceAudit = devAudit
+
 	f.a.workflow.state.Plan.Devices = []string{"1"}
-	// Point the workflow store at a missing directory so the post-mutation audit write fails.
-	f.a.workflow.store.path = filepath.Join(t.TempDir(), "missing", "ledger.json")
 
 	w := call(f.a, "POST", "/api/machines/1/routes", `{"routes":["10.20.0.0/16"]}`, f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
 	if w.Code != 200 {
@@ -854,8 +894,8 @@ func TestRouteApprovalSucceedsWhenAuditWriteFails(t *testing.T) {
 	if len(mutations) != 1 || mutations[0] != "routes:1" {
 		t.Fatalf("expected upstream approve_routes mutation, got %v", mutations)
 	}
-	if len(f.a.workflow.state.Audit) != 0 {
-		t.Fatalf("failed audit write should not leave unpersisted entry in memory: %+v", f.a.workflow.state.Audit)
+	if len(f.a.deviceAudit.entries()) != 0 {
+		t.Fatalf("failed audit write should not leave unpersisted entry in memory: %+v", f.a.deviceAudit.entries())
 	}
 }
 
@@ -1234,4 +1274,257 @@ func BenchmarkApprovalSixteenNewDevices(b *testing.B) {
 	}
 	b.ReportMetric(float64(totalCalls)/float64(b.N), "calls/op")
 	b.ReportMetric(float64(totalRoundTrips)/float64(b.N), "roundtrips/op")
+}
+
+func TestPlanDiffsCalculation(t *testing.T) {
+	before := accessPlan{
+		Devices: []string{"2", "1", "3"},
+		Teams: []accessTeam{
+			{Name: "developers", Devices: []string{"1", "2"}},
+			{Name: "legacy", Devices: []string{"3"}},
+			{Name: "unchanged", Devices: []string{"1"}},
+		},
+		Grants: []accessGrant{
+			{Team: "developers", Destinations: []string{"3"}, Ports: []string{"tcp:443", "tcp:22"}},
+			{Team: "legacy", Destinations: []string{"2"}, Ports: []string{"tcp:80"}},
+		},
+		DeviceGrants: []deviceServiceGrant{
+			{Destination: "3", Port: "tcp:22", Devices: []string{"1", "2"}},
+			{Destination: "2", Port: "tcp:8443", Devices: []string{"3"}},
+			{Destination: "1", Port: "tcp:443", Devices: []string{"2"}},
+		},
+		Transport: []transportGrant{
+			{Kind: "exit-node", Sources: []string{"1", "2"}, Destination: "3"},
+			{Kind: "peer-relay", Sources: []string{"1"}, Destination: "3"},
+		},
+	}
+	after := accessPlan{
+		Devices: []string{"1", "2", "4"},
+		Teams: []accessTeam{
+			{Name: "developers", Devices: []string{"4", "1"}},
+			{Name: "ops", Devices: []string{"4"}},
+			{Name: "unchanged", Devices: []string{"1"}},
+		},
+		Grants: []accessGrant{
+			{Team: "developers", Destinations: []string{"3"}, Ports: []string{"tcp:22", "tcp:443"}},
+			{Team: "ops", Destinations: []string{"2"}, Ports: []string{"tcp:5432"}},
+		},
+		DeviceGrants: []deviceServiceGrant{
+			{Destination: "3", Port: "tcp:22", Devices: []string{"4", "1"}},
+			{Destination: "4", Port: "tcp:5432", Devices: []string{"1"}},
+			{Destination: "1", Port: "tcp:443", Devices: []string{"2"}},
+		},
+		Transport: []transportGrant{
+			{Kind: "exit-node", Sources: []string{"1", "4"}, Destination: "3"},
+			{Kind: "peer-relay", Sources: []string{"2"}, Destination: "4"},
+		},
+	}
+
+	d := diffPlans(before, after)
+
+	if !slices.Equal(d.AddedDevices, []string{"4"}) || !slices.Equal(d.RemovedDevices, []string{"3"}) {
+		t.Fatalf("unexpected device diff: added=%v removed=%v", d.AddedDevices, d.RemovedDevices)
+	}
+	if len(d.AddedTeams) != 1 || d.AddedTeams[0].Name != "ops" || !slices.Equal(d.AddedTeams[0].Devices, []string{"4"}) {
+		t.Fatalf("unexpected added teams: %+v", d.AddedTeams)
+	}
+	if len(d.RemovedTeams) != 1 || d.RemovedTeams[0].Name != "legacy" || !slices.Equal(d.RemovedTeams[0].Devices, []string{"3"}) {
+		t.Fatalf("unexpected removed teams: %+v", d.RemovedTeams)
+	}
+	if len(d.UpdatedTeams) != 1 || d.UpdatedTeams[0].Name != "developers" ||
+		!slices.Equal(d.UpdatedTeams[0].AddedDevices, []string{"4"}) ||
+		!slices.Equal(d.UpdatedTeams[0].RemovedDevices, []string{"2"}) {
+		t.Fatalf("unexpected updated teams: %+v", d.UpdatedTeams)
+	}
+	if len(d.AddedGrants) != 1 || d.AddedGrants[0].Team != "ops" || !slices.Equal(d.AddedGrants[0].Ports, []string{"tcp:5432"}) {
+		t.Fatalf("unexpected added grants: %+v", d.AddedGrants)
+	}
+	if len(d.RemovedGrants) != 1 || d.RemovedGrants[0].Team != "legacy" || !slices.Equal(d.RemovedGrants[0].Ports, []string{"tcp:80"}) {
+		t.Fatalf("unexpected removed grants: %+v", d.RemovedGrants)
+	}
+	if len(d.AddedDeviceGrants) != 1 || d.AddedDeviceGrants[0].Destination != "4" || d.AddedDeviceGrants[0].Port != "tcp:5432" || !slices.Equal(d.AddedDeviceGrants[0].Devices, []string{"1"}) {
+		t.Fatalf("unexpected added device grants: %+v", d.AddedDeviceGrants)
+	}
+	if len(d.RemovedDeviceGrants) != 1 || d.RemovedDeviceGrants[0].Destination != "2" || d.RemovedDeviceGrants[0].Port != "tcp:8443" || !slices.Equal(d.RemovedDeviceGrants[0].Devices, []string{"3"}) {
+		t.Fatalf("unexpected removed device grants: %+v", d.RemovedDeviceGrants)
+	}
+	if len(d.UpdatedDeviceGrants) != 1 || d.UpdatedDeviceGrants[0].Destination != "3" || d.UpdatedDeviceGrants[0].Port != "tcp:22" ||
+		!slices.Equal(d.UpdatedDeviceGrants[0].AddedDevices, []string{"4"}) ||
+		!slices.Equal(d.UpdatedDeviceGrants[0].RemovedDevices, []string{"2"}) {
+		t.Fatalf("unexpected updated device grants: %+v", d.UpdatedDeviceGrants)
+	}
+	if len(d.AddedTransport) != 1 || d.AddedTransport[0].Kind != "peer-relay" || d.AddedTransport[0].Destination != "4" {
+		t.Fatalf("unexpected added transport: %+v", d.AddedTransport)
+	}
+	if len(d.RemovedTransport) != 1 || d.RemovedTransport[0].Kind != "peer-relay" || d.RemovedTransport[0].Destination != "3" {
+		t.Fatalf("unexpected removed transport: %+v", d.RemovedTransport)
+	}
+	if len(d.UpdatedTransport) != 1 || d.UpdatedTransport[0].Kind != "exit-node" || d.UpdatedTransport[0].Destination != "3" ||
+		!slices.Equal(d.UpdatedTransport[0].AddedSources, []string{"4"}) ||
+		!slices.Equal(d.UpdatedTransport[0].RemovedSources, []string{"2"}) {
+		t.Fatalf("unexpected updated transport: %+v", d.UpdatedTransport)
+	}
+}
+
+func TestWorkflowSnapshotProposalDiffs(t *testing.T) {
+	f := newApprovalFixture(t)
+	basePlan := accessPlan{
+		Devices: []string{"1"},
+		Teams:   []accessTeam{{Name: "developers", Devices: []string{"1"}}},
+		Grants:  []accessGrant{{Team: "developers", Destinations: []string{"1"}, Ports: []string{"tcp:443"}}},
+	}
+	baseID := f.propose(t, basePlan)
+	if r := f.request("approve", map[string]string{"id": baseID}); r.Code != 200 {
+		t.Fatalf("approve base plan failed: %d %s", r.Code, r.Body.String())
+	}
+
+	nextPlan := accessPlan{
+		Devices: []string{"1", "2"},
+		Teams:   []accessTeam{{Name: "developers", Devices: []string{"1", "2"}}},
+		Grants:  []accessGrant{{Team: "developers", Destinations: []string{"2"}, Ports: []string{"tcp:5432"}}},
+	}
+	nextID := f.propose(t, nextPlan)
+
+	view, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("workflowSnapshot failed: %v", err)
+	}
+	if _, ok := view.ProposalDiffs[baseID]; ok {
+		t.Fatalf("approved proposal %s should not be in ProposalDiffs", baseID)
+	}
+	d, ok := view.ProposalDiffs[nextID]
+	if !ok {
+		t.Fatalf("pending proposal %s missing from ProposalDiffs", nextID)
+	}
+	if !slices.Equal(d.AddedDevices, []string{"2"}) {
+		t.Fatalf("expected added device 2, got %v", d.AddedDevices)
+	}
+	if len(d.UpdatedTeams) != 1 || d.UpdatedTeams[0].Name != "developers" || !slices.Equal(d.UpdatedTeams[0].AddedDevices, []string{"2"}) {
+		t.Fatalf("expected developers team updated with device 2, got %+v", d.UpdatedTeams)
+	}
+	if len(d.AddedGrants) != 1 || d.AddedGrants[0].Ports[0] != "tcp:5432" {
+		t.Fatalf("expected added grant tcp:5432, got %+v", d.AddedGrants)
+	}
+	if len(d.RemovedGrants) != 1 || d.RemovedGrants[0].Ports[0] != "tcp:443" {
+		t.Fatalf("expected removed grant tcp:443, got %+v", d.RemovedGrants)
+	}
+}
+
+func TestWorkflowDeviceApprove(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.mu.Lock()
+	ineligible := approvalNode{
+		node:       node{ID: "3", Name: "device-3", GivenName: "device-3", IPs: []string{"100.64.0.3"}, Expiry: time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)},
+		MachineKey: "mkey:test-key-3",
+	}
+	ineligible.UserIdentity.user = user{ID: "3", Email: "mallory@untrusted.test", Provider: "oidc"}
+	ineligible.UserIdentity.ProviderID = "https://accounts.google.com/subject-3"
+	f.nodes = append(f.nodes, ineligible)
+	f.mu.Unlock()
+
+	view, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("workflowSnapshot failed: %v", err)
+	}
+
+	if r := f.request("device-approve", map[string]any{"id": "1", "revision": view.Revision + 1, "inventory": view.Inventory}); r.Code != 409 {
+		t.Fatalf("expected 409 for stale revision, got %d %s", r.Code, r.Body.String())
+	}
+	if r := f.request("device-approve", map[string]any{"id": "1", "revision": view.Revision, "inventory": "stale-digest"}); r.Code != 409 {
+		t.Fatalf("expected 409 for stale inventory, got %d %s", r.Code, r.Body.String())
+	}
+	if r := f.request("device-approve", map[string]any{"id": "3", "revision": view.Revision, "inventory": view.Inventory}); r.Code != 409 {
+		t.Fatalf("expected 409 for ineligible device, got %d %s", r.Code, r.Body.String())
+	}
+	if r := f.request("device-approve", map[string]any{"id": "999", "revision": view.Revision, "inventory": view.Inventory}); r.Code != 409 {
+		t.Fatalf("expected 409 for unknown device, got %d %s", r.Code, r.Body.String())
+	}
+
+	r := f.request("device-approve", map[string]any{"id": "1", "revision": view.Revision, "inventory": view.Inventory})
+	if r.Code != 200 {
+		t.Fatalf("device-approve failed: %d %s", r.Code, r.Body.String())
+	}
+	var resp struct {
+		OK         bool     `json:"ok"`
+		ProposalID string   `json:"proposal_id"`
+		Diff       planDiff `json:"diff"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode device-approve response: %v", err)
+	}
+	if !resp.OK || resp.ProposalID == "" {
+		t.Fatalf("expected proposal_id in response: %+v", resp)
+	}
+	if !slices.Equal(resp.Diff.AddedDevices, []string{"1"}) || len(resp.Diff.RemovedDevices) != 0 {
+		t.Fatalf("unexpected diff from device-approve: %+v", resp.Diff)
+	}
+	if len(f.mutations) != 0 {
+		t.Fatalf("device-approve mutated Headscale before approval: %v", f.mutations)
+	}
+
+	if r := f.request("approve", map[string]string{"id": resp.ProposalID}); r.Code != 200 {
+		t.Fatalf("approve single-device proposal failed: %d %s", r.Code, r.Body.String())
+	}
+	view, err = f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("workflowSnapshot after approve failed: %v", err)
+	}
+	if !slices.Equal(view.Plan.Devices, []string{"1"}) {
+		t.Fatalf("expected device 1 in applied plan, got %v", view.Plan.Devices)
+	}
+
+	if r := f.request("device-approve", map[string]any{"id": "1", "revision": view.Revision, "inventory": view.Inventory}); r.Code != 409 {
+		t.Fatalf("expected 409 for already approved device, got %d %s", r.Code, r.Body.String())
+	}
+
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Blocked = "blocked for test"
+	f.a.workflow.mu.Unlock()
+	if r := f.request("device-approve", map[string]any{"id": "2", "revision": view.Revision, "inventory": view.Inventory}); r.Code != 409 {
+		t.Fatalf("expected 409 for blocked workflow, got %d %s", r.Code, r.Body.String())
+	}
+
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Blocked = ""
+	f.a.workflow.state.WritesPaused = true
+	f.a.workflow.mu.Unlock()
+	if r := f.request("device-approve", map[string]any{"id": "2", "revision": view.Revision, "inventory": view.Inventory}); r.Code != 409 {
+		t.Fatalf("expected 409 for paused workflow, got %d %s", r.Code, r.Body.String())
+	}
+}
+
+func TestWorkflowDeviceApproveStoreWriteFailureLeavesStateUnchanged(t *testing.T) {
+	f := newApprovalFixture(t)
+	view, err := f.a.workflowSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("workflowSnapshot failed: %v", err)
+	}
+
+	f.a.workflow.mu.Lock()
+	origStorePath := f.a.workflow.store.path
+	origProposals := len(f.a.workflow.state.Proposals)
+	origAudit := len(f.a.workflow.state.Audit)
+	f.a.workflow.store.path = filepath.Join(t.TempDir(), "missing-dir", "state.json")
+	f.a.workflow.mu.Unlock()
+	t.Cleanup(func() {
+		f.a.workflow.mu.Lock()
+		f.a.workflow.store.path = origStorePath
+		f.a.workflow.mu.Unlock()
+	})
+
+	r := f.request("device-approve", map[string]any{"id": "1", "revision": view.Revision, "inventory": view.Inventory})
+	if r.Code != 409 {
+		t.Fatalf("expected 409 on store.write failure, got %d %s", r.Code, r.Body.String())
+	}
+
+	f.a.workflow.mu.RLock()
+	gotProposals := len(f.a.workflow.state.Proposals)
+	gotAudit := len(f.a.workflow.state.Audit)
+	f.a.workflow.mu.RUnlock()
+	if gotProposals != origProposals {
+		t.Fatalf("expected proposals count to remain %d after failed store.write, got %d", origProposals, gotProposals)
+	}
+	if gotAudit != origAudit {
+		t.Fatalf("expected audit count to remain %d after failed store.write, got %d", origAudit, gotAudit)
+	}
 }

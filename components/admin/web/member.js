@@ -96,9 +96,10 @@ function scheduleRefresh() {
 
 function closeDrawer() {
   if (openDrawer) {
-    openDrawer.close();
-    openDrawer.remove();
+    const drawer = openDrawer;
     openDrawer = null;
+    drawer.close();
+    drawer.remove();
   }
 }
 
@@ -120,8 +121,8 @@ function formatExpiry(iso) {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return null;
   const diffDays = Math.ceil((ts - Date.now()) / 86400000);
-  if (diffDays <= 0) return {text: "Key expired", soon: true};
-  return {text: "Expires in " + diffDays + (diffDays === 1 ? " day" : " days"), soon: diffDays <= 30};
+  if (diffDays <= 0) return {text: "Key expired", soon: true, expired: true};
+  return {text: "Expires in " + diffDays + (diffDays === 1 ? " day" : " days"), soon: diffDays <= 30, expired: false};
 }
 
 function formatPlatform(device) {
@@ -160,13 +161,53 @@ function openSetupDrawer(data) {
         el("li", {}, el("strong", {}, "Install and open Tailscale."), el("p", {}, el("a", {href: "https://tailscale.com/download", target: "_blank", rel: "noopener noreferrer"}, "Download Tailscale"), " on your work device. If it's already installed, open it and continue.")),
         el("li", {}, el("strong", {}, "Choose the company server."), onboarding),
         el("li", {}, el("strong", {}, "Sign in with your company Google account."), el("p", {}, "Follow the sign-in link opened or shown by Tailscale. In the browser, choose ", el("strong", {}, data.email), ". If Google selects a personal account, choose Use another account. Finish the browser confirmation and any device or VPN permission prompts.")),
-        el("li", {}, el("strong", {}, "Check your device, then open your work tools."), el("p", {}, "Return to this page and select Check device status. Once your device shows Approved, keep Tailscale connected and open the service link provided by your administrator."))),
+        el("li", {}, el("strong", {}, "Check your device, then open your work tools."), el("p", {}, "Return to this page and select Check device status. Once your device shows Approved, keep Tailscale connected and open or copy your service links and SSH commands from the Active services card."))),
       el("p", {class: "member-help-note"}, "Device missing? Check that Tailscale is using the company server above and the same Google account shown on this page.")
     );
   } else {
     body.push(el("p", {role: "status"}, "Your setup address is currently unavailable. Contact your administrator for the company server address before signing in through Tailscale."));
   }
   showMemberDrawer("Connect another device", body);
+}
+
+function openReauthDrawer(device, data) {
+  closeDrawer();
+  const deviceLabel = device?.name || "device";
+  const body = [];
+  if (data.controlURL) {
+    const onboarding = TailgateOnboarding.renderOnboardingPanel({
+      controlURL: data.controlURL,
+      mode: "reauth",
+      initialPlatform: TailgateOnboarding.platformForDevice(device?.os),
+      onStatus: showToast,
+    });
+    const signInHeading = data.email
+      ? "Sign in with " + data.email + "."
+      : "Sign in with your company Google account.";
+    const autoRestorePaused = Boolean(data.blocked || data.writes === false);
+    if (autoRestorePaused) {
+      body.push(
+        el("div", {class: "member-notice-warn", role: "status"}, "Automatic approval restoration is currently paused while access changes are read-only or blocked. You can still renew this device's key now, but an administrator will need to restore your approval and service access after you sign in.")
+      );
+    }
+    const introCopy = autoRestorePaused
+      ? "Renew this device's key without removing it."
+      : "Renew this device's key without removing it. After you sign in with Google, Tailgate restores your approval and service access automatically.";
+    const confirmCopy = autoRestorePaused
+      ? "After you sign in, contact an administrator to restore approval and service access, then select Check device status to confirm your device shows Approved and Online."
+      : "After sign-in finishes, it may take up to ~30 seconds for Tailgate to restore approval and renew your device receipt before Check device status reflects Approved and Online.";
+    body.push(
+      el("p", {}, introCopy),
+      el("ol", {class: "member-steps"},
+        el("li", {}, el("strong", {}, "Run the re-authentication command."), onboarding),
+        el("li", {}, el("strong", {}, signInHeading), el("p", {}, "Complete the browser sign-in flow using your company Google account.")),
+        el("li", {}, el("strong", {}, "Confirm updated status."), el("p", {}, confirmCopy), button("Check device status", "secondary member-btn-sm", () => { closeDrawer(); void refresh(); }))
+      )
+    );
+  } else {
+    body.push(el("p", {role: "status"}, "Your setup address is currently unavailable. Contact your administrator for the company server address before signing in through Tailscale."));
+  }
+  showMemberDrawer("Re-authenticate " + deviceLabel, body);
 }
 
 function openRequestDrawer(data, pendingReq) {
@@ -261,16 +302,90 @@ function renderTopHeader(email) {
   );
 }
 
+function safeServiceURL(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!/^https?:\/\/[^/\s?#]+(?:\/[^\s]*)?$/i.test(trimmed)) return "";
+  if (typeof URL === "function") {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+      return parsed.href;
+    } catch {
+      return "";
+    }
+  }
+  return trimmed;
+}
+
+function formatServiceTarget(svc) {
+  if (svc.ssh?.command) return svc.ssh.command;
+  const host = typeof svc.host === "string" ? svc.host.trim() : "";
+  if (!host) return "";
+  if (svc.port === "tcp:443" || svc.port === "tcp:80") return host;
+  const match = /^(?:tcp|udp):(\d+)$/.exec(svc.port || "");
+  if (!match) return host;
+  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+  return `${formattedHost}:${match[1]}`;
+}
+
+function renderServiceRow(svc) {
+  const isSSH = Boolean(svc.ssh?.command);
+  const targetText = formatServiceTarget(svc);
+  const openURL = svc.online === false ? "" : safeServiceURL(svc.url);
+
+  const targetChildren = [];
+  let targetEl = null;
+  if (targetText) {
+    targetEl = isSSH
+      ? el("code", {class: "member-service-command"}, targetText)
+      : el("span", {class: "member-service-host"}, targetText);
+    targetChildren.push(targetEl);
+    if (svc.online === false) {
+      targetChildren.push(el("span", {class: "member-badge member-badge-neutral"}, "Offline"));
+    }
+    if (isSSH && svc.ssh.checkPeriod) {
+      targetChildren.push(el("span", {class: "member-badge member-badge-neutral"}, "Check " + svc.ssh.checkPeriod));
+    }
+  } else {
+    targetChildren.push(el("span", {class: "member-service-unavailable", role: "status"}, "Address unavailable"));
+  }
+
+  const actions = [];
+  if (openURL) {
+    actions.push(el("a", {
+      class: "secondary member-service-action",
+      href: openURL,
+      target: "_blank",
+      rel: "noopener noreferrer",
+      "aria-label": "Open " + svc.name
+    }, "Open"));
+  }
+  if (targetText) {
+    actions.push(button("Copy", "secondary member-service-action", () => TailgateOnboarding.copyText(targetText, {
+      targetElement: targetEl,
+      onStatus: showToast,
+      label: isSSH ? "SSH command" : svc.name
+    }), {"aria-label": isSSH ? "Copy SSH command for " + svc.name : "Copy address for " + svc.name}));
+  }
+
+  return el("div", {class: "member-service-row"},
+    el("div", {class: "member-service-top"},
+      el("span", {class: "member-service-name"}, svc.name),
+      el("span", {class: "member-port-pill"}, svc.port)
+    ),
+    el("div", {class: "member-service-connect"},
+      el("div", {class: "member-service-target"}, ...targetChildren),
+      actions.length ? el("div", {class: "member-service-actions"}, ...actions) : null
+    )
+  );
+}
+
 function renderServicesCard(services) {
   const count = services.length;
   const countText = count + (count === 1 ? " grant" : " grants");
   const list = count
-    ? el("div", {class: "member-list"}, ...services.map(svc =>
-        el("div", {class: "member-service-row"},
-          el("span", {class: "member-service-name"}, svc.name),
-          el("span", {class: "member-port-pill"}, svc.port)
-        )
-      ))
+    ? el("div", {class: "member-list"}, ...services.map(renderServiceRow))
     : el("div", {class: "member-empty"}, "No active service grants yet. Use Request another service to ask an administrator for access.");
   return el("section", {class: "member-card"},
     el("div", {class: "member-card-head"},
@@ -366,14 +481,22 @@ function renderPendingRequestCard(req, data, standalone = false) {
 function renderDeviceRow(device, data) {
   const isConfirming = confirmingDeviceId === device.id;
   const writesDisabled = data.deviceWrites === false || data.writes === false || data.blocked;
-  const badges = [
-    el("span", {class: "member-badge member-badge-neutral"}, device.status === "approved" ? "Approved" : "Finishing setup")
-  ];
+  const expiry = formatExpiry(device.expiry);
+  const isQuarantined = device.status === "quarantined";
+  const statusBadge = device.status === "approved"
+    ? el("span", {class: "member-badge member-badge-neutral"}, "Approved")
+    : isQuarantined
+      ? el("span", {class: "member-badge member-badge-expired"}, "Needs re-authentication")
+      : el("span", {class: "member-badge member-badge-neutral"}, "Finishing setup");
+  const badges = [statusBadge];
   if (device.online) {
     badges.push(el("span", {class: "member-badge member-badge-online"}, el("span", {class: "member-status-dot", "aria-hidden": "true"}), "Online"));
   } else if (device.lastSeen && !device.lastSeen.startsWith("0001-")) {
     const ago = formatRelativeAgo(device.lastSeen);
     badges.push(el("span", {class: "member-badge member-badge-neutral"}, ago ? "Offline (" + ago + ")" : "Offline"));
+  }
+  if (expiry?.expired) {
+    badges.push(el("span", {class: "member-badge member-badge-expired"}, "Key expired"));
   }
 
   const metaParts = [];
@@ -384,7 +507,6 @@ function renderDeviceRow(device, data) {
     if (metaParts.length) metaParts.push(el("span", {class: "member-meta-sep", "aria-hidden": "true"}, "·"));
     metaParts.push(el("span", {}, platform));
   }
-  const expiry = formatExpiry(device.expiry);
   if (expiry) {
     if (metaParts.length) metaParts.push(el("span", {class: "member-meta-sep", "aria-hidden": "true"}, "·"));
     metaParts.push(el("span", {class: expiry.soon ? "member-expiry-soon" : null}, expiry.text));
@@ -395,6 +517,11 @@ function renderDeviceRow(device, data) {
     renderPortal(lastData);
     scheduleRefresh();
   }, {disabled: writesDisabled, "aria-expanded": isConfirming ? "true" : "false"});
+  const actions = [];
+  if (expiry?.soon || isQuarantined) {
+    actions.push(button("Re-authenticate", "secondary member-btn-sm", () => openReauthDrawer(device, data)));
+  }
+  actions.push(removeToggle);
 
   const rowChildren = [
     el("div", {class: "member-device-top"},
@@ -405,7 +532,7 @@ function renderDeviceRow(device, data) {
         ),
         metaParts.length ? el("div", {class: "member-device-meta"}, ...metaParts) : null
       ),
-      removeToggle
+      el("div", {class: "member-device-actions"}, ...actions)
     )
   ];
 
