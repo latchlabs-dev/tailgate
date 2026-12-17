@@ -336,3 +336,13 @@ or restarts.
 Withdrawal requires a reachable Headscale controller and propagation to peers.
 The ledger retains the most recent accepted source timestamp and digest even
 when a newer snapshot makes no policy changes.
+
+### Descriptive inventory
+
+Pass `--asset-inventory-file` with a regular, operator-managed JSON file, readable by the admin service and not group/world writable. In workflow mode each authenticated admin snapshot joins the file to the approved inventory source by node ID and machine fingerprint (the same digest as the approval receipt). Changes take effect on refresh. Example with a placeholder fingerprint:
+
+```json
+{"version":1,"nodes":{"3":{"fingerprint":"<receipt fingerprint>","assetType":"shared-device","assetRole":"lab","location":"on-prem","country":"japan"}}}
+```
+
+Type is `server`, `personal-device`, `shared-device` or `unknown`. Other values are lowercase hyphenated slugs up to 48 characters. Use `unknown` for missing evidence. Location means hosting environment. Country means physical installation country. Never infer either from customer names or network egress. Missing or mismatched identities show no labels. These fields have no effect on user grants, ACL tags, approval class, or ownership.

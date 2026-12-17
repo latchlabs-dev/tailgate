@@ -237,6 +237,8 @@ func TestSnapshotWorkflowProjectionDigestAndMetadata(t *testing.T) {
 	collectedAt := time.Now().UTC().Format(time.RFC3339)
 	metaJSON := fmt.Sprintf(`{"collectedAt":%q,"nodes":{"1":{"hostname":"device-1","os":"Linux","osVersion":"6.8","model":"ThinkPad","architecture":"amd64","version":"1.80.0"},"3":{"hostname":"device-3","os":"macOS","osVersion":"15.0","model":"MacBookPro","architecture":"arm64","version":"1.80.0"}}}`, collectedAt)
 	f.a.o.deviceMetadataFile = credential(t, "device-metadata.json", metaJSON)
+	assets := fmt.Sprintf(`{"version":1,"nodes":{"3":{"fingerprint":%q,"assetType":"shared-device","assetRole":"lab","location":"on-prem","country":"japan"}}}`, nodeFingerprint(n3))
+	f.a.o.assetInventoryFile = credential(t, "assets.json", assets)
 
 	snapRes := call(f.a, "GET", "/api/snapshot", "", f.cookie, "", f.a.o.origin, "127.0.0.1:18100")
 	if snapRes.Code != 200 {
@@ -272,6 +274,9 @@ func TestSnapshotWorkflowProjectionDigestAndMetadata(t *testing.T) {
 	byID := map[string]node{}
 	for _, n := range snap.Nodes {
 		byID[n.ID] = n
+	}
+	if byID["3"].Country != "japan" || byID["3"].AssetRole != "lab" || strings.Contains(rawBody, nodeFingerprint(n3)) {
+		t.Fatal("asset projection missing or disclosed identity")
 	}
 	// Approved node 1 should have original owner override + device metadata.
 	if byID["1"].User.Email != "alice@example.com" {

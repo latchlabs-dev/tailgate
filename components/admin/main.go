@@ -35,6 +35,7 @@ var assets embed.FS
 const maxResponse = 2 << 20
 
 type options struct {
+	assetInventoryFile string
 	listen, origin, upstream, keyFile, loginFile, configFile, googleFile             string
 	workflowFile, operationsFile, publicSite, configServiceFile                      string
 	deviceMetadataFile, deviceAuditFile, operatorSocket                              string
@@ -64,6 +65,7 @@ type user struct {
 
 // Explicit projection excludes preAuthKey, machineKey, nodeKey and discoKey.
 type node struct {
+	AssetLabels
 	ID                  string   `json:"id"`
 	Name                string   `json:"name"`
 	GivenName           string   `json:"givenName"`
@@ -849,6 +851,7 @@ func (a *app) getSnapshot(w http.ResponseWriter, r *http.Request) {
 		publicNodes = []node{}
 	}
 	applyDeviceMetadata(a.o.deviceMetadataFile, publicNodes)
+	applyAssetInventory(a.o.assetInventoryFile, approvalNodes, publicNodes)
 	if workflowData != nil {
 		for i := range publicNodes {
 			if original, ok := workflowData.Owners[publicNodes[i].ID]; ok {
@@ -1597,6 +1600,7 @@ func main() {
 	flag.StringVar(&o.configServiceFile, "config-service-file", "", "private common configuration service registry and durable state path")
 	flag.StringVar(&o.workflowFile, "workflow-config-file", "", "private durable device and access approval configuration")
 	flag.BoolVar(&o.accessWrites, "allow-access-changes", false, "enable explicit proposal approval, revocation and reconciliation")
+	flag.StringVar(&o.assetInventoryFile, "asset-inventory-file", "", "admin-only descriptive asset inventory")
 	flag.StringVar(&o.deviceMetadataFile, "device-metadata-file", "", "read-only device metadata projection")
 	flag.StringVar(&o.deviceAuditFile, "device-audit-file", "", "private durable device lifecycle audit log path")
 	flag.StringVar(&o.operationsFile, "operations-status-file", "", "read-only safe operational status JSON projection")
