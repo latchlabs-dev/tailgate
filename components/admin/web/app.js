@@ -54,10 +54,14 @@ const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 const pendingRequests = new Set(),
   selectedDevices = new Set(),
-  liveStatusTimers = new Set();
-function clearLiveStatusTimers() {
-  for (const id of liveStatusTimers) clearTimeout(id);
-  liveStatusTimers.clear();
+  liveStatusTimers = new Map();
+function clearLiveStatusTimers(container = null) {
+  for (const [id, element] of liveStatusTimers) {
+    if (!container || !element.isConnected || container.contains?.(element)) {
+      clearTimeout(id);
+      liveStatusTimers.delete(id);
+    }
+  }
 }
 const el = (tag, attrs = {}, ...children) => {
   const n = document.createElement(tag);
@@ -133,13 +137,15 @@ const liveStatus = ({ className = "", srOnly = false, debounceMs = 250 } = {}) =
       return;
     }
     const epoch = authEpoch;
+    const wasConnected = element.isConnected;
     pendingTimer = setTimeout(() => {
       liveStatusTimers.delete(pendingTimer);
       pendingTimer = null;
       if (epoch !== authEpoch) return;
+      if (wasConnected && (!element.isConnected || element.closest?.("dialog:not([open])"))) return;
       target.textContent = message;
     }, debounceMs);
-    liveStatusTimers.add(pendingTimer);
+    liveStatusTimers.set(pendingTimer, element);
   };
   const update = (
     visualNodes,
@@ -1079,6 +1085,7 @@ function showDialog(title, ...content) {
   if (returnFocusTarget) modalReturnFocus = captureFocusTarget(returnFocusTarget);
   else if (!modal.open) modalReturnFocus = captureFocusTarget();
   modalRestoreFocus = true;
+  clearLiveStatusTimers(modal);
   modal.replaceChildren(
     closeButton("Close dialog", () => modal.close()),
     el("h2", { id: "modal-title" }, title),
@@ -5563,9 +5570,23 @@ function manageService(service) {
   });
   const noMatches = el("p", {class:"secondary-text"}, "No matching users.");
   noMatches.hidden = true;
+  const searchStatus = liveStatus({ srOnly: true });
   const search = el("input", {type:"search", placeholder:"Search by name or email…", "aria-label":"Find service recipients", oninput:() => {
-    rows.forEach(r => r.row.hidden = !r.text.includes(search.value.toLowerCase()));
-    noMatches.hidden = rows.some(r => !r.row.hidden);
+    const query = search.value.toLowerCase();
+    let visible = 0;
+    rows.forEach(r => {
+      const match = r.text.includes(query);
+      r.row.hidden = !match;
+      if (match) visible++;
+    });
+    noMatches.hidden = visible > 0;
+    if (!visible) {
+      searchStatus.announce("No matching users.", { debounce: true });
+    } else if (visible < rows.length) {
+      searchStatus.announce(`${visible} of ${rows.length} users shown.`, { debounce: true });
+    } else {
+      searchStatus.announce(`${visible} ${visible === 1 ? "user" : "users"} shown.`, { debounce: true });
+    }
   }});
   const review = button("Review changes", "primary", async () => {
     const epoch = authEpoch, desired = [...selected];
@@ -5608,7 +5629,7 @@ function manageService(service) {
           document.querySelector("#inventory-access")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
         },
       }, "Inventory access rules"),
-      "."), ...inheritanceDetails(service), search, count, list, noMatches,
+      "."), ...inheritanceDetails(service), search, searchStatus.element, count, list, noMatches,
     !candidates.length ? el("p", {}, "Approve a company member before assigning service access.") : null, error,
     el("div", {class:"dialog-actions"}, button("Cancel", "secondary", () => modal.close()), review));
 }
@@ -6534,6 +6555,7 @@ drawer.addEventListener("close", () => {
   resumeDeferredPoll();
 });
 modal.addEventListener("close", () => {
+  clearLiveStatusTimers(modal);
   const target = modalRestoreFocus ? modalReturnFocus : null;
   modalReturnFocus = null;
   modalRestoreFocus = true;

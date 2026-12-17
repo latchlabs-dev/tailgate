@@ -1020,6 +1020,85 @@ test("service search, unchanged selections and conflict errors preserve a review
   const action=review.dispatch('click');h.take('/api/workflow/service-propose').reply({error:'Inventory changed; refresh and review again'},409);await action;
   assert.match(h.element('modal').textContent,/Inventory changed/);assert.equal(bob.checked,true);assert.equal(review.disabled,false);
 });
+test("manageService() announces debounced recipient filter results via mounted sr-only status and cancels timers on close or step transition", async () => {
+  const h = await signedIn();
+  h.run(`data.workflow=${JSON.stringify(permissionsFixture)};manageService(data.workflow.services[0]);`);
+  const modal = h.element("modal");
+  const status = modal.querySelector(".sr-only[role='status']");
+  assert.ok(status, "mounted sr-only status region exists inside #modal");
+  assert.equal(status.attributes.get("aria-live"), "polite");
+  assert.equal(status.attributes.get("aria-atomic"), "true");
+  assert.equal(status.textContent, "", "silent on initial modal open");
+
+  const count = modal.querySelector(".selection-count[role='status']");
+  assert.ok(count, "selection count status exists independently");
+  assert.equal(count.textContent, "1 person selected");
+
+  const search = modal.querySelector('input[type="search"]');
+  search.focus();
+  search.value = "bob";
+  await search.dispatch("input");
+  assert.equal(h.document.activeElement, search);
+  assert.equal(status.textContent, "", "search announcement is debounced");
+  await wait(280);
+  assert.equal(status.textContent, "1 of 2 users shown.");
+
+  search.value = "no-such-user";
+  await search.dispatch("input");
+  await wait(280);
+  assert.equal(status.textContent, "No matching users.");
+
+  search.value = "";
+  await search.dispatch("input");
+  await wait(280);
+  assert.equal(status.textContent, "2 users shown.");
+
+  // Checkbox toggles update selection count independently of search status.
+  const bob = modal.querySelectorAll("input").find((i) => i.value === "person-bob");
+  bob.checked = true;
+  await bob.dispatch("change");
+  assert.equal(count.textContent, "2 people selected");
+  assert.equal(status.textContent, "2 users shown.");
+
+  // Closing the modal cancels pending search status timers.
+  search.value = "alice";
+  await search.dispatch("input");
+  modal.close();
+  await wait(280);
+  assert.equal(status.textContent, "2 users shown.", "closing modal cancels pending live-status timer");
+
+  // Transitioning to the review dialog cancels pending search status timers.
+  h.run("manageService(data.workflow.services[0]);");
+  const status2 = modal.querySelector(".sr-only[role='status']");
+  const bob2 = modal.querySelectorAll("input").find((i) => i.value === "person-bob");
+  bob2.checked = true;
+  await bob2.dispatch("change");
+  const search2 = modal.querySelector('input[type="search"]');
+  search2.value = "bob";
+  await search2.dispatch("input");
+  const review = modal.querySelectorAll("button").find((b) => b.textContent === "Review changes");
+  const action = review.dispatch("click");
+  h.take("/api/workflow/service-propose").reply({ ok: true, proposal_id: "review-live-status" });
+  await settle();
+  h.take("/api/snapshot").reply({ ...privateSnapshot, workflow: permissionsFixture });
+  await action;
+  assert.match(modal.textContent, /Review service access/);
+  await wait(280);
+  assert.equal(status2.textContent, "", "transitioning to review dialog cancels pending live-status timer");
+
+  // Zero candidates announce empty state without throwing or enabling review.
+  const emptyWorkflow = { ...permissionsFixture, users: [], service_access: [] };
+  h.run(`data.workflow=${JSON.stringify(emptyWorkflow)};manageService(data.workflow.services[0]);`);
+  const emptyStatus = modal.querySelector(".sr-only[role='status']");
+  const emptySearch = modal.querySelector('input[type="search"]');
+  const emptyReview = modal.querySelectorAll("button").find((b) => b.textContent === "Review changes");
+  assert.equal(emptyReview.disabled, true);
+  emptySearch.value = "alice";
+  await emptySearch.dispatch("input");
+  await wait(280);
+  assert.equal(emptyStatus.textContent, "No matching users.");
+  assert.equal(emptyReview.disabled, true);
+});
 test("blocked services hide mutation controls and a delayed proposal cannot restore signed-out state", async () => {
   const h=await signedIn();h.run(`data.workflow=${JSON.stringify({...permissionsFixture,blocked:'Review required'})};location.hash='#services';render();`);
   assert.doesNotMatch(h.element('main').textContent,/Manage access|Add service/);
