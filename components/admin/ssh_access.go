@@ -150,6 +150,10 @@ func (w *workflow) sshAccessProjected(plan accessPlan, nodes []approvalNode) []s
 }
 
 func (w *workflow) sshAccessProjectedFor(plan accessPlan, nodes []approvalNode, overrideDevice *[]sshAccessPin, overrideIdentity *[]sshIdentityAccess) []sshAccessStatus {
+	return w.sshAccessProjectedWithServices(plan, nodes, overrideDevice, overrideIdentity, w.state.Services)
+}
+
+func (w *workflow) sshAccessProjectedWithServices(plan accessPlan, nodes []approvalNode, overrideDevice *[]sshAccessPin, overrideIdentity *[]sshIdentityAccess, services []serviceDefinition) []sshAccessStatus {
 	receipts := make(map[string]deviceReceipt, len(w.state.Receipts))
 	for id, r := range w.state.Receipts {
 		receipts[id] = r
@@ -166,7 +170,7 @@ func (w *workflow) sshAccessProjectedFor(plan accessPlan, nodes []approvalNode, 
 			}
 		}
 	}
-	pins := w.sshPinsFor(plan, receipts, w.allSSHAccess(overrideDevice), w.allSSHIdentityAccess(overrideIdentity))
+	pins := w.sshPinsForWithServices(plan, receipts, w.allSSHAccess(overrideDevice), w.allSSHIdentityAccess(overrideIdentity), services)
 	return sshAccessStatusFor(plan, receipts, pins)
 }
 
@@ -195,10 +199,14 @@ func (w *workflow) sshRuleViews(plan accessPlan, receipts map[string]deviceRecei
 				switch {
 				case !dstOK || dst.Fingerprint != rule.DestinationFingerprint:
 					view.Reason = "destination device identity does not match rule"
+				case expiredAt(dst.effectiveExpiry()):
+					view.Reason = "destination device authorization has expired"
 				case !slices.Contains(plan.Devices, rule.Destination):
 					view.Reason = "destination device not approved in plan"
 				case isPrivilegedService(w.state.Services, rule.Destination, "tcp:22"):
 					view.Reason = "privileged tcp:22 service requires per-device SSH pins"
+				case w.hasRevokedRequestLocked(rule.Subject):
+					view.Reason = "user company access is revoked"
 				default:
 					view.Reason = "no approved personal devices for user"
 				}
@@ -605,8 +613,12 @@ func (w *workflow) compileAccess(plan accessPlan) (string, error) {
 }
 
 func (w *workflow) compileAccessWithSSH(plan accessPlan, devicePins []sshAccessPin, identityRules []sshIdentityAccess) (string, error) {
+	return w.compileAccessWithSSHAndServices(plan, devicePins, identityRules, w.state.Services)
+}
+
+func (w *workflow) compileAccessWithSSHAndServices(plan accessPlan, devicePins []sshAccessPin, identityRules []sshIdentityAccess, services []serviceDefinition) (string, error) {
 	raw, err := compileAccess(plan, w.state.Receipts)
-	pins := w.sshPinsFor(plan, w.state.Receipts, devicePins, identityRules)
+	pins := w.sshPinsForWithServices(plan, w.state.Receipts, devicePins, identityRules, services)
 	if err != nil || (len(pins) == 0 && len(w.state.InventoryGrants) == 0) {
 		return raw, err
 	}

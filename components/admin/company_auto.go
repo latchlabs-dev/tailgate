@@ -142,6 +142,9 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 			if newDevices == 16 || receipt.Workload || receipt.excludesUserGrants() || receipt.Fingerprint != nodeFingerprint(node) {
 				continue
 			}
+			if w.state.CompanyReapprovalEligible[node.ID] != nodeFingerprint(node) {
+				continue
+			}
 			if fingerprint, excluded := w.state.AutoExcluded[node.ID]; excluded && fingerprint == nodeFingerprint(node) {
 				continue
 			}
@@ -331,6 +334,22 @@ func (a *app) admitCompanyDevicesWithQuarantine(ctx context.Context, nodes []app
 		}
 	}
 	w.state.Plan = desiredPlan
+	if len(w.state.CompanyRevokedExcluded) > 0 {
+		for _, id := range desiredPlan.Devices {
+			delete(w.state.CompanyRevokedExcluded, id)
+		}
+		if len(w.state.CompanyRevokedExcluded) == 0 {
+			w.state.CompanyRevokedExcluded = nil
+		}
+	}
+	if len(w.state.CompanyReapprovalEligible) > 0 {
+		for _, id := range desiredPlan.Devices {
+			delete(w.state.CompanyReapprovalEligible, id)
+		}
+		if len(w.state.CompanyReapprovalEligible) == 0 {
+			w.state.CompanyReapprovalEligible = nil
+		}
+	}
 	w.state.Revision++
 	w.record("system:company-approval", "company devices admitted", "")
 	if err := w.store.write(w.state); err != nil {

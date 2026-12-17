@@ -9,7 +9,15 @@
     for (const [key, value] of Object.entries(attrs)) {
       if (key === "class") node.className = value;
       else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-      else node.setAttribute(key, value);
+      else if (typeof value === "boolean") {
+        if (key in node || key === "disabled" || key === "hidden" || key === "checked" || key === "selected" || key === "required") {
+          node[key] = value;
+        }
+        if (value) node.setAttribute(key, "");
+        else node.removeAttribute?.(key);
+      } else if (value !== null && value !== undefined) {
+        node.setAttribute(key, value);
+      }
     }
     for (const child of children.flat()) {
       if (child !== null && child !== undefined) {

@@ -275,6 +275,31 @@ func (w *workflow) checkSnapshotFreshness(snapshot *inventorySnapshot, snapErr *
 	return snapshot, nil
 }
 
+func nodeHasPrivilegedService(services []serviceDefinition, nodeID string) bool {
+	for _, s := range services {
+		if s.Destination == nodeID && s.Privileged {
+			return true
+		}
+	}
+	return false
+}
+
+func allowedInventoryPortsForNode(services []serviceDefinition, nodeID string, ports []string) []string {
+	var allowed []string
+	for _, port := range ports {
+		if port == "*" {
+			if nodeHasPrivilegedService(services, nodeID) {
+				return nil
+			}
+			return []string{"*"}
+		}
+		if !isPrivilegedService(services, nodeID, port) {
+			allowed = append(allowed, port)
+		}
+	}
+	return allowed
+}
+
 func (w *workflow) validateInventoryPolicyContext(p *inventoryPolicy, snapshot *inventorySnapshot, snapErr *inventoryError) error {
 	if p == nil {
 		return errors.New("inventory policy is required")
@@ -317,6 +342,19 @@ func (w *workflow) validateInventoryPolicyContext(p *inventoryPolicy, snapshot *
 			extFP, exists := snapshot.Identities[external]
 			if !exists || extFP != b.ExternalFingerprint {
 				return errors.New("binding " + external + " does not match the live inventory snapshot identity")
+			}
+		}
+	}
+	if snapshot != nil {
+		for _, rule := range p.Rules {
+			for external, b := range p.Bindings {
+				if !slices.Contains(snapshot.Devices[external], rule.Tag) {
+					continue
+				}
+				allowed := allowedInventoryPortsForNode(w.state.Services, b.Node, rule.Ports)
+				if len(allowed) != len(rule.Ports) {
+					return errors.New("inventory rule for tag " + rule.Tag + " targets a privileged service on node " + b.Node + "; privileged services require explicit per-device grants")
+				}
 			}
 		}
 	}
@@ -426,24 +464,43 @@ func (w *workflow) inventoryGrantsFor(plan accessPlan, data inventorySnapshot) (
 	var grants []compiledGrant
 	var origins []inventoryAccessRule
 	for _, rule := range policy.Rules {
-		var src, dst []string
+		var src []string
 		for _, id := range plan.Devices {
 			r := w.state.Receipts[id]
 			if !r.excludesUserGrants() && r.Original.Provider == "oidc" && !expiredAt(r.effectiveExpiry()) && w.approvedRequestForIdentity(r.Original.Email, r.ProviderID) != nil && slices.Contains(policy.Groups[rule.Group], googleSubject(r.ProviderID)) {
 				src = append(src, r.Tag)
 			}
 		}
+		if len(src) == 0 {
+			continue
+		}
+		slices.Sort(src)
+		byPorts := map[string][]string{}
+		portsByKey := map[string][]string{}
+		var portKeys []string
 		for external, b := range policy.Bindings {
 			r := w.state.Receipts[b.Node]
 			if data.Identities[external] == b.ExternalFingerprint && r.Fingerprint == b.Fingerprint && slices.Contains(plan.Devices, b.Node) && !expiredAt(r.effectiveExpiry()) && slices.Contains(data.Devices[external], rule.Tag) {
-				dst = append(dst, r.Tag)
+				allowed := allowedInventoryPortsForNode(w.state.Services, b.Node, rule.Ports)
+				if len(allowed) == 0 {
+					continue
+				}
+				key := strings.Join(allowed, ",")
+				if _, seen := portsByKey[key]; !seen {
+					portsByKey[key] = allowed
+					portKeys = append(portKeys, key)
+				}
+				byPorts[key] = append(byPorts[key], r.Tag)
 			}
 		}
-		if len(src) > 0 && len(dst) > 0 {
-			slices.Sort(src)
-			slices.Sort(dst)
+		if len(portKeys) > 0 {
+			slices.Sort(portKeys)
 			origins = append(origins, rule)
-			grants = append(grants, compiledGrant{Src: src, Dst: dst, IP: rule.Ports})
+			for _, key := range portKeys {
+				dst := byPorts[key]
+				slices.Sort(dst)
+				grants = append(grants, compiledGrant{Src: append([]string(nil), src...), Dst: dst, IP: portsByKey[key]})
+			}
 		}
 	}
 	return grants, origins
@@ -587,7 +644,7 @@ func (w *workflow) guardStatus(now time.Time) (bool, time.Time, *inventoryError)
 		return false, info.ModTime(), &inventoryError{Category: "guard_unready", Message: "Inventory guard heartbeat does not match this approval ledger"}
 	}
 	age := now.Sub(info.ModTime())
-	if age < 0 || age >= 45*time.Second {
+	if age < -2*time.Second || age >= 45*time.Second {
 		return false, info.ModTime(), &inventoryError{Category: "guard_unready", Message: "Inventory guard heartbeat is stale"}
 	}
 	return true, info.ModTime(), nil

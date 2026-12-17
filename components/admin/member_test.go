@@ -1863,6 +1863,7 @@ func TestCompanyInviteLifecycleAndSubjectBoundRedemption(t *testing.T) {
 	// Re-invite and redeem through verified Google sign-in at /start.
 	gf := newGoogleFixture(t)
 	gf.a.workflow = f.a.workflow
+	gf.a.o.accessWrites = true
 	gf.a.google.memberDomains = map[string]bool{"example.com": true}
 	gf.mode = "unapproved-email"
 	w = call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"mallory@example.com","auto_access":{"service":"Satellite","destination_id":"2","port":"tcp:8443"}}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
@@ -1953,9 +1954,9 @@ func TestCompanyInviteRejectsPendingRevokedAndRequestCap(t *testing.T) {
 	if len(f.a.workflow.state.Invites) != 1 {
 		t.Fatalf("invite should remain unconsumed when redemption fails at cap: %+v", f.a.workflow.state.Invites)
 	}
-	lastAudit := f.a.workflow.state.Audit[len(f.a.workflow.state.Audit)-1]
+	lastAudit := f.a.workflow.state.MemberAudit[len(f.a.workflow.state.MemberAudit)-1]
 	if lastAudit.Action != "company-invite-redemption-failed" {
-		t.Fatalf("expected company-invite-redemption-failed audit entry, got %+v", lastAudit)
+		t.Fatalf("expected company-invite-redemption-failed member audit entry, got %+v", lastAudit)
 	}
 }
 

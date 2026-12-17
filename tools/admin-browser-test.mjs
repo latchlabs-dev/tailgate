@@ -6442,3 +6442,106 @@ test("Workflow approval_expiry drives Expiring soon badges and filters while kee
   assert.match(drawerText, /\(in 10 days\)/);
   assert.ok(h.element("drawer").querySelectorAll("button").some((b) => b.textContent === "Enable key expiry…"));
 });
+
+test("Release review regressions: el() boolean attrs, View in Machines owner filter, missing binding guard, bridge busy check, planEditor null check, and SSH invited filter", async () => {
+  const h = await signedIn();
+
+  // H8: el() must not emit disabled="false" attribute when disabled: false.
+  const boolCheck = h.run(`(() => {
+    const enabledBtn = el("button", { type: "button", disabled: false }, "×");
+    const disabledBtn = el("button", { type: "button", disabled: true }, "×");
+    return {
+      enabledProp: enabledBtn.disabled,
+      enabledAttr: enabledBtn.getAttribute("disabled"),
+      disabledProp: disabledBtn.disabled,
+      disabledAttr: disabledBtn.getAttribute("disabled"),
+    };
+  })()`);
+  assert.equal(boolCheck.enabledProp, false);
+  assert.equal(boolCheck.enabledAttr, null);
+  assert.equal(boolCheck.disabledProp, true);
+  assert.equal(boolCheck.disabledAttr, "");
+
+  // H10: View in Machines owner:<email> matches workflow-approved tagged devices via wfDevice.email.
+  const taggedWorkflowSnap = {
+    ...privateSnapshot,
+    nodes: [
+      { id: "10", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], tags: ["tag:tailgate-aaa"], online: true },
+    ],
+    workflow: {
+      ...workflowFixture,
+      devices: [
+        { id: "10", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true },
+      ],
+      users: [
+        { id: "u-alice", email: "alice@example.com", name: "Alice", status: "approved", device_ids: ["10"], services: [] },
+        { id: "invite:inv-1", email: "invited@example.com", name: "invited@example.com", status: "invited", device_ids: [], services: [] },
+      ],
+    },
+  };
+  h.run(`data = ${JSON.stringify(taggedWorkflowSnap)}; location.hash = '#machines'; render();`);
+  const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
+  search.value = "owner:alice@example.com";
+  await search.dispatch("input");
+  const matchedRows = h.element("main").querySelectorAll("tbody tr");
+  assert.equal(matchedRows.length, 1);
+  assert.match(matchedRows[0].textContent, /alice-laptop/);
+
+  // M10a: openSSHRuleDialog must exclude invited users from Verified user dropdown.
+  h.run(`openSSHRuleDialog(null);`);
+  const sshUserOptions = h.element("modal").querySelectorAll("select")[0].querySelectorAll("option").map((o) => o.textContent);
+  assert.ok(sshUserOptions.some((t) => t.includes("alice@example.com")));
+  assert.ok(!sshUserOptions.some((t) => t.includes("invited@example.com")));
+  h.element("modal").close();
+
+  // M9: planEditor Submit rejects null in Advanced JSON instead of proposing an empty wipe plan.
+  h.run(`planEditor();`);
+  const draft = h.element("modal").querySelector("#plan-draft");
+  draft.value = "null";
+  const submitPlanBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Submit for review");
+  await submitPlanBtn.dispatch("click");
+  assert.match(h.element("modal").querySelector(".modal-error").textContent, /JSON object/);
+  h.element("modal").close();
+
+  // H9: Editing a missing inventory device binding disables submit and never falls back to snapDevices[0].
+  const invSnap = {
+    ...taggedWorkflowSnap,
+    workflow: {
+      ...taggedWorkflowSnap.workflow,
+      inventory_bindings: [
+        { external_id: "kiosk-missing", node_id: "10", node_name: "alice-laptop", fingerprint: "a".repeat(64), external_fingerprint: "b".repeat(64), status: "missing_external" },
+      ],
+      inventory_status: {
+        configured: true,
+        source: "ledger",
+        guard_ready: true,
+        approved_nodes: [{ node_id: "10", name: "alice-laptop", fingerprint: "a".repeat(64) }],
+        snapshot_devices: [{ external_id: "kiosk-other", external_fingerprint: "c".repeat(64), tags: ["kiosk"] }],
+      },
+    },
+  };
+  h.run(`data = ${JSON.stringify(invSnap)}; inventoryBindingDialog("kiosk-missing");`);
+  const bindingSubmit = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Review changes");
+  assert.equal(bindingSubmit.disabled, true);
+  assert.match(h.element("modal").querySelector(".modal-error").textContent, /kiosk-missing/);
+  h.element("modal").close();
+
+  // H11: isUserBusy() returns true when Migration Bridge has unsaved diff pills.
+  const bridgeSnap = {
+    ...taggedWorkflowSnap,
+    bridge: {
+      version: 1,
+      revision: 2,
+      writes: true,
+      gateways: { "gw-1": { enabled: true, allowed_users: ["alice@example.com"] } },
+      telemetry: { "gw-1": { status: "connected", served_revision: 2, applied_revision: 2 } },
+      audit: [],
+    },
+  };
+  h.run(`data = ${JSON.stringify(bridgeSnap)}; location.hash = '#bridge'; render();`);
+  const chipRemove = h.element("main").querySelector(".bridge-chip-remove");
+  assert.equal(chipRemove.disabled, false);
+  assert.equal(chipRemove.getAttribute("disabled"), null);
+  await chipRemove.dispatch("click");
+  assert.equal(h.run(`isUserBusy(document.body)`), true);
+});

@@ -279,11 +279,14 @@ func fail(w http.ResponseWriter, status int, message string) {
 	respond(w, status, map[string]string{"error": message})
 }
 func body(w http.ResponseWriter, r *http.Request, v any) bool {
+	return bodyLimit(w, r, v, 8192)
+}
+func bodyLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
 	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		fail(w, 415, "Expected JSON")
 		return false
 	}
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	d.DisallowUnknownFields()
 	if d.Decode(v) != nil || d.Decode(&struct{}{}) != io.EOF {
 		fail(w, 400, "Invalid request")
@@ -710,6 +713,28 @@ func (a *app) config() (settings, string, bool) {
 }
 func snapshotETag(s snapshot) string {
 	s.UpdatedAt = ""
+	if s.Workflow != nil && s.Workflow.InventoryStatus != nil {
+		wfCopy := *s.Workflow
+		statusCopy := *s.Workflow.InventoryStatus
+		statusCopy.GuardHeartbeatAt = ""
+		wfCopy.InventoryStatus = &statusCopy
+		s.Workflow = &wfCopy
+	}
+	if len(s.Bridge) > 0 {
+		var bridgeObj map[string]any
+		if json.Unmarshal(s.Bridge, &bridgeObj) == nil {
+			if tel, ok := bridgeObj["telemetry"].(map[string]any); ok {
+				for _, v := range tel {
+					if entry, ok := v.(map[string]any); ok {
+						delete(entry, "last_poll_at")
+					}
+				}
+				if stripped, err := json.Marshal(bridgeObj); err == nil {
+					s.Bridge = stripped
+				}
+			}
+		}
+	}
 	b, err := json.Marshal(s)
 	if err != nil {
 		return ""
@@ -885,7 +910,7 @@ func validateKeyExpiryChange(currentExpiry, mode string) string {
 func (w *workflow) keyExpiryChangeAllowed(id, mode string) (string, int) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	if w.state.Blocked != "" || w.state.WritesPaused {
+	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused {
 		return "Access changes are temporarily paused while an administrator reconciles the workflow", 409
 	}
 	if mode == "enable" {
@@ -900,6 +925,21 @@ func (w *workflow) keyExpiryChangeAllowed(id, mode string) (string, int) {
 		}
 	}
 	return "", 0
+}
+
+func (w *workflow) cappedEnableKeyExpiry(id string, now time.Time) time.Time {
+	target := now.Add(humanReceiptTTL)
+	if w == nil {
+		return target
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if r, ok := w.state.Receipts[id]; ok && !r.ExpiryDisabled {
+		if parsed, err := time.Parse(time.RFC3339Nano, r.Expiry); err == nil && parsed.After(now) && parsed.Before(target) {
+			return parsed.UTC()
+		}
+	}
+	return target
 }
 
 func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
@@ -942,6 +982,8 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 		return
 	}
 	if !a.o.demo && a.workflow != nil && action == "expiry" {
+		a.workflow.opMu.Lock()
+		defer a.workflow.opMu.Unlock()
 		if msg, code := a.workflow.keyExpiryChangeAllowed(id, in.Mode); msg != "" {
 			fail(w, code, msg)
 			return
@@ -1041,8 +1083,12 @@ func (a *app) machine(w http.ResponseWriter, r *http.Request, s session) {
 			if in.Mode == "disable" {
 				path += "/expire?disableExpiry=true"
 			} else {
-				expiry := time.Now().UTC().Add(humanReceiptTTL).Format(time.RFC3339)
-				path += "/expire?expiry=" + url.QueryEscape(expiry)
+				now := time.Now().UTC()
+				expiry := now.Add(humanReceiptTTL)
+				if a.workflow != nil {
+					expiry = a.workflow.cappedEnableKeyExpiry(id, now)
+				}
+				path += "/expire?expiry=" + url.QueryEscape(expiry.Format(time.RFC3339))
 			}
 		case "delete":
 			method = "DELETE"

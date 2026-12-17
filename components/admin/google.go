@@ -583,9 +583,10 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if flow.cancelled || !time.Now().Before(flow.expires) {
-		if flow.cancelled {
+		cancelled := flow.cancelled
+		g.mu.Unlock()
+		if cancelled {
 			a.googleRejected(w, r, googleTransactionCancelled, member)
 		} else {
 			a.googleRejected(w, r, googleTransactionExpired, member)
@@ -594,6 +595,7 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if !flow.member || g.allowed(identity.email) {
 		if err := g.pin(identity); err != nil {
+			g.mu.Unlock()
 			a.googleRejected(w, r, googleIdentityPin, member)
 			return
 		}
@@ -601,13 +603,16 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 	// The ID token must still be valid when the login completes. The session
 	// then has its own fixed lifetime, independent of the provider token.
 	if !identity.expires.After(time.Now()) {
+		g.mu.Unlock()
 		a.googleRejected(w, r, googleClaimsTime, member)
 		return
 	}
 	if session, ok := a.issueRoleSession(w, identity.email, identity.subject, time.Now().Add(googleSessionTTL), flow.member); ok {
 		flow.sessionID = session.id
+		isMember := flow.member
+		g.mu.Unlock()
 		destination := "/"
-		if flow.member {
+		if isMember {
 			destination = "/start"
 			if _, err := a.redeemCompanyInvite(identity.email, identity.subject); err != nil {
 				log.Printf("company_invite_redeem_error err=%v", err)
@@ -615,6 +620,7 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Redirect(w, r, destination, http.StatusSeeOther)
 	} else {
+		g.mu.Unlock()
 		a.googleRejected(w, r, googleSessionIssue, member)
 	}
 }

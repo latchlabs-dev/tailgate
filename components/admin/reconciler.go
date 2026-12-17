@@ -268,6 +268,7 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 		w.state.Plan = emptyPlan()
 		w.state.EffectivePlan = nil
 		w.state.Quarantined = nil
+		w.state.CompanyReapprovalEligible = nil
 		w.state.Pending = ""
 		w.state.Blocked = ""
 		w.state.BlockedDetail = ""
@@ -369,9 +370,9 @@ func (a *app) convergePolicy(ctx context.Context, nodes []approvalNode, restoreF
 	var invSnapErr *inventoryError
 	var invLoaded bool
 	if c := w.inventoryAccess; c != nil {
-		guardOK, _, guardErr = w.guardStatus(now)
+		guardOK, _, guardErr = w.guardStatus(time.Now())
 		if guardOK {
-			invSnap, invSnapErr = c.loadDetailed(now)
+			invSnap, invSnapErr = c.loadDetailed(time.Now())
 			invLoaded = true
 			if invSnapErr != nil {
 				invLoadErr = errors.New(invSnapErr.Message)

@@ -354,6 +354,8 @@ class InventoryGuardTest(unittest.TestCase):
                 clock[0] += delay
                 mono[0] += delay
                 if len(sleeps) >= 2:
+                    self.assertTrue(heartbeat.exists())
+                    self.assertEqual(heartbeat.read_text(), str(ledger))
                     stop_event.set()
 
             with (
@@ -367,14 +369,18 @@ class InventoryGuardTest(unittest.TestCase):
             self.assertEqual(attempts[0], 2)
             self.assertEqual(sleeps, [5.0, 5.0])
             self.assertTrue(armed.exists())
-            self.assertEqual(heartbeat.read_text(), str(ledger))
+            # Clean daemon shutdown unlinks the heartbeat so the writer never sees a stale lease guard.
+            self.assertFalse(heartbeat.exists())
 
     def test_systemd_unit_configuration(self):
         guard_dir = path.parent
         service = (guard_dir / "tailgate-inventory-guard.service").read_text()
-        self.assertIn("Type=simple", service)
+        self.assertIn("Type=notify", service)
+        self.assertIn("WatchdogSec=30s", service)
+        self.assertIn("After=network-online.target tailgate.service", service)
         self.assertIn("inventory-guard.py --daemon", service)
         self.assertNotIn("Type=oneshot", service)
+        self.assertNotIn("RuntimeDirectoryPreserve=yes", service)
         self.assertIn("Restart=always", service)
         self.assertIn("WantedBy=multi-user.target", service)
         self.assertIn("RestrictAddressFamilies=AF_UNIX", service)
@@ -508,4 +514,70 @@ class InventoryGuardTest(unittest.TestCase):
                     guard.run(stop_event=threading.Event(), sleep=lambda _d: None)
                 self.assertEqual(attempts[0], guard.MAX_CONSECUTIVE_FAILURES)
                 self.assertFalse(heartbeat.exists())
+
+    def test_blocked_unverified_respects_pending_grace_and_skips_premature_verify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, heartbeat, armed = [Path(tmp) / n for n in ("ledger", "heartbeat", "armed")]
+            ledger.write_text(json.dumps({"version": 1, "receipts": {}, "blocked": "drift", "denial_verified": False}))
+            os.utime(ledger, (1000.0, 1000.0))
+            armed.write_text(str(ledger))
+            calls = []
+
+            def control(*args):
+                calls.append(args)
+                if "LoadState" in args:
+                    return "loaded"
+                return ""
+
+            cache = guard.GuardState()
+            with patch.multiple(guard, LEDGER=ledger, HEARTBEAT=heartbeat, ARMED=armed, systemctl=control):
+                # Within PENDING_GRACE (10s < 45s): must NOT trigger VERIFY or WITHDRAW.
+                guard.check(cache=cache, now=1010.0, monotonic=100.0)
+                self.assertNotIn(("start", guard.VERIFY), calls)
+                self.assertNotIn(("start", guard.WITHDRAW), calls)
+
+    def test_systemctl_timeout_and_sd_notify_watchdog(self):
+        with patch.object(guard.subprocess, "check_output", return_value="loaded\n") as co:
+            self.assertEqual(guard.systemctl("show", "x"), "loaded")
+            co.assert_called_once_with(
+                ["/usr/bin/systemctl", "show", "x"], text=True, timeout=guard.SYSTEMCTL_TIMEOUT
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger, heartbeat, armed = [Path(tmp) / n for n in ("ledger", "heartbeat", "armed")]
+            ledger.write_text(json.dumps({"version": 1, "receipts": {}}))
+            notices = []
+            stop_event = threading.Event()
+
+            def ok_control(*args):
+                return "loaded" if "LoadState" in args else ""
+
+            with (
+                patch.multiple(
+                    guard,
+                    LEDGER=ledger,
+                    HEARTBEAT=heartbeat,
+                    ARMED=armed,
+                    systemctl=ok_control,
+                    _sd_notify=lambda msg: notices.append(msg),
+                ),
+            ):
+                guard.run(stop_event=stop_event, sleep=lambda _d: stop_event.set())
+            self.assertEqual(notices, ["READY=1\nWATCHDOG=1"])
+            self.assertFalse(heartbeat.exists())
+
+            # TimeoutExpired is caught, unlinks heartbeat, and surfaces after MAX_CONSECUTIVE_FAILURES.
+            heartbeat.write_text(str(ledger))
+
+            def hang_control(*args):
+                raise subprocess.TimeoutExpired(["systemctl", *args], guard.SYSTEMCTL_TIMEOUT)
+
+            with (
+                patch.multiple(guard, LEDGER=ledger, HEARTBEAT=heartbeat, ARMED=armed, systemctl=hang_control),
+                patch("sys.stderr"),
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    guard.run(stop_event=threading.Event(), sleep=lambda _d: None)
+            self.assertFalse(heartbeat.exists())
+
 

@@ -2605,7 +2605,7 @@ td.select-col {
 .port-chips-inline {
   margin-top: 6px;
 }
-.port-chip {
+.port-chips .port-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;

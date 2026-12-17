@@ -128,9 +128,10 @@ type workflowState struct {
 	Degraded               string                       `json:"degraded,omitempty"`
 	WritesPaused           bool                         `json:"writes_paused,omitempty"`
 	Requests               []companyRequest             `json:"requests,omitempty"`
-	Invites                []companyInvite              `json:"invites,omitempty"`
-	AutoExcluded           map[string]string            `json:"auto_excluded,omitempty"`
-	CompanyRevokedExcluded map[string]string            `json:"company_revoked_excluded,omitempty"`
+	Invites                   []companyInvite              `json:"invites,omitempty"`
+	AutoExcluded              map[string]string            `json:"auto_excluded,omitempty"`
+	CompanyRevokedExcluded    map[string]string            `json:"company_revoked_excluded,omitempty"`
+	CompanyReapprovalEligible map[string]string            `json:"company_reapproval_eligible,omitempty"`
 }
 type workflow struct {
 	guardHeartbeat     string
@@ -347,7 +348,7 @@ func loadWorkflow(path string) (*workflow, error) {
 			return nil, err
 		}
 	}
-	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.Invites) > 512 || len(w.state.AutoExcluded) > 512 || len(w.state.CompanyRevokedExcluded) > 512 {
+	if w.state.Version != 1 || w.state.Receipts == nil || len(w.state.Receipts) > 512 || len(w.state.Proposals) > 128 || len(w.state.Audit) > 512 || len(w.state.MemberAudit) > 512 || len(w.state.Requests) > 512 || len(w.state.Invites) > 512 || len(w.state.AutoExcluded) > 512 || len(w.state.CompanyRevokedExcluded) > 512 || len(w.state.CompanyReapprovalEligible) > 512 {
 		w.store.close()
 		return nil, errors.New("invalid approval ledger")
 	}
@@ -389,6 +390,12 @@ func loadWorkflow(path string) (*workflow, error) {
 		if !idPattern.MatchString(id) || !sha256Hex.MatchString(fingerprint) {
 			w.store.close()
 			return nil, errors.New("invalid company revocation exclusion")
+		}
+	}
+	for id, fingerprint := range w.state.CompanyReapprovalEligible {
+		if !idPattern.MatchString(id) || !sha256Hex.MatchString(fingerprint) {
+			w.store.close()
+			return nil, errors.New("invalid company re-approval eligibility")
 		}
 	}
 	for id, receipt := range w.state.Receipts {
@@ -1150,7 +1157,7 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	)
 	if invConfig != nil {
 		invSnap, invDigest, snapErr = invConfig.loadDetailedCached(now)
-		guardOK, guardMod, guardErr = w.guardStatus(now)
+		guardOK, guardMod, guardErr = w.guardStatus(time.Now())
 	}
 	inventory := inventoryDigest(nodes)
 
@@ -1240,7 +1247,11 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 	v.ProposalDiffs = map[string]planDiff{}
 	for _, p := range w.state.Proposals {
 		if p.Status == "pending" {
-			v.ProposalSSH[p.ID] = w.sshAccessProjectedFor(p.Plan, nodes, p.SSHAccess, p.SSHIdentityAccess)
+			pServices := w.state.Services
+			if p.Services != nil || p.ClearServices {
+				pServices = p.Services
+			}
+			v.ProposalSSH[p.ID] = w.sshAccessProjectedWithServices(p.Plan, nodes, p.SSHAccess, p.SSHIdentityAccess, pServices)
 			added, removed := diffPlanEdges(w.state.Plan, p.Plan)
 			v.ProposalEdges[p.ID] = planEdgeDiff{Added: added, Removed: removed}
 			v.ProposalDiffs[p.ID] = diffPlans(w.state.Plan, p.Plan)
@@ -1554,12 +1565,39 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		w.mu.Unlock()
 		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 	}
+	if p.Revision != w.state.Revision || index >= len(w.state.Proposals) || w.state.Proposals[index].ID != p.ID || w.state.Proposals[index].Status != "pending" {
+		w.mu.Unlock()
+		return errors.New("proposal revision is stale")
+	}
+	if p.UserAccess != nil {
+		for _, entry := range p.UserAccess {
+			for _, uid := range entry.Users {
+				if w.isRevokedUserIDLocked(uid) {
+					w.mu.Unlock()
+					return errors.New("cannot grant service access to a revoked user")
+				}
+			}
+		}
+	}
+	if p.SSHIdentityAccess != nil {
+		for _, rule := range *p.SSHIdentityAccess {
+			if w.hasRevokedRequestLocked(rule.Subject) {
+				w.mu.Unlock()
+				return errors.New("cannot grant SSH access to a revoked user")
+			}
+		}
+	}
+	staged, err := cloneWorkflowState(w.state)
+	if err != nil {
+		w.mu.Unlock()
+		return errors.New("approval state staging unavailable")
+	}
 	for _, n := range nodes {
 		if !slices.Contains(effectivePlan.Devices, n.ID) {
 			continue
 		}
-		if _, ok := w.state.Receipts[n.ID]; !ok {
-			if len(w.state.Receipts) >= 512 {
+		if _, ok := staged.Receipts[n.ID]; !ok {
+			if len(staged.Receipts) >= 512 {
 				w.mu.Unlock()
 				return errors.New("approval ledger device limit reached; deliberate archival is required")
 			}
@@ -1569,22 +1607,23 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 				return err
 			}
 			expiry := humanDeadline(n.Expiry)
-			w.state.Receipts[n.ID] = deviceReceipt{ID: n.ID, Fingerprint: nodeFingerprint(n), Tag: "tag:tailgate-" + hex.EncodeToString(b), Original: n.UserIdentity.user, ProviderID: n.UserIdentity.ProviderID, Expiry: expiry, ApprovedAt: time.Now().UTC().Format(time.RFC3339)}
+			staged.Receipts[n.ID] = deviceReceipt{ID: n.ID, Fingerprint: nodeFingerprint(n), Tag: "tag:tailgate-" + hex.EncodeToString(b), Original: n.UserIdentity.user, ProviderID: n.UserIdentity.ProviderID, Expiry: expiry, ApprovedAt: time.Now().UTC().Format(time.RFC3339)}
 			if pin, ok := w.workloads[n.ID]; ok && len(n.Tags) == 1 {
-				r := w.state.Receipts[n.ID]
+				r := staged.Receipts[n.ID]
 				r.Workload = true
 				r.EnrollmentTag = pin.Tag
 				r.Expiry = pin.Expiry
-				w.state.Receipts[n.ID] = r
+				staged.Receipts[n.ID] = r
 			}
 		}
 	}
-	w.state.Pending = p.ID
-	w.record(who, "application started", p.ID)
-	if err = w.store.write(w.state); err != nil {
+	staged.Pending = p.ID
+	recordWorkflowAudit(&staged, who, "application started", p.ID)
+	if err = w.store.write(staged); err != nil {
 		w.mu.Unlock()
 		return err
 	}
+	w.state = staged
 	type tagTarget struct {
 		id  string
 		tag string
@@ -1672,7 +1711,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			err = validatePlan(&effectivePlan, nodes, w)
 		}
 		if err == nil {
-			final, err = w.compileAccessWithSSH(effectivePlan, w.allSSHAccess(p.SSHAccess), w.allSSHIdentityAccess(p.SSHIdentityAccess))
+			final, err = w.compileAccessWithSSHAndServices(effectivePlan, w.allSSHAccess(p.SSHAccess), w.allSSHIdentityAccess(p.SSHIdentityAccess), services)
 		}
 		w.mu.RUnlock()
 	}
@@ -1693,6 +1732,14 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		}
 		if len(w.state.CompanyRevokedExcluded) == 0 {
 			w.state.CompanyRevokedExcluded = nil
+		}
+	}
+	if len(w.state.CompanyReapprovalEligible) > 0 {
+		for _, id := range p.Plan.Devices {
+			delete(w.state.CompanyReapprovalEligible, id)
+		}
+		if len(w.state.CompanyReapprovalEligible) == 0 {
+			w.state.CompanyReapprovalEligible = nil
 		}
 	}
 	if hasQuarantined {
@@ -1789,7 +1836,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		Comment             string            `json:"comment"`
 		ID                  string            `json:"id"`
 	}
-	if !body(out, r, &in) {
+	if !bodyLimit(out, r, &in, 131072) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
@@ -1841,7 +1888,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		}
 	case "/api/workflow/propose", "/api/workflow/service-propose", "/api/workflow/ssh-propose":
 		w.mu.RLock()
-		blocked := w.state.Blocked != ""
+		blocked := w.state.Blocked != "" || w.state.Pending != ""
 		paused := w.state.WritesPaused
 		w.mu.RUnlock()
 		if blocked {
@@ -1858,7 +1905,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			break
 		}
 		w.mu.Lock()
-		if w.state.Blocked != "" {
+		if w.state.Blocked != "" || w.state.Pending != "" {
 			err = errors.New("workflow is blocked; reconcile first")
 			w.mu.Unlock()
 			break
@@ -1975,7 +2022,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			break
 		}
 		w.mu.RLock()
-		blocked := w.state.Blocked != ""
+		blocked := w.state.Blocked != "" || w.state.Pending != ""
 		paused := w.state.WritesPaused
 		w.mu.RUnlock()
 		if blocked {
@@ -1992,7 +2039,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			break
 		}
 		w.mu.Lock()
-		if w.state.Blocked != "" {
+		if w.state.Blocked != "" || w.state.Pending != "" {
 			err = errors.New("workflow is blocked; reconcile first")
 			w.mu.Unlock()
 			break
@@ -2088,6 +2135,11 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		candidate := w.state
 		candidate.Proposals = proposals
 		candidate.Audit = audit
+		if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
+			err = errors.New("workflow ledger capacity exceeded")
+			w.mu.Unlock()
+			break
+		}
 		err = w.store.write(candidate)
 		if err == nil {
 			w.state = candidate
@@ -2352,12 +2404,18 @@ func (a *app) withdrawDevicesLockedWithScope(ctx context.Context, ids []string, 
 		return err
 	}
 	joined := strings.Join(targets, ",")
-	w.state.Pending = "revoke:" + joined
-	w.record(who, "revocation started", joined)
-	if err = w.store.write(w.state); err != nil {
+	staged, stageErr := cloneWorkflowState(w.state)
+	if stageErr != nil {
+		w.mu.Unlock()
+		return errors.New("revocation staging unavailable")
+	}
+	staged.Pending = "revoke:" + joined
+	recordWorkflowAudit(&staged, who, "revocation started", joined)
+	if err = w.store.write(staged); err != nil {
 		w.mu.Unlock()
 		return err
 	}
+	w.state = staged
 	w.mu.Unlock()
 	if err = a.putPolicy(ctx, p); err != nil {
 		return a.blockWorkflow("Device revocation was uncertain")
@@ -2391,6 +2449,12 @@ func (a *app) withdrawDevicesLockedWithScope(ctx context.Context, ids []string, 
 				delete(w.state.CompanyRevokedExcluded, id)
 				if len(w.state.CompanyRevokedExcluded) == 0 {
 					w.state.CompanyRevokedExcluded = nil
+				}
+			}
+			if len(w.state.CompanyReapprovalEligible) > 0 {
+				delete(w.state.CompanyReapprovalEligible, id)
+				if len(w.state.CompanyReapprovalEligible) == 0 {
+					w.state.CompanyReapprovalEligible = nil
 				}
 			}
 			// An exception belongs only to the approval that was withdrawn.

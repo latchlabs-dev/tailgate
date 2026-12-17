@@ -148,6 +148,10 @@ func clearCompanyRevokedExclusions(state *workflowState, email, subject string) 
 			delete(state.AutoExcluded, devID)
 		}
 		delete(state.CompanyRevokedExcluded, devID)
+		if state.CompanyReapprovalEligible == nil {
+			state.CompanyReapprovalEligible = map[string]string{}
+		}
+		state.CompanyReapprovalEligible[devID] = revokedFP
 	}
 	if len(state.AutoExcluded) == 0 {
 		state.AutoExcluded = nil
@@ -183,7 +187,7 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 			}
 		}
 	}
-	if digest(next.UserAccess) != digest(w.state.UserAccess) {
+	if digest(next.UserAccess) != digest(w.state.UserAccess) || action == "company-revoked" {
 		next.Revision++
 	}
 	auditEntry := workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: who, Action: action, Proposal: id, Revision: next.Revision}
@@ -370,6 +374,19 @@ func (w *workflow) hasRevokedRequestLocked(subject string) bool {
 	return latest != nil && latest.Status == "revoked"
 }
 
+func (w *workflow) isRevokedUserIDLocked(uid string) bool {
+	if uid == "" {
+		return false
+	}
+	for i := range w.state.Requests {
+		r := &w.state.Requests[i]
+		if permissionIdentity("accounts.google.com/"+r.Subject) == uid {
+			return w.hasRevokedRequestLocked(r.Subject)
+		}
+	}
+	return false
+}
+
 func (w *workflow) hasSSHIdentityRuleLocked(subject, email, uid string) bool {
 	if subject == "" || email == "" || uid == "" || w.hasRevokedRequestLocked(subject) {
 		return false
@@ -534,10 +551,11 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 		uid := permissionIdentity("accounts.google.com/" + s.subject)
 		w.mu.RLock()
 		mine, hasApprovedReq := memberRequestsView(w.state.Requests, s.subject)
-		mayHaveAccess := hasApprovedReq || w.hasMemberAccessLocked(s.subject, s.email, uid)
+		revoked := w.hasRevokedRequestLocked(s.subject)
+		mayHaveAccess := !revoked && (hasApprovedReq || w.hasMemberAccessLocked(s.subject, s.email, uid))
 		blocked := w.state.Blocked != ""
 		w.mu.RUnlock()
-		if !hasApprovedReq && s.subject != "" {
+		if !hasApprovedReq && !revoked && s.subject != "" {
 			redeemed, err := a.redeemCompanyInvite(s.email, s.subject)
 			if err != nil {
 				if errors.Is(err, errInviteRequestLimit) {
@@ -550,7 +568,8 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 			if redeemed {
 				w.mu.RLock()
 				mine, hasApprovedReq = memberRequestsView(w.state.Requests, s.subject)
-				mayHaveAccess = hasApprovedReq || w.hasMemberAccessLocked(s.subject, s.email, uid)
+				revoked = w.hasRevokedRequestLocked(s.subject)
+				mayHaveAccess = !revoked && (hasApprovedReq || w.hasMemberAccessLocked(s.subject, s.email, uid))
 				blocked = w.state.Blocked != ""
 				w.mu.RUnlock()
 			}
@@ -641,8 +660,8 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 				}
 			}
 		}
-		revoked := w.hasRevokedRequestLocked(s.subject)
-		approved := hasApprovedReq || (!revoked && (hasActiveService || hasSSHIdentity))
+		revoked = w.hasRevokedRequestLocked(s.subject)
+		approved := !revoked && (hasApprovedReq || hasActiveService || hasSSHIdentity)
 		result := map[string]any{
 			"email":        s.email,
 			"requests":     mine,
@@ -677,7 +696,9 @@ func (a *app) memberRequest(out http.ResponseWriter, r *http.Request, s session)
 					}
 					status := "waiting"
 					if slices.Contains(w.state.Plan.Devices, n.ID) {
-						if ok, _ := w.eligible(n); ok {
+						if _, quarantined := w.state.Quarantined[n.ID]; quarantined {
+							status = "quarantined"
+						} else if ok, _ := w.eligible(n); ok {
 							status = "approved"
 						} else {
 							status = "quarantined"
@@ -1000,9 +1021,9 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 	w.opMu.Lock()
 	defer w.opMu.Unlock()
 	w.mu.Lock()
-	if w.state.WritesPaused {
+	if w.state.WritesPaused || w.state.Pending != "" || (in.Decision == "approved" && w.state.Blocked != "") {
 		w.mu.Unlock()
-		fail(out, 409, "Access changes are temporarily paused while the reconciler is degraded")
+		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
 		return
 	}
 	next := append([]companyRequest{}, w.state.Requests...)
@@ -1036,9 +1057,21 @@ func (a *app) reviewRequest(out http.ResponseWriter, r *http.Request, s session)
 			fail(out, 409, "Privileged services require explicit per-device grants and cannot be assigned via company auto-access")
 			return
 		}
+		reviewedAt := time.Now().UTC().Format(time.RFC3339)
 		next[i].Status, next[i].Note = in.Decision, in.Note
 		next[i].AutoAccess = in.AutoAccess
-		next[i].Reviewer, next[i].ReviewedAt = actor(s), time.Now().UTC().Format(time.RFC3339)
+		next[i].Reviewer, next[i].ReviewedAt = actor(s), reviewedAt
+		if in.Decision == "revoked" {
+			for j := range next {
+				if j != i && next[j].Subject == candidate.Subject && next[j].Status == "approved" {
+					next[j].Status = "revoked"
+					next[j].Note = in.Note
+					next[j].AutoAccess = nil
+					next[j].Reviewer = actor(s)
+					next[j].ReviewedAt = reviewedAt
+				}
+			}
+		}
 		if err := w.saveCompanyRequests(next, actor(s), "company-"+in.Decision, candidate.ID); err != nil {
 			w.mu.Unlock()
 			fail(out, 503, "The decision could not be saved; try again")
@@ -1258,7 +1291,7 @@ func (a *app) cancelInvite(out http.ResponseWriter, r *http.Request, s session) 
 // redeemCompanyInvite binds an active email invitation to the verified Google
 // subject upon sign-in at /start, converting it into an approved companyRequest.
 func (a *app) redeemCompanyInvite(email, subject string) (bool, error) {
-	if a == nil || a.workflow == nil || a.google == nil || !googleMemberSubject.MatchString(subject) {
+	if a == nil || a.workflow == nil || a.google == nil || !a.o.accessWrites || !googleMemberSubject.MatchString(subject) {
 		return false, nil
 	}
 	normalized, domain, ok := normalizeInviteEmail(email)
@@ -1266,6 +1299,8 @@ func (a *app) redeemCompanyInvite(email, subject string) (bool, error) {
 		return false, nil
 	}
 	w := a.workflow
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused || !w.domains[domain] || len(w.state.Invites) == 0 {
@@ -1311,15 +1346,18 @@ func (a *app) redeemCompanyInvite(email, subject string) (bool, error) {
 	}
 	if len(w.state.Requests) >= 512 {
 		log.Printf("company_invite_redeem_failed reason=request_limit_reached")
-		last := workflowAudit{}
-		if len(w.state.Audit) > 0 {
-			last = w.state.Audit[len(w.state.Audit)-1]
+		alreadyLogged := false
+		for _, entry := range w.state.MemberAudit {
+			if entry.Action == "company-invite-redemption-failed" && entry.Proposal == matched.ID {
+				alreadyLogged = true
+				break
+			}
 		}
-		if last.Action != "company-invite-redemption-failed" || last.Proposal != matched.ID {
+		if !alreadyLogged {
 			if b, err := json.Marshal(w.state); err == nil {
 				var next workflowState
 				if json.Unmarshal(b, &next) == nil {
-					next.Audit = append(next.Audit, workflowAudit{
+					next.MemberAudit = append(next.MemberAudit, workflowAudit{
 						At:       now.Format(time.RFC3339),
 						Actor:    normalized + " [" + subject + "]",
 						Action:   "company-invite-redemption-failed",
@@ -1327,8 +1365,8 @@ func (a *app) redeemCompanyInvite(email, subject string) (bool, error) {
 						Revision: next.Revision,
 						Detail:   "cannot redeem invite " + matched.ID + " for " + normalized + ": company request limit reached",
 					})
-					if len(next.Audit) > 512 {
-						next.Audit = next.Audit[len(next.Audit)-512:]
+					if len(next.MemberAudit) > 512 {
+						next.MemberAudit = next.MemberAudit[len(next.MemberAudit)-512:]
 					}
 					if err := w.store.write(next); err == nil {
 						w.state = next

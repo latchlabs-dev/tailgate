@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -19,6 +20,7 @@ WITHDRAW = "tailgate-inventory-withdraw.service"
 POLL_INTERVAL = 5.0
 HEARTBEAT_INTERVAL = 15.0
 PENDING_GRACE = 45.0
+SYSTEMCTL_TIMEOUT = 30.0
 MAX_CONSECUTIVE_FAILURES = 3
 
 
@@ -93,7 +95,22 @@ def next_sleep(state, modified, now, max_interval=POLL_INTERVAL):
 
 
 def systemctl(*args):
-    return subprocess.check_output(["/usr/bin/systemctl", *args], text=True).strip()
+    return subprocess.check_output(
+        ["/usr/bin/systemctl", *args], text=True, timeout=SYSTEMCTL_TIMEOUT
+    ).strip()
+
+
+def _sd_notify(message):
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(message.encode("utf-8"), addr)
+    except OSError:
+        pass
 
 
 def _verify_units_loaded():
@@ -140,7 +157,12 @@ def check(cache=None, now=None, monotonic=None):
                 modified = cache.modified
 
             due = withdrawal_due(state, modified, now)
-            idle = not due and not state.get("inventory_grants") and not state.get("pending")
+            idle = (
+                not due
+                and not state.get("inventory_grants")
+                and not state.get("pending")
+                and not (state.get("blocked") and not state.get("denial_verified"))
+            )
             verify_due = idle and (heartbeat_due or not ARMED.exists() or meta_changed)
             if not verify_due:
                 break
@@ -217,6 +239,7 @@ def check(cache=None, now=None, monotonic=None):
 def run(stop_event=None, sleep=None):
     cache = GuardState()
     consecutive_failures = 0
+    notified_ready = False
     if stop_event is None:
         stop_event = threading.Event()
 
@@ -225,31 +248,46 @@ def run(stop_event=None, sleep=None):
 
         signal.signal(signal.SIGTERM, _stop)
         signal.signal(signal.SIGINT, _stop)
-    while not stop_event.is_set():
-        try:
-            check(cache=cache)
-            consecutive_failures = 0
-        except FatalGuardError as exc:
-            HEARTBEAT.unlink(missing_ok=True)
-            cache.reset()
-            print(f"inventory-guard: fatal error: {exc}", file=sys.stderr, flush=True)
-            raise
-        except (subprocess.CalledProcessError, RuntimeError, OSError, ValueError, TypeError) as exc:
-            HEARTBEAT.unlink(missing_ok=True)
-            cache.reset()
-            consecutive_failures += 1
-            print(
-                f"inventory-guard: check failed ({consecutive_failures}/{MAX_CONSECUTIVE_FAILURES}): {exc}",
-                file=sys.stderr,
-                flush=True,
-            )
-            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+    try:
+        while not stop_event.is_set():
+            try:
+                check(cache=cache)
+                consecutive_failures = 0
+                if not notified_ready:
+                    _sd_notify("READY=1\nWATCHDOG=1")
+                    notified_ready = True
+                else:
+                    _sd_notify("WATCHDOG=1")
+            except FatalGuardError as exc:
+                HEARTBEAT.unlink(missing_ok=True)
+                cache.reset()
+                print(f"inventory-guard: fatal error: {exc}", file=sys.stderr, flush=True)
                 raise
-        delay = next_sleep(cache.state, cache.modified, time.time())
-        if sleep is not None:
-            sleep(delay)
-        elif stop_event.wait(delay):
-            break
+            except (
+                subprocess.CalledProcessError,
+                subprocess.TimeoutExpired,
+                RuntimeError,
+                OSError,
+                ValueError,
+                TypeError,
+            ) as exc:
+                HEARTBEAT.unlink(missing_ok=True)
+                cache.reset()
+                consecutive_failures += 1
+                print(
+                    f"inventory-guard: check failed ({consecutive_failures}/{MAX_CONSECUTIVE_FAILURES}): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    raise
+            delay = next_sleep(cache.state, cache.modified, time.time())
+            if sleep is not None:
+                sleep(delay)
+            elif stop_event.wait(delay):
+                break
+    finally:
+        HEARTBEAT.unlink(missing_ok=True)
 
 
 def main(argv=None):

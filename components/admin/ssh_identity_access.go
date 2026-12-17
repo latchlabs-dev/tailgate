@@ -154,13 +154,17 @@ func (w *workflow) sshPins(plan accessPlan, receipts map[string]deviceReceipt) [
 }
 
 func (w *workflow) sshPinsFor(plan accessPlan, receipts map[string]deviceReceipt, devicePins []sshAccessPin, identityRules []sshIdentityAccess) []sshAccessPin {
+	return w.sshPinsForWithServices(plan, receipts, devicePins, identityRules, w.state.Services)
+}
+
+func (w *workflow) sshPinsForWithServices(plan accessPlan, receipts map[string]deviceReceipt, devicePins []sshAccessPin, identityRules []sshIdentityAccess, services []serviceDefinition) []sshAccessPin {
 	if len(identityRules) == 0 {
 		return devicePins
 	}
 	pins := slices.Clone(devicePins)
-	seen := make(map[sshAccessPin]bool, len(pins))
+	seen := make(map[sshAccessPinKey]bool, len(pins))
 	for _, pin := range pins {
-		seen[pin] = true
+		seen[pin.key()] = true
 	}
 	type sshIdentityKey struct {
 		email   string
@@ -168,6 +172,9 @@ func (w *workflow) sshPinsFor(plan accessPlan, receipts map[string]deviceReceipt
 	}
 	rulesByIdentity := make(map[sshIdentityKey][]sshIdentityAccess, len(identityRules))
 	for _, rule := range identityRules {
+		if w.hasRevokedRequestLocked(rule.Subject) {
+			continue
+		}
 		key := sshIdentityKey{email: rule.Email, subject: rule.Subject}
 		rulesByIdentity[key] = append(rulesByIdentity[key], rule)
 	}
@@ -179,7 +186,7 @@ func (w *workflow) sshPinsFor(plan accessPlan, receipts map[string]deviceReceipt
 		}
 		rules := rulesByIdentity[sshIdentityKey{email: receipt.Original.Email, subject: googleSubject(receipt.ProviderID)}]
 		for _, rule := range rules {
-			if source == rule.Destination || !rule.matchesDestination(receipts[rule.Destination]) || isPrivilegedService(w.state.Services, rule.Destination, "tcp:22") {
+			if source == rule.Destination || !rule.matchesDestination(receipts[rule.Destination]) || isPrivilegedService(services, rule.Destination, "tcp:22") {
 				continue
 			}
 			action, period := rule.action()
@@ -188,8 +195,9 @@ func (w *workflow) sshPinsFor(plan accessPlan, receipts map[string]deviceReceipt
 				Destination: rule.Destination, DestinationFingerprint: rule.DestinationFingerprint,
 				User: rule.User, Action: action, CheckPeriod: period,
 			}
-			if !seen[pin] {
-				seen[pin] = true
+			k := pin.key()
+			if !seen[k] {
+				seen[k] = true
 				pins = append(pins, pin)
 			}
 		}
@@ -202,7 +210,8 @@ func (w *workflow) sshPinsFor(plan accessPlan, receipts map[string]deviceReceipt
 // The caller enforces normal node eligibility and automatic admission exclusions.
 func (w *workflow) canAdmitSSHIdentity(n approvalNode) bool {
 	for _, rule := range w.allSSHIdentityAccess(nil) {
-		if !rule.matches(n.UserIdentity.user, n.UserIdentity.ProviderID) ||
+		if w.hasRevokedRequestLocked(rule.Subject) ||
+			!rule.matches(n.UserIdentity.user, n.UserIdentity.ProviderID) ||
 			!slices.Contains(w.state.Plan.Devices, rule.Destination) ||
 			!rule.matchesDestination(w.state.Receipts[rule.Destination]) ||
 			isPrivilegedService(w.state.Services, rule.Destination, "tcp:22") {

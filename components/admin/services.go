@@ -221,6 +221,15 @@ func serviceInventory(state workflowState) []serviceDefinition {
 	slices.SortFunc(result, func(a, b serviceDefinition) int { return strings.Compare(a.Name+serviceKey(a), b.Name+serviceKey(b)) })
 	return result
 }
+func (w *workflow) hasSSHIdentityForDestination(dst string) bool {
+	for _, rule := range w.allSSHIdentityAccess(nil) {
+		if rule.Destination == dst {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) saveService(ctx context.Context, service serviceDefinition, revision uint64, inventory, who string) error {
 	w := a.workflow
 	w.mu.RLock()
@@ -257,11 +266,25 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.state.Blocked != "" || w.state.Pending != "" {
+		return errors.New("restore network access before changing services")
+	}
+	if w.state.WritesPaused {
+		return errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
+	}
+	if revision != w.state.Revision || inventory != inventoryDigest(nodes) {
+		return errors.New("inventory or revision changed; refresh before saving")
+	}
+	if !slices.Contains(w.state.Plan.Devices, service.Destination) {
+		return errors.New("choose an approved destination device")
+	}
 	services := append([]serviceDefinition{}, w.state.Services...)
 	found := false
+	var prevService serviceDefinition
 	service.Name = strings.TrimSpace(service.Name)
 	for i, s := range services {
 		if serviceKey(s) == serviceKey(service) {
+			prevService = s
 			services[i] = service
 			found = true
 		}
@@ -272,11 +295,20 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 	if err = validateServices(services); err != nil {
 		return err
 	}
+	if found && prevService.Privileged != service.Privileged && service.Port == "tcp:22" && w.hasSSHIdentityForDestination(service.Destination) {
+		return errors.New("use service update to change privileged status on a tcp:22 service with SSH identity rules")
+	}
 	if service.Privileged {
 		for _, entry := range w.state.UserAccess {
 			if entry.Destination == service.Destination && entry.Port == service.Port && len(entry.Users) > 0 {
 				return errors.New("remove user-wide access before marking a service privileged")
 			}
+		}
+		if planHasTeamGrant(w.state.Plan, service.Destination, service.Port) {
+			return errors.New("remove user-wide or team access before marking a service privileged")
+		}
+		if service.Port == "tcp:22" && w.hasSSHIdentityForDestination(service.Destination) {
+			return errors.New("remove SSH identity rules before marking a tcp:22 service privileged")
 		}
 	}
 	candidate, err := cloneWorkflowState(w.state)
@@ -381,8 +413,9 @@ func (a *app) updateService(ctx context.Context, origDst, origPort string, servi
 		return serviceMutationResult{}, errors.New("remove user-wide or team access before marking a service privileged")
 	}
 	privilegedChanged := origService.Privileged != service.Privileged
+	privilegedAffectsSSH := privilegedChanged && (origPort == "tcp:22" || service.Port == "tcp:22") && (w.hasSSHIdentityForDestination(origDst) || w.hasSSHIdentityForDestination(service.Destination))
 	hasActiveGrants := hasUserRecipients || planHasServiceGrant(w.state.Plan, origDst, origPort)
-	needsPolicyProposal := (oldKey != newKey && hasActiveGrants) || (privilegedChanged && (hasUserRecipients || hasTeamGrants))
+	needsPolicyProposal := (oldKey != newKey && hasActiveGrants) || (privilegedChanged && (hasUserRecipients || hasTeamGrants)) || privilegedAffectsSSH
 	if !needsPolicyProposal {
 		checked := w.effectiveBaselinePlan()
 		if err = validatePlan(&checked, nodes, w); err != nil {
@@ -413,7 +446,10 @@ func (a *app) updateService(ctx context.Context, origDst, origPort string, servi
 		return serviceMutationResult{}, err
 	}
 	migratedPlan := migratePlanServiceGrants(w.state.Plan, origDst, origPort, service.Destination, service.Port)
-	nextPlan := compileUserServicesWithServices(migratedPlan, nextAccess, nextServices, nodes, w)
+	nextPlan := migratedPlan
+	if len(nextAccess) > 0 || len(w.state.UserAccess) > 0 {
+		nextPlan = compileUserServicesWithServices(migratedPlan, nextAccess, nextServices, nodes, w)
+	}
 	if len(w.state.Quarantined) > 0 {
 		if err = canonicalizePlan(&nextPlan); err != nil {
 			return serviceMutationResult{}, err

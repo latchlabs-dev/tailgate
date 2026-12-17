@@ -43,6 +43,8 @@ let data = null,
   pollTimer,
   freshnessTimer,
   bridgeTelemetryTimer,
+  bridgeTelemetrySeq = 0,
+  onModalCleanup = null,
   authEpoch = 0,
   refreshID = 0,
   inFlightRefreshes = 0,
@@ -77,7 +79,15 @@ const el = (tag, attrs = {}, ...children) => {
   for (const [key, value] of Object.entries(attrs)) {
     if (key === "class") n.className = value;
     else if (key.startsWith("on")) n.addEventListener(key.slice(2), value);
-    else n.setAttribute(key, value);
+    else if (typeof value === "boolean") {
+      if (key in n || key === "disabled" || key === "hidden" || key === "checked" || key === "selected" || key === "required") {
+        n[key] = value;
+      }
+      if (value) n.setAttribute(key, "");
+      else n.removeAttribute?.(key);
+    } else if (value !== null && value !== undefined) {
+      n.setAttribute(key, value);
+    }
   }
   for (const c of children.flat()) {
     if (c !== null && c !== undefined)
@@ -344,6 +354,14 @@ function isEditableFocus(node) {
 function isUserBusy(nextFocus) {
   if (modal.open || drawer.open) return true;
   if (document.querySelector(".row-action[open]")) return true;
+  if (
+    main.querySelector?.(".bridge-diff-pill") ||
+    [...(main.querySelectorAll?.(".bridge-picker-input") || [])].some(
+      (node) => (node.value || "").trim() !== "",
+    )
+  ) {
+    return true;
+  }
   const active = nextFocus !== undefined ? nextFocus : document.activeElement;
   return isEditableFocus(active);
 }
@@ -468,6 +486,12 @@ function clearProtectedState() {
   auditReqSeq++;
   preAuthKeysState = { keys: [], loading: false, error: "", loaded: false };
   preAuthKeysReqSeq++;
+  bridgeTelemetrySeq++;
+  if (typeof onModalCleanup === "function") {
+    const fn = onModalCleanup;
+    onModalCleanup = null;
+    fn();
+  }
   lastAppliedHash = "";
   pendingFocusRestore = null;
   closeDrawer({ restoreFocus: false });
@@ -715,6 +739,7 @@ function matchesMachineQualifier(
         n.user?.displayName,
         n.user?.name,
         n.user?.email,
+        wfDevice?.email,
         n.tags?.length ? "tagged device" : "",
       ]
         .filter(Boolean)
@@ -783,7 +808,7 @@ function matchesMachineQualifier(
       return false;
   }
 }
-function machineHaystack(n, approval) {
+function machineHaystack(n, approval, wfDevice = workflowDeviceFor(n)) {
   return [
     ...ASSET_FIELDS.flatMap(({ key }) => {
       const value = assetValue(n, key);
@@ -800,6 +825,7 @@ function machineHaystack(n, approval) {
     n.user?.displayName,
     n.user?.email,
     n.user?.name,
+    wfDevice?.email,
     ...(n.tags || []),
     ...approvedRoutes(n),
     ...availableRoutes(n),
@@ -822,7 +848,7 @@ function matchesMachineQuery(
       return false;
   }
   if (!parsed.terms.length) return true;
-  const text = haystack ?? machineHaystack(n, approval);
+  const text = haystack ?? machineHaystack(n, approval, wfDevice);
   return parsed.terms.every((term) => text.includes(term));
 }
 function parseIPSortKey(n) {
@@ -1164,6 +1190,11 @@ function closeModal({ restoreFocus = true } = {}) {
   if (modal.open) modal.close();
 }
 function showDialog(title, ...content) {
+  if (typeof onModalCleanup === "function") {
+    const fn = onModalCleanup;
+    onModalCleanup = null;
+    fn();
+  }
   let returnFocusTarget;
   const last = content[content.length - 1];
   if (
@@ -4064,6 +4095,10 @@ function planEditor() {
       setError("The draft must be valid JSON");
       return;
     }
+    if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
+      setError("The draft must be a JSON object.");
+      return;
+    }
     const current = data.workflow || w;
     return workflowAction(
       "propose",
@@ -4183,7 +4218,9 @@ function openSSHRuleDialog(existing) {
   const w = data.workflow;
   const names = Object.fromEntries((w.devices || []).map(n => [n.id, n.name]));
   const approvedDevices = (w.devices || []).filter(n => n.approved);
-  const users = (w.users || []).filter(u => u.status !== "revoked");
+  const users = (w.users || []).filter(
+    u => (u.status !== "revoked" && u.status !== "invited") || (existing?.source_user_id && u.id === existing.source_user_id),
+  );
   let ruleType = existing ? existing.type : (users.length ? "identity" : "device");
 
   const tabIdentity = el("button", { type: "button", role: "tab", "aria-selected": ruleType === "identity" ? "true" : "false" }, "Verified user (identity)");
@@ -4647,8 +4684,16 @@ function inventoryRuleDialog(existingIndex = -1) {
     if (!ports.length) { setError("Enter at least one port (e.g. tcp:22, tcp:443) or select full network access."); return; }
     const next = currentInventoryPolicy(data.workflow || w);
     const rule = { group, tag, ports };
-    if (existingIndex >= 0 && existingIndex < next.rules.length) {
-      next.rules[existingIndex] = rule;
+    if (existing) {
+      const origKey = JSON.stringify([existing.group, existing.tag, [...(existing.ports || [])].sort()]);
+      let targetIdx = next.rules.findIndex(
+        (r) => JSON.stringify([r.group, r.tag, [...(r.ports || [])].sort()]) === origKey,
+      );
+      if (targetIdx < 0) {
+        setError("This inventory rule changed or was removed; close this dialog and review the updated rules.");
+        return;
+      }
+      next.rules[targetIdx] = rule;
     } else {
       next.rules.push(rule);
     }
@@ -4822,14 +4867,22 @@ function inventoryBindingDialog(existingExternalID = "") {
   } else if (approvedNodes.length) {
     nodeSelect.value = approvedNodes[0].node_id;
   }
+  const extMissing = Boolean(
+    existingExternalID && !snapDevices.some((d) => d.external_id === existingExternalID),
+  );
   const extSelect = el(
     "select",
     {},
+    ...(extMissing
+      ? [el("option", { value: existingExternalID }, `${existingExternalID} (missing from snapshot)`)]
+      : []),
     ...snapDevices.map((d) =>
       el("option", { value: d.external_id }, d.tags?.length ? `${d.external_id} (${d.tags.join(", ")})` : d.external_id),
     ),
   );
-  if (existing && snapDevices.some((d) => d.external_id === existing.external_id)) {
+  if (existingExternalID && extMissing) {
+    extSelect.value = existingExternalID;
+  } else if (existing && snapDevices.some((d) => d.external_id === existing.external_id)) {
     extSelect.value = existing.external_id;
   } else if (snapDevices.length) {
     extSelect.value = snapDevices[0].external_id;
@@ -4842,7 +4895,11 @@ function inventoryBindingDialog(existingExternalID = "") {
     const nodeObj = approvedNodes.find((n) => n.node_id === nodeSelect.value);
     const extObj = snapDevices.find((d) => d.external_id === extSelect.value);
     nodeFpBox.textContent = nodeObj ? nodeObj.fingerprint : "No approved node selected";
-    extFpBox.textContent = extObj ? extObj.external_fingerprint : "No snapshot device selected";
+    extFpBox.textContent = extObj
+      ? extObj.external_fingerprint
+      : extMissing
+        ? `${existingExternalID} is missing from the live snapshot; wait for it to reappear or remove the binding.`
+        : "No snapshot device selected";
   };
   nodeSelect.addEventListener("change", updateFingerprints);
   extSelect.addEventListener("change", updateFingerprints);
@@ -4856,16 +4913,27 @@ function inventoryBindingDialog(existingExternalID = "") {
     value: existingExternalID ? `Update binding for ${existingExternalID}` : "",
   });
   const error = el("div", { class: "modal-error", role: "alert" });
-  error.hidden = true;
+  error.hidden = !extMissing;
+  if (extMissing) {
+    error.textContent = `External device ${existingExternalID} is not present in the live snapshot and cannot be re-bound until it reappears. Remove the binding if the device was retired.`;
+  }
   const setError = (msg) => {
     error.textContent = msg;
     error.hidden = !msg;
   };
   const submit = button("Review changes", "primary", () => {
+    if (extMissing) {
+      setError(`External device ${existingExternalID} is missing from the live snapshot.`);
+      return;
+    }
     const nodeObj = approvedNodes.find((n) => n.node_id === nodeSelect.value);
     const extObj = snapDevices.find((d) => d.external_id === extSelect.value);
     if (!nodeObj || !extObj) {
       setError("Select both an approved Tailgate node and an external snapshot device.");
+      return;
+    }
+    if (existingExternalID && extObj.external_id !== existingExternalID) {
+      setError(`Selected external device does not match ${existingExternalID}.`);
       return;
     }
     if (!verifiedCheck.checked) {
@@ -4890,7 +4958,7 @@ function inventoryBindingDialog(existingExternalID = "") {
       { errorEl: error, submitBtn: submit },
     );
   });
-  submit.disabled = !approvedNodes.length || !snapDevices.length;
+  submit.disabled = extMissing || !approvedNodes.length || !snapDevices.length;
   showDialog(
     existingExternalID ? `Edit binding ${existingExternalID}` : "Bind external device",
     el("p", {}, "Link an approved Tailgate node to an external inventory device from the latest snapshot. Verify both SHA-256 fingerprints out of band before submitting."),
@@ -5107,7 +5175,14 @@ function inventoryAccessCard(w) {
                           "Remove inventory rule",
                           `Remove rule granting ${rule.group} access to ${rule.tag}?`,
                           (next) => {
-                            next.rules.splice(idx, 1);
+                            const origKey = JSON.stringify([rule.group, rule.tag, [...(rule.ports || [])].sort()]);
+                            const matchIdx = next.rules.findIndex(
+                              (r) => JSON.stringify([r.group, r.tag, [...(r.ports || [])].sort()]) === origKey,
+                            );
+                            if (matchIdx < 0) {
+                              return { error: "This inventory rule changed or was removed; refresh and try again." };
+                            }
+                            next.rules.splice(matchIdx, 1);
                             return { policy: next };
                           },
                           `Remove inventory rule: ${rule.group} → ${rule.tag}`,
@@ -6236,6 +6311,7 @@ function showGeneratedKeySecret(rawKey, keyMeta) {
     if (typeof modal.removeEventListener === "function") {
       modal.removeEventListener("close", clearSecret);
     }
+    if (onModalCleanup === clearSecret) onModalCleanup = null;
     modal.replaceChildren();
   };
   showDialog(
@@ -6279,6 +6355,7 @@ function showGeneratedKeySecret(rawKey, keyMeta) {
       : null,
     el("div", { class: "dialog-actions" }, doneBtn),
   );
+  onModalCleanup = clearSecret;
   modal.addEventListener("close", clearSecret);
 }
 function openGenerateKeyDialog(returnFocusTarget) {
@@ -6745,11 +6822,18 @@ function buildBridgeReconciliationStrip(id, telemetry, savedRevision) {
 
 function updateBridgeTelemetryDOM(latest) {
   if (!latest || !data?.bridge) return;
+  if (
+    typeof latest.revision === "number" &&
+    typeof data.bridge.revision === "number" &&
+    latest.revision < data.bridge.revision
+  ) {
+    return;
+  }
   if (latest.telemetry) {
     data.bridge.telemetry = latest.telemetry;
   }
   const revisionChanged =
-    typeof latest.revision === "number" && latest.revision !== data.bridge.revision;
+    typeof latest.revision === "number" && latest.revision > data.bridge.revision;
   if (revisionChanged) {
     const hasDraft =
       Boolean(main.querySelector(".bridge-diff-pill")) ||
@@ -6779,17 +6863,18 @@ function scheduleBridgeTelemetryPoll() {
   if (!data || !data.bridge || data.bridge.error || document.hidden) return;
   if (parseRoute().page !== "bridge") return;
   const epoch = authEpoch;
+  const seq = ++bridgeTelemetrySeq;
   bridgeTelemetryTimer = setTimeout(async () => {
     bridgeTelemetryTimer = undefined;
-    if (epoch !== authEpoch || !data || document.hidden || parseRoute().page !== "bridge") return;
+    if (epoch !== authEpoch || seq !== bridgeTelemetrySeq || !data || document.hidden || parseRoute().page !== "bridge") return;
     try {
       const latest = await request("/api/bridge-config");
-      if (epoch !== authEpoch || !data || parseRoute().page !== "bridge") return;
+      if (epoch !== authEpoch || seq !== bridgeTelemetrySeq || !data || parseRoute().page !== "bridge") return;
       updateBridgeTelemetryDOM(latest);
     } catch {
       // Ignore transient telemetry poll errors; next tick will retry.
     }
-    if (epoch === authEpoch && data && !document.hidden && parseRoute().page === "bridge") {
+    if (epoch === authEpoch && seq === bridgeTelemetrySeq && data && !document.hidden && parseRoute().page === "bridge") {
       scheduleBridgeTelemetryPoll();
     }
   }, BRIDGE_TELEMETRY_INTERVAL_MS);
@@ -7137,11 +7222,13 @@ function bridge() {
       const allowedUsers = [...selectedUsers, ...uncommitted.emails];
       save.disabled = true;
       try {
+        bridgeTelemetrySeq++;
         await request("/api/bridge-config", {
           id, revision: config.revision, enabled: enabled.checked,
           allowed_users: allowedUsers,
         });
         if (epoch !== authEpoch) return;
+        bridgeTelemetrySeq++;
         await refresh();
         if (epoch !== authEpoch) return;
         toast("Bridge rules saved. Gateways will fetch the update.");

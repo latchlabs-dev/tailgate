@@ -72,7 +72,7 @@ async function api(path, payload, logout = false) {
     const result = await response.json();
     if (!logout && generation !== epoch) throw new StaleRequest();
     if (response.status === 401) {
-      signedIn = false; csrf = ""; epoch++; clearTimeout(timer); hideToast();
+      signedIn = false; csrf = ""; lastData = null; flashMessage = ""; epoch++; clearTimeout(timer); hideToast();
       const notice = document.querySelector("#toast");
       if (notice) notice.textContent = "";
       editingRequestId = null; confirmingDeviceId = null; closeDrawer();
@@ -137,7 +137,7 @@ function showLogin() {
 
 async function signout() {
   const token = csrf;
-  signedIn = false; epoch++; clearTimeout(timer); hideToast();
+  signedIn = false; lastData = null; flashMessage = ""; epoch++; clearTimeout(timer); hideToast();
   const notice = document.querySelector("#toast");
   if (notice) notice.textContent = "";
   editingRequestId = null; confirmingDeviceId = null; closeDrawer();

@@ -159,7 +159,9 @@ func (svc *bridgeService) recordTelemetry(id string, servedRevision uint64, head
 	if svc.telemetry == nil {
 		svc.telemetry = map[string]gatewayTelemetryRecord{}
 	}
-	svc.telemetry[id] = rec
+	if prev, ok := svc.telemetry[id]; !ok || !rec.LastPollAt.Before(prev.LastPollAt) {
+		svc.telemetry[id] = rec
+	}
 	svc.telemetryMu.Unlock()
 }
 
@@ -387,7 +389,7 @@ func (a *app) bridgeConfig(w http.ResponseWriter, r *http.Request, s session) {
 		Revision uint64 `json:"revision"`
 		bridgeRule
 	}
-	if !body(w, r, &req) {
+	if !bodyLimit(w, r, &req, 131072) {
 		return
 	}
 	status, errMsg, revision := func() (int, string, uint64) {
