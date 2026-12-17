@@ -1126,3 +1126,54 @@ func TestCompanyInviteRejectsPendingRevokedAndRequestCap(t *testing.T) {
 		t.Fatalf("expected company-invite-redemption-failed audit entry, got %+v", lastAudit)
 	}
 }
+
+func TestCompanyInviteRejectedWhileWorkflowPending(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	f.a.google = &googleAuth{admins: map[string]bool{"admin@example.com": true}, memberDomains: map[string]bool{"example.com": true}}
+	admin, adminCSRF := memberSession(t, f.a, "admin@example.com", "admin-subject", false)
+
+	// Create an active invite before marking a policy transaction pending.
+	created := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"pending-check@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100")
+	if created.Code != 201 {
+		t.Fatalf("create invite before pending: %d %s", created.Code, created.Body.String())
+	}
+	var createdBody struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &createdBody); err != nil || createdBody.ID == "" {
+		t.Fatalf("decode created invite: %v %s", err, created.Body.String())
+	}
+
+	// Simulate an in-flight Headscale policy transaction.
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Pending = "prop-in-flight"
+	f.a.workflow.mu.Unlock()
+
+	if w := call(f.a, http.MethodPost, "/api/requests/invite", `{"email":"other@example.com"}`, admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 for inviteUser while Pending is set, got %d %s", w.Code, w.Body.String())
+	}
+	if w := call(f.a, http.MethodPost, "/api/requests/invite/cancel", fmt.Sprintf(`{"id":%q}`, createdBody.ID), admin, adminCSRF, f.a.o.origin, "127.0.0.1:18100"); w.Code != 409 {
+		t.Fatalf("expected 409 for cancelInvite while Pending is set, got %d %s", w.Code, w.Body.String())
+	}
+	redeemed, err := f.a.redeemCompanyInvite("pending-check@example.com", "pending-check-sub")
+	if err != nil || redeemed {
+		t.Fatalf("expected redeemCompanyInvite to defer (false, nil) while Pending is set, got (%v, %v)", redeemed, err)
+	}
+	if len(f.a.workflow.state.Invites) != 1 {
+		t.Fatalf("invite should remain intact while Pending is set: %+v", f.a.workflow.state.Invites)
+	}
+
+	// Once the in-flight transition finishes, redemption succeeds cleanly on retry.
+	f.a.workflow.mu.Lock()
+	f.a.workflow.state.Pending = ""
+	f.a.workflow.mu.Unlock()
+
+	redeemed, err = f.a.redeemCompanyInvite("pending-check@example.com", "pending-check-sub")
+	if err != nil || !redeemed {
+		t.Fatalf("expected redeemCompanyInvite to succeed after Pending clears, got (%v, %v)", redeemed, err)
+	}
+	if len(f.a.workflow.state.Invites) != 0 {
+		t.Fatalf("expected invite to be consumed after Pending clears, got %+v", f.a.workflow.state.Invites)
+	}
+}

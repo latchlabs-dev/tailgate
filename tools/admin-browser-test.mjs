@@ -3352,3 +3352,45 @@ test("Invite user dialog creates invite with copyable /start link and Cancel inv
   h.take("/api/snapshot").reply({...privateSnapshot, workflow: fixture});
   await cancelAction;
 });
+
+test("Users view hides Invite, Revoke, Re-approve, and Cancel invite when workflow is blocked or writes are paused", async () => {
+  const h = await signedIn();
+  const baseFixture = structuredClone(directoryFixture);
+  baseFixture.users = [
+    {id:"u-approved", name:"Alex Kim", email:"alex@example.com", role:"admin", status:"approved", request_id:"req-alex", reviewed_at:"2026-12-10T10:00:00Z", reviewer:"ops@example.com", device_ids:["1"], services:[]},
+    {id:"u-revoked", name:"Sam Ortiz", email:"sam@example.com", role:"member", status:"revoked", request_id:"req-sam", reviewed_at:"2026-12-10T12:00:00Z", reviewer:"alex@example.com", device_ids:[], services:[]},
+    {id:"invite:inv-1", name:"maya@example.com", email:"maya@example.com", role:"member", status:"invited", invite_id:"inv-1", invited_at:"2026-12-10T10:00:00Z", invited_by:"alex@example.com", expires_at:"2026-12-17T10:00:00Z", device_ids:[], services:[]},
+  ];
+
+  // Baseline: healthy workflow in Google mode shows all four mutation actions.
+  h.run(`authMode="google";data.workflow=${JSON.stringify(baseFixture)};location.hash="#users";render();`);
+  const hasButton = (root, label) => Boolean(root.querySelectorAll("button").find(b => b.textContent === label));
+  assert.equal(hasButton(h.element("main"), "Invite user"), true);
+  assert.equal(hasButton(h.element("main"), "Revoke"), true);
+  assert.equal(hasButton(h.element("main"), "Re-approve"), true);
+  assert.equal(hasButton(h.element("main"), "Cancel invite"), true);
+
+  for (const [label, patch] of [
+    ["blocked", { blocked: "policy drift detected", writes_paused: false }],
+    ["writes_paused", { blocked: "", writes_paused: true }],
+  ]) {
+    const restricted = { ...structuredClone(baseFixture), ...patch };
+    h.run(`data.workflow=${JSON.stringify(restricted)};location.hash="#users";render();`);
+    const main = h.element("main");
+    assert.equal(hasButton(main, "Invite user"), false, `Invite user hidden when ${label}`);
+    assert.equal(hasButton(main, "Revoke"), false, `Revoke hidden when ${label}`);
+    assert.equal(hasButton(main, "Re-approve"), false, `Re-approve hidden when ${label}`);
+    assert.equal(hasButton(main, "Cancel invite"), false, `Cancel invite hidden when ${label}`);
+
+    // Drawer must also omit mutation actions for approved, revoked, and invited users.
+    const personLinks = main.querySelectorAll(".person-link");
+    assert.equal(personLinks.length, 3);
+    for (const link of personLinks) {
+      await link.dispatch("click");
+      const drawer = h.element("drawer");
+      assert.equal(hasButton(drawer, "Revoke company access"), false, `drawer Revoke hidden when ${label}`);
+      assert.equal(hasButton(drawer, "Re-approve company access"), false, `drawer Re-approve hidden when ${label}`);
+      assert.equal(hasButton(drawer, "Cancel invite"), false, `drawer Cancel invite hidden when ${label}`);
+    }
+  }
+});

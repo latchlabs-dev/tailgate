@@ -786,9 +786,11 @@ func (a *app) inviteUser(out http.ResponseWriter, r *http.Request, s session) {
 		return
 	}
 	w := a.workflow
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state.Blocked != "" || w.state.WritesPaused {
+	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused {
 		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
 		return
 	}
@@ -886,9 +888,11 @@ func (a *app) cancelInvite(out http.ResponseWriter, r *http.Request, s session) 
 		return
 	}
 	w := a.workflow
+	w.opMu.Lock()
+	defer w.opMu.Unlock()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state.Blocked != "" || w.state.WritesPaused {
+	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused {
 		fail(out, 409, "Access changes are temporarily paused while an administrator reconciles the workflow")
 		return
 	}
@@ -929,7 +933,7 @@ func (a *app) redeemCompanyInvite(email, subject string) (bool, error) {
 	w := a.workflow
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state.Blocked != "" || w.state.WritesPaused || !w.domains[domain] || len(w.state.Invites) == 0 {
+	if w.state.Blocked != "" || w.state.Pending != "" || w.state.WritesPaused || !w.domains[domain] || len(w.state.Invites) == 0 {
 		return false, nil
 	}
 	now := nowUTC()
@@ -971,7 +975,7 @@ func (a *app) redeemCompanyInvite(email, subject string) (bool, error) {
 		autoAccess = &copyAccess
 	}
 	if len(w.state.Requests) >= 512 {
-		log.Printf("company_invite_redeem_failed invite=%s email=%q reason=request_limit_reached", matched.ID, normalized)
+		log.Printf("company_invite_redeem_failed reason=request_limit_reached")
 		last := workflowAudit{}
 		if len(w.state.Audit) > 0 {
 			last = w.state.Audit[len(w.state.Audit)-1]

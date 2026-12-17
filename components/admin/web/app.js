@@ -2205,13 +2205,13 @@ function userReviewMeta(u) {
   return parts.join(" ");
 }
 function canRevokeUser(u) {
-  return !!(data.workflow?.writes && userAdmissionStatus(u) === "approved" && u.request_id);
+  return Boolean(data.workflow?.writes && !data.workflow.blocked && !data.workflow.writes_paused && userAdmissionStatus(u) === "approved" && u.request_id);
 }
 function canReapproveUser(u) {
-  return !!(data.workflow?.writes && userAdmissionStatus(u) === "revoked" && u.request_id);
+  return Boolean(data.workflow?.writes && !data.workflow.blocked && !data.workflow.writes_paused && userAdmissionStatus(u) === "revoked" && u.request_id);
 }
 function canCancelInvite(u) {
-  return !!(data.workflow?.writes && userAdmissionStatus(u) === "invited" && u.invite_id);
+  return Boolean(data.workflow?.writes && !data.workflow.blocked && !data.workflow.writes_paused && userAdmissionStatus(u) === "invited" && u.invite_id);
 }
 function inviteStartURL(explicitURL) {
   if (explicitURL) return explicitURL;
@@ -2289,7 +2289,7 @@ function cancelUserInvite(u) {
 }
 function inviteUserDialog(returnFocusTarget) {
   const w = data.workflow;
-  if (!w || !w.writes || authMode !== "google") return;
+  if (!w || !w.writes || w.blocked || w.writes_paused || authMode !== "google") return;
   const emailInput = el("input", {
     type: "email",
     placeholder: "name@example.com",
@@ -2481,7 +2481,7 @@ function sortUserItems(items) {
 function users() {
   const workflow = !!data.workflow;
   const people = workflow ? permissionUsers() : (data.users || []);
-  const canInvite = workflow && data.workflow.writes && authMode === "google";
+  const canInvite = Boolean(data.workflow?.writes && !data.workflow.blocked && !data.workflow.writes_paused && authMode === "google");
   const inviteAction = canInvite
     ? button("Invite user", "primary", (e) => inviteUserDialog(e?.currentTarget || e?.target), {
         "data-focus-key": "users-invite",
