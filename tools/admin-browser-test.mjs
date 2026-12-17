@@ -6563,7 +6563,7 @@ test("Ledger taxonomy badges, env/project filters, drift indicator, and classifi
           approved: true,
           eligible: true,
           device_class: "personal",
-          taxonomy: { asset_type: "personal-device", asset_role: "laptop", hosting: "mobile", country: "unknown", environment: "prod", projects: ["mashreq"] },
+          taxonomy: { asset_type: "personal-device", asset_role: "laptop", hosting: "mobile", country: "unknown", environment: "prod", projects: ["alpha"] },
           privileged_approved: false,
           can_edit_taxonomy: true,
           can_set_privileged: true,
@@ -6575,7 +6575,7 @@ test("Ledger taxonomy badges, env/project filters, drift indicator, and classifi
           approved: true,
           eligible: true,
           device_class: "workload",
-          taxonomy: { asset_type: "server", asset_role: "uat-server", hosting: "hetzner", country: "germany", environment: "uat", projects: ["mashreq"] },
+          taxonomy: { asset_type: "server", asset_role: "uat-server", hosting: "hetzner", country: "germany", environment: "uat", projects: ["alpha"] },
           can_edit_taxonomy: true,
           can_set_privileged: false,
         },
@@ -6621,7 +6621,7 @@ test("Ledger taxonomy badges, env/project filters, drift indicator, and classifi
         location: "mobile",
         country: "unknown",
         environment: "prod",
-        projects: ["mashreq"],
+        projects: ["alpha"],
         taxonomySource: "ledger",
         taxonomyDrift: true,
       },
@@ -6637,7 +6637,7 @@ test("Ledger taxonomy badges, env/project filters, drift indicator, and classifi
         location: "hetzner",
         country: "germany",
         environment: "uat",
-        projects: ["mashreq"],
+        projects: ["alpha"],
         taxonomySource: "ledger",
         taxonomyDrift: false,
       },
@@ -6650,9 +6650,9 @@ test("Ledger taxonomy badges, env/project filters, drift indicator, and classifi
   assert.match(rows()[0].textContent, /Taxonomy drift/);
   assert.match(rows()[0].textContent, /Env: Prod/);
 
-  // Filter by env:uat and project:mashreq
+  // Filter by env:uat and project:alpha
   const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
-  search.value = "env:uat project:mashreq";
+  search.value = "env:uat project:alpha";
   await search.dispatch("input");
   assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent), ["uat-srv"]);
 
@@ -6667,13 +6667,13 @@ test("Ledger taxonomy badges, env/project filters, drift indicator, and classifi
   assert.ok(editTaxBtn, "expected Edit classification… button in drawer");
   await editTaxBtn.dispatch("click");
   h.element("modal").querySelector("#taxonomy-country").value = "germany";
-  h.element("modal").querySelector("#taxonomy-projects").value = "mashreq, rakuten";
+  h.element("modal").querySelector("#taxonomy-projects").value = "alpha, beta";
   const proposeTaxBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose classification");
   await proposeTaxBtn.dispatch("click");
   const taxReq = h.take("/api/workflow/taxonomy-propose");
   const taxBody = JSON.parse(taxReq.options.body);
   assert.equal(taxBody.taxonomy_changes[0].taxonomy.country, "germany");
-  assert.deepEqual(taxBody.taxonomy_changes[0].taxonomy.projects, ["mashreq", "rakuten"]);
+  assert.deepEqual(taxBody.taxonomy_changes[0].taxonomy.projects, ["alpha", "beta"]);
   taxReq.reply({ ok: true, proposal_id: "p-tax" });
   await settle();
   h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
@@ -6714,28 +6714,28 @@ test("Dynamic groups & rules UI supports group: filter, tab switching, my-device
       users: [{ id: "a".repeat(64), email: "alice@example.com", name: "Alice", status: "approved", device_ids: ["1"] }],
       devices: [
         { id: "1", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true, device_class: "personal" },
-        { id: "2", name: "mashreq-uat-1", email: "", approved: true, eligible: true, device_class: "workload", dynamic_groups: ["mashreq-uat-servers"] },
+        { id: "2", name: "alpha-uat-1", email: "", approved: true, eligible: true, device_class: "workload", dynamic_groups: ["alpha-uat-servers"] },
       ],
       dynamic_policy: {
         identity_groups: [{ name: "new-stack-dev", description: "Devs", user_ids: ["a".repeat(64)] }],
         dynamic_groups: [{
-          name: "mashreq-uat-servers",
-          description: "Mashreq UAT in DE",
-          match: { asset_types: ["server"], countries: ["germany"], environments: ["uat"], projects: ["mashreq"] },
+          name: "alpha-uat-servers",
+          description: "Alpha UAT in DE",
+          match: { asset_types: ["server"], countries: ["germany"], environments: ["uat"], projects: ["alpha"] },
         }],
-        port_profiles: [{ name: "mashreq-uat", description: "App ports", ports: ["tcp:8443", "tcp:19267-19269"] }],
+        port_profiles: [{ name: "alpha-uat", description: "App ports", ports: ["tcp:8443", "tcp:19100-19102"] }],
         rules: [{
           id: "dev-to-uat",
           kind: "app",
-          name: "Devs to Mashreq UAT",
+          name: "Devs to Alpha UAT",
           source: { kind: "identity_group", name: "new-stack-dev" },
-          destination: { kind: "dynamic_group", name: "mashreq-uat-servers" },
-          port_profiles: ["mashreq-uat"],
+          destination: { kind: "dynamic_group", name: "alpha-uat-servers" },
+          port_profiles: ["alpha-uat"],
           enabled: true,
         }],
       },
       identity_group_members: [{ name: "new-stack-dev", user_ids: ["a".repeat(64)], device_ids: ["1"] }],
-      dynamic_group_members: [{ name: "mashreq-uat-servers", device_ids: ["2"], excluded_count: 1 }],
+      dynamic_group_members: [{ name: "alpha-uat-servers", device_ids: ["2"], excluded_count: 1 }],
       dynamic_rule_matches: [{ rule_id: "dev-to-uat", compiled_grants: 1, source_devices: 1, destination_devices: 1 }],
       proposals: [{
         id: "prop-dyn-1",
@@ -6756,29 +6756,29 @@ test("Dynamic groups & rules UI supports group: filter, tab switching, my-device
     },
     nodes: [
       { id: "1", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
-      { id: "2", givenName: "mashreq-uat-1", name: "mashreq-uat-1", ipAddresses: ["100.64.0.20"], user: { id: "2", name: "srv", email: "" }, online: true },
+      { id: "2", givenName: "alpha-uat-1", name: "alpha-uat-1", ipAddresses: ["100.64.0.20"], user: { id: "2", name: "srv", email: "" }, online: true },
     ],
   };
 
   const h = await signedIn();
   h.run(`data = ${JSON.stringify(snap)}; location.hash = '#machines'; render();`);
   const search = h.element("main").querySelectorAll("input").find((i) => i.getAttribute("aria-label") === "Search machines");
-  search.value = "group:mashreq-uat-servers";
+  search.value = "group:alpha-uat-servers";
   await search.dispatch("input");
   const rows = () => h.element("main").querySelectorAll("tbody tr");
-  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent), ["mashreq-uat-1"]);
+  assert.deepEqual(rows().map((r) => r.querySelector(".device-link").textContent), ["alpha-uat-1"]);
 
   // Open device drawer and verify Dynamic groups row.
   await rows()[0].querySelector(".device-link").dispatch("click");
   assert.match(h.element("drawer").textContent, /Dynamic groups/);
-  assert.match(h.element("drawer").textContent, /mashreq-uat-servers/);
+  assert.match(h.element("drawer").textContent, /alpha-uat-servers/);
   h.element("drawer").close();
 
   // Switch to #access and inspect Dynamic groups & rules card + proposal diff.
   h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
   const mainText = h.element("main").textContent;
   assert.match(mainText, /Dynamic groups & rules/);
-  assert.match(mainText, /Devs to Mashreq UAT/);
+  assert.match(mainText, /Devs to Alpha UAT/);
   assert.match(mainText, /Dynamic groups & rules changes/);
   assert.match(mainText, /Added dynamic rules: my-devices/);
 
@@ -6789,7 +6789,7 @@ test("Dynamic groups & rules UI supports group: filter, tab switching, my-device
   assert.match(h.element("main").textContent, /Country = Germany/);
   await tabById("profiles").dispatch("click");
   assert.match(h.element("main").textContent, /all-non-ssh/);
-  assert.match(h.element("main").textContent, /tcp:19267-19269/);
+  assert.match(h.element("main").textContent, /tcp:19100-19102/);
 
   // Enable my-devices via one-click preset and verify dynamic-propose payload.
   const enableMyBtn = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Enable my-devices");
@@ -6970,4 +6970,152 @@ test("History & rollback tab displays checkpoints, submits rollback-propose, and
   await settle();
   h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
   await settle();
+});
+
+test("Dynamic groups & rollback review regressions: privileged rollback modal, skipped exclusions, privileged group lane, revoked members, and remove confirmation", async () => {
+  const aliceID = "a".repeat(64);
+  const revokedBobID = "b".repeat(64);
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      revision: 50,
+      inventory: "inv-digest-50",
+      users: [{ id: aliceID, email: "alice@example.com", name: "Alice", status: "approved", device_ids: ["1"] }],
+      devices: [
+        { id: "1", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true, device_class: "personal", privileged_approved: true },
+        { id: "3", name: "shared-kiosk", email: "alice@example.com", approved: true, eligible: true, device_class: "shared", exclude_user_grants: true },
+      ],
+      dynamic_policy: {
+        identity_groups: [{ name: "devops", description: "Ops", user_ids: [aliceID, revokedBobID] }],
+        dynamic_groups: [{ name: "de-servers", match: { asset_types: ["server"], countries: ["germany"] } }],
+        port_profiles: [],
+        rules: [
+          {
+            id: "devops-ssh",
+            kind: "ssh",
+            name: "DevOps SSH",
+            source: { kind: "identity_group", name: "devops" },
+            destination: { kind: "dynamic_group", name: "de-servers" },
+            ssh_users: ["ops"],
+            privileged: true,
+            enabled: true,
+          },
+          {
+            id: "app-web",
+            kind: "app",
+            name: "App Web",
+            source: { kind: "identity_group", name: "devops" },
+            destination: { kind: "dynamic_group", name: "de-servers" },
+            ports: ["tcp:443"],
+            enabled: true,
+          },
+        ],
+      },
+      identity_group_members: [{ name: "devops", user_ids: [aliceID, revokedBobID], device_ids: ["1"] }],
+      dynamic_group_members: [{ name: "de-servers", device_ids: [], excluded_count: 0 }],
+      dynamic_rule_matches: [
+        { rule_id: "devops-ssh", privileged: true },
+        { rule_id: "app-web", privileged: false },
+      ],
+      proposals: [{
+        id: "prop-rb-priv",
+        revision: 50,
+        status: "pending",
+        actor: "admin@example.com",
+        created_at: "2026-12-17T12:30:00Z",
+        comment: "Rollback SSH to rev 45",
+        rollback_from_revision: 45,
+        privileged_impact: true,
+        rollback_skipped_users: 1,
+        rollback_skipped_devices: [{ device_id: "3", reason: "shared device cannot revert to personal-device via rollback" }],
+        dynamic_policy: {
+          identity_groups: [],
+          dynamic_groups: [],
+          port_profiles: [],
+          rules: [{
+            id: "devops-ssh",
+            kind: "ssh",
+            name: "DevOps SSH",
+            source: { kind: "identity_group", name: "devops" },
+            destination: { kind: "dynamic_group", name: "de-servers" },
+            ssh_users: ["ops"],
+            privileged: true,
+            enabled: true,
+          }],
+        },
+        plan: { device_ids: ["1", "3"], teams: [], grants: [] },
+      }],
+      proposal_dynamic_diffs: { "prop-rb-priv": { added_rules: ["devops-ssh"] } },
+      proposal_diffs: {},
+      proposal_edges: { "prop-rb-priv": { added_edges: [], removed_edges: [] } },
+      proposal_ssh_access: {},
+    },
+    nodes: [
+      { id: "1", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+      { id: "3", givenName: "shared-kiosk", name: "shared-kiosk", ipAddresses: ["100.64.0.30"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+    ],
+  };
+
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
+
+  // 1. Rollback card renders privileged header, rule details, and revocation-safety exclusions.
+  const mainText = h.element("main").textContent;
+  assert.match(mainText, /Privileged dynamic rules & SSH changes/);
+  assert.match(mainText, /Revocation-safety exclusions/);
+  assert.match(mainText, /Skipped 1 revoked or unverified user/);
+  assert.match(mainText, /shared-kiosk \(#3\): shared device cannot revert/);
+  assert.match(mainText, /Rule devops-ssh \[ssh, privileged\]: devops → de-servers/);
+
+  // 2. Opening Review and approve shows privileged rollback copy (never "non-SSH rules") and gates Apply behind confirmation checkbox.
+  const reviewBtn = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Review and approve");
+  assert.ok(reviewBtn, "expected Review and approve button");
+  await reviewBtn.dispatch("click");
+  const modalText = h.element("modal").textContent;
+  assert.match(modalText, /Approve privileged policy rollback/);
+  assert.doesNotMatch(modalText, /non-SSH rules/);
+  const applyBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Approve and apply");
+  assert.equal(applyBtn.disabled, true, "privileged rollback approve button must be disabled until confirmed");
+  const confirmCb = h.element("modal").querySelector("#privileged-approve-confirm");
+  assert.ok(confirmCb, "expected privileged approval confirmation checkbox");
+  confirmCb.checked = true;
+  await confirmCb.dispatch("change");
+  assert.equal(applyBtn.disabled, false);
+  h.element("modal").close();
+
+  // 3. Remove button on standard rule opens a confirmation dialog instead of firing immediately.
+  const removeBtn = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Remove");
+  assert.ok(removeBtn, "expected Remove button");
+  await removeBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /Remove dynamic rule app-web/);
+  h.element("modal").close();
+
+  // 4. Editing a privileged-referenced identity group drops revoked member IDs and auto-selects privileged review lane.
+  const idTab = h.element("main").querySelectorAll("button[role='tab']").find((b) => b.dataset.tab === "identities");
+  await idTab.dispatch("click");
+  const editIgBtn = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Edit");
+  await editIgBtn.dispatch("click");
+  assert.match(h.element("modal").textContent, /1 revoked or unverified member will be removed/);
+  const privLaneCb = h.element("modal").querySelector("#dyn-ig-priv-lane");
+  assert.equal(privLaneCb.checked, true, "privileged-referenced identity group must default to privileged lane");
+  const submitIgBtn = h.element("modal").querySelectorAll("button").find((b) => b.textContent === "Propose identity group");
+  await submitIgBtn.dispatch("click");
+  const igReq = h.take("/api/workflow/privileged-dynamic-propose");
+  const igBody = JSON.parse(igReq.options.body);
+  assert.deepEqual(igBody.dynamic_policy.identity_groups[0].user_ids, [aliceID]);
+  igReq.reply({ ok: true, proposal_id: "p-ig-priv", privileged_only: true });
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(snap)));
+  await settle();
+
+  // 5. writes_paused hides Review and approve and Reject buttons.
+  const pausedSnap = JSON.parse(JSON.stringify(snap));
+  pausedSnap.workflow.writes_paused = true;
+  h.run(`data = ${JSON.stringify(pausedSnap)}; location.hash = '#access'; render();`);
+  const pausedButtons = h.element("main").querySelectorAll("button").map((b) => b.textContent);
+  assert.ok(!pausedButtons.includes("Review and approve"), "Review and approve must be hidden when writes_paused");
+  assert.ok(!pausedButtons.includes("Reject"), "Reject must be hidden when writes_paused");
 });

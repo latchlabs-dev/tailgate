@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -337,8 +336,12 @@ func validateTaxonomyChangesWithMode(changes []taxonomyChange, privilegedOnly, i
 	if len(changes) == 0 {
 		return nil
 	}
-	if len(changes) > 64 {
-		return errors.New("at most 64 taxonomy changes are supported per proposal")
+	maxChanges := 64
+	if isRollback {
+		maxChanges = 512
+	}
+	if len(changes) > maxChanges {
+		return fmt.Errorf("at most %d taxonomy changes are supported per proposal", maxChanges)
 	}
 	seen := make(map[string]bool, len(changes))
 	hasElevation := false
@@ -423,6 +426,9 @@ func (w *workflow) simulateTaxonomyChanges(changes []taxonomyChange, basePlan ac
 			}
 		}
 		if _, quarantined := w.state.Quarantined[c.DeviceID]; quarantined {
+			if c.Taxonomy != nil {
+				return accessPlan{}, nil, fmt.Errorf("quarantined device %s cannot be reclassified until reconciled", c.DeviceID)
+			}
 			if c.PrivilegedApproved != nil && *c.PrivilegedApproved {
 				return accessPlan{}, nil, fmt.Errorf("quarantined device %s cannot be granted privileged access", c.DeviceID)
 			}
@@ -441,8 +447,7 @@ func (w *workflow) simulateTaxonomyChanges(changes []taxonomyChange, basePlan ac
 	}
 	nextPlan := copyPlan(basePlan)
 	if len(w.state.UserAccess) > 0 {
-		sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads}
-		sim.state.Receipts = nextReceipts
+		sim := w.cloneWithReceipts(nextReceipts)
 		nextPlan = compileUserServices(nextPlan, w.state.UserAccess, nodes, sim)
 	}
 	return nextPlan, nextReceipts, nil
@@ -540,8 +545,7 @@ func (a *app) proposeTaxonomyChanges(ctx context.Context, rawChanges []taxonomyC
 		return taxonomyProposalResult{}, err
 	}
 
-	sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads}
-	sim.state.Receipts = nextReceipts
+	sim := w.cloneWithReceipts(nextReceipts)
 	if len(w.state.Quarantined) > 0 {
 		if err = canonicalizePlan(&nextPlan); err != nil {
 			return taxonomyProposalResult{}, err
@@ -630,7 +634,7 @@ func (a *app) proposeTaxonomyChanges(ctx context.Context, rawChanges []taxonomyC
 		action = "privileged taxonomy proposed"
 	}
 	recordWorkflowAudit(&candidate, who, action, id)
-	if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
+	if err = pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); err != nil {
 		return taxonomyProposalResult{}, errors.New("taxonomy proposal exceeds approval ledger capacity")
 	}
 	if err = w.store.write(candidate); err != nil {

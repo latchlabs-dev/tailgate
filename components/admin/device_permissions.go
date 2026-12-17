@@ -252,6 +252,14 @@ func (a *app) setDeviceClass(ctx context.Context, id string, shared bool, revisi
 		w.mu.Unlock()
 		return errors.New("requires an active human device and a changed device class")
 	}
+	if !shared && r.Taxonomy != nil && r.Taxonomy.AssetType == "server" {
+		w.mu.Unlock()
+		return errors.New("server devices must be reclassified through a reviewed taxonomy proposal")
+	}
+	if !shared && r.Taxonomy != nil && r.Taxonomy.AssetType == "shared-device" && len(w.state.DynamicRules) > 0 {
+		w.mu.Unlock()
+		return errors.New("reclassifying a shared device to personal while dynamic rules exist requires a reviewed taxonomy proposal")
+	}
 	var eligible bool
 	for _, n := range nodes {
 		if n.ID != id {
@@ -290,6 +298,10 @@ func (a *app) setDeviceClass(ctx context.Context, id string, shared bool, revisi
 			nextTax.AssetType = "personal-device"
 			r.Taxonomy = nextTax
 		}
+	}
+	if err := validateReceiptTaxonomy(r); err != nil {
+		w.mu.Unlock()
+		return err
 	}
 	w.state.Receipts[id] = r
 	if len(w.state.UserAccess) > 0 {

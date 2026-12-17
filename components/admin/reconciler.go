@@ -138,8 +138,8 @@ func (w *workflow) compileDesiredPolicy(effective accessPlan, invGrants []compil
 	if err = json.Unmarshal([]byte(raw), &policy); err != nil {
 		return "", err
 	}
-	policy.Grants = append(policy.Grants, activeInv...)
 	policy.Grants = append(policy.Grants, dynCompiled.Grants...)
+	policy.Grants = append(policy.Grants, activeInv...)
 	for i, s := range sshAccessStatusFor(effective, w.state.Receipts, pins) {
 		if !s.Active {
 			continue
@@ -269,6 +269,12 @@ func (a *app) reconcileWorkflow(ctx context.Context, explicit bool, who string) 
 		}
 		w.mu.Lock()
 		w.state.Plan = emptyPlan()
+		for id, rec := range w.state.Receipts {
+			if rec.PrivilegedApproved {
+				rec.PrivilegedApproved = false
+				w.state.Receipts[id] = rec
+			}
+		}
 		w.state.EffectivePlan = nil
 		w.state.Quarantined = nil
 		w.state.CompanyReapprovalEligible = nil

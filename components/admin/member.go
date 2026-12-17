@@ -186,8 +186,24 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 				entry.Users = append(entry.Users, uid)
 			}
 		}
+		if request.Status == "revoked" {
+			for i := range next.IdentityGroups {
+				next.IdentityGroups[i].UserIDs = slices.DeleteFunc(next.IdentityGroups[i].UserIDs, func(value string) bool { return value == uid })
+				if next.IdentityGroups[i].UserIDs == nil {
+					next.IdentityGroups[i].UserIDs = []string{}
+				}
+			}
+			for devID, rec := range next.Receipts {
+				if !rec.Workload && rec.PrivilegedApproved && googleSubject(rec.ProviderID) == request.Subject {
+					rec.PrivilegedApproved = false
+					next.Receipts[devID] = rec
+				}
+			}
+		}
 	}
-	if digest(next.UserAccess) != digest(w.state.UserAccess) || action == "company-revoked" {
+	igChanged := digest(next.IdentityGroups) != digest(w.state.IdentityGroups)
+	recChanged := digest(next.Receipts) != digest(w.state.Receipts)
+	if digest(next.UserAccess) != digest(w.state.UserAccess) || igChanged || recChanged || action == "company-revoked" {
 		next.Revision++
 	}
 	auditEntry := workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: who, Action: action, Proposal: id, Revision: next.Revision}
@@ -207,8 +223,12 @@ func (w *workflow) saveCompanyRequests(requests []companyRequest, who, action, i
 			next.Audit = next.Audit[len(next.Audit)-512:]
 		}
 	}
+	_ = pruneProposalsForLedgerBudget(&next, maxResponse)
 	if err := w.store.write(next); err != nil {
 		return err
+	}
+	if igChanged || recChanged || action == "company-revoked" {
+		w.recordCheckpoint(next, who, action, id, "")
 	}
 	w.state = next
 	return nil

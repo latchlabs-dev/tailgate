@@ -50,7 +50,7 @@ func TestDynamicPolicyValidationAndSSHIsolation(t *testing.T) {
 			t.Fatalf("expected validateNonSSHPortSpec(%q) to fail", bad)
 		}
 	}
-	for _, good := range []string{"tcp:21", "tcp:23", "tcp:443", "tcp:1-21", "tcp:23-65535", "tcp:19267-19269", "udp:22", "udp:53", "udp:1-65535"} {
+	for _, good := range []string{"tcp:21", "tcp:23", "tcp:443", "tcp:1-21", "tcp:23-65535", "tcp:19100-19102", "udp:22", "udp:53", "udp:1-65535"} {
 		if err := validateNonSSHPortSpec(good); err != nil {
 			t.Fatalf("expected validateNonSSHPortSpec(%q) to pass, got %v", good, err)
 		}
@@ -238,7 +238,7 @@ func TestDynamicGroupsCompileIdentityGroupPortProfilesAndLifecycle(t *testing.T)
 
 	// Classify devices:
 	// 1, 3: Alice personal-device
-	// 2: Mashreq UAT server in Germany (hetzner, uat, project mashreq)
+	// 2: Alpha UAT server in Germany (hetzner, uat, project alpha)
 	// 4: Alice shared-device kiosk in Japan
 	// 5: Bob personal-device (left unclassified/unknown in one test, then classified)
 	v := wfSnapshot(t, f)
@@ -248,7 +248,7 @@ func TestDynamicGroupsCompileIdentityGroupPortProfilesAndLifecycle(t *testing.T)
 		"taxonomy_changes": []taxonomyChange{
 			{DeviceID: "1", Taxonomy: &deviceTaxonomy{AssetType: "personal-device", AssetRole: "laptop", Hosting: "mobile", Country: "unknown"}},
 			{DeviceID: "3", Taxonomy: &deviceTaxonomy{AssetType: "personal-device", AssetRole: "workstation", Hosting: "mobile", Country: "unknown"}},
-			{DeviceID: "2", Taxonomy: &deviceTaxonomy{AssetType: "server", AssetRole: "uat-server", Hosting: "hetzner", Country: "germany", Environment: "uat", Projects: []string{"mashreq"}}},
+			{DeviceID: "2", Taxonomy: &deviceTaxonomy{AssetType: "server", AssetRole: "uat-server", Hosting: "hetzner", Country: "germany", Environment: "uat", Projects: []string{"alpha"}}},
 			{DeviceID: "4", Taxonomy: &deviceTaxonomy{AssetType: "shared-device", AssetRole: "kiosk", Hosting: "on-prem", Country: "japan"}},
 		},
 		"comment": "Classify fleet for dynamic groups",
@@ -262,7 +262,7 @@ func TestDynamicGroupsCompileIdentityGroupPortProfilesAndLifecycle(t *testing.T)
 		t.Fatalf("approve taxonomy failed: %s", ar.Body.String())
 	}
 
-	// Propose dynamic policy: new-stack-dev (Alice) -> mashreq-uat-servers via mashreq-uat port profile.
+	// Propose dynamic policy: new-stack-dev (Alice) -> alpha-uat-servers via alpha-uat port profile.
 	aliceID := permissionIdentity("accounts.google.com/subject-1")
 	v = wfSnapshot(t, f)
 	dynPol := dynamicPolicy{
@@ -271,27 +271,27 @@ func TestDynamicGroupsCompileIdentityGroupPortProfilesAndLifecycle(t *testing.T)
 		},
 		DynamicGroups: []dynamicGroup{
 			{
-				Name:        "mashreq-uat-servers",
-				Description: "Mashreq UAT servers in Germany",
+				Name:        "alpha-uat-servers",
+				Description: "Alpha UAT servers in Germany",
 				Match: dynamicGroupMatch{
 					AssetTypes:   []string{"server"},
 					Countries:    []string{"germany"},
 					Environments: []string{"uat"},
-					Projects:     []string{"mashreq"},
+					Projects:     []string{"alpha"},
 				},
 			},
 		},
 		PortProfiles: []portProfile{
-			{Name: "mashreq-uat", Description: "Approved UAT ports", Ports: []string{"tcp:8443", "tcp:19267-19269"}},
+			{Name: "alpha-uat", Description: "Approved UAT ports", Ports: []string{"tcp:8443", "tcp:19100-19102"}},
 		},
 		Rules: []dynamicAccessRule{
 			{
 				ID:           "dev-to-uat",
 				Kind:         "app",
-				Name:         "New stack dev to Mashreq UAT",
+				Name:         "New stack dev to Alpha UAT",
 				Source:       dynamicSelector{Kind: "identity_group", Name: "new-stack-dev"},
-				Destination:  dynamicSelector{Kind: "dynamic_group", Name: "mashreq-uat-servers"},
-				PortProfiles: []string{"mashreq-uat"},
+				Destination:  dynamicSelector{Kind: "dynamic_group", Name: "alpha-uat-servers"},
+				PortProfiles: []string{"alpha-uat"},
 				Enabled:      true,
 			},
 		},
@@ -308,7 +308,7 @@ func TestDynamicGroupsCompileIdentityGroupPortProfilesAndLifecycle(t *testing.T)
 	}
 	var dynRes dynamicProposalResult
 	_ = json.Unmarshal(dr.Body.Bytes(), &dynRes)
-	// Expect 4 edges: (1->2, tcp:19267-19269), (1->2, tcp:8443), (3->2, tcp:19267-19269), (3->2, tcp:8443).
+	// Expect 4 edges: (1->2, tcp:19100-19102), (1->2, tcp:8443), (3->2, tcp:19100-19102), (3->2, tcp:8443).
 	if len(dynRes.AddedEdges) != 4 || len(dynRes.RemovedEdges) != 0 {
 		t.Fatalf("expected 4 added edges (personal devices 1 & 3 only), got added=%+v removed=%+v", dynRes.AddedEdges, dynRes.RemovedEdges)
 	}
@@ -338,7 +338,7 @@ func TestDynamicGroupsCompileIdentityGroupPortProfilesAndLifecycle(t *testing.T)
 	tag5 := f.a.workflow.state.Receipts["5"].Tag
 	wantSrc := []string{tag1, tag3}
 	slices.Sort(wantSrc)
-	if !slices.Equal(g.Src, wantSrc) || !slices.Equal(g.Dst, []string{tag2}) || !slices.Equal(g.IP, []string{"tcp:19267-19269", "tcp:8443"}) {
+	if !slices.Equal(g.Src, wantSrc) || !slices.Equal(g.Dst, []string{tag2}) || !slices.Equal(g.IP, []string{"tcp:19100-19102", "tcp:8443"}) {
 		t.Fatalf("unexpected compiled grant: %+v (want src=%v dst=[%s])", g, wantSrc, tag2)
 	}
 	if slices.Contains(g.Src, tag4) || slices.Contains(g.Src, tag5) {
@@ -358,8 +358,8 @@ func TestDynamicGroupsCompileIdentityGroupPortProfilesAndLifecycle(t *testing.T)
 			dev4 = d
 		}
 	}
-	if !slices.Equal(dev2.DynamicGroups, []string{"mashreq-uat-servers"}) {
-		t.Fatalf("expected device 2 in mashreq-uat-servers, got %+v", dev2.DynamicGroups)
+	if !slices.Equal(dev2.DynamicGroups, []string{"alpha-uat-servers"}) {
+		t.Fatalf("expected device 2 in alpha-uat-servers, got %+v", dev2.DynamicGroups)
 	}
 	if dev1.Readiness == nil || dev1.Readiness.GrantCount < 1 || dev2.Readiness == nil || dev2.Readiness.GrantCount < 1 {
 		t.Fatalf("expected dynamic grants reflected in readiness counts: dev1=%+v dev2=%+v", dev1.Readiness, dev2.Readiness)
@@ -374,7 +374,7 @@ func TestDynamicGroupsCompileIdentityGroupPortProfilesAndLifecycle(t *testing.T)
 		"revision":  v.Revision,
 		"inventory": v.Inventory,
 		"taxonomy_changes": []taxonomyChange{
-			{DeviceID: "2", Taxonomy: &deviceTaxonomy{AssetType: "server", AssetRole: "uat-server", Hosting: "hetzner", Country: "unknown", Environment: "uat", Projects: []string{"mashreq"}}},
+			{DeviceID: "2", Taxonomy: &deviceTaxonomy{AssetType: "server", AssetRole: "uat-server", Hosting: "hetzner", Country: "unknown", Environment: "uat", Projects: []string{"alpha"}}},
 		},
 	})
 	if tr2.Code != 200 {

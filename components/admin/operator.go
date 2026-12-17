@@ -119,7 +119,7 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 		return nil, err
 	}
 	if request.RollbackRevision > 0 {
-		if request.DynamicPolicy != nil || len(request.TaxonomyChanges) > 0 || request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
+		if request.DynamicPolicy != nil || len(request.TaxonomyChanges) > 0 || request.PrivilegedOnly || request.DeviceClass != nil || request.UserService != nil || request.MigrateUserServices || request.Reconcile || request.RestoreReauthenticated || digest(request.Plan) != digest(accessPlan{}) {
 			return nil, errors.New("rollback must be reviewed separately")
 		}
 		w.mu.RLock()
@@ -156,8 +156,7 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 			w.mu.RUnlock()
 			return nil, err
 		}
-		sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
-		sim.state.Receipts = nextReceipts
+		sim := w.cloneWithReceipts(nextReceipts)
 		currentDyn := normalizeDynamicPolicy(w.activeDynamicPolicy())
 		beforeDyn := w.compileDynamicPolicy(w.effectiveBaselinePlan(), w.state.Receipts, currentDyn)
 		afterEff := copyPlan(nextPlan)
@@ -336,25 +335,38 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 			w.mu.RUnlock()
 			return nil, err
 		}
-		sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
-		sim.state.Receipts = nextReceipts
+		sim := w.cloneWithReceipts(nextReceipts)
+		dynPol := w.activeDynamicPolicy()
+		beforeDyn := w.compileDynamicPolicy(w.effectiveBaselinePlan(), w.state.Receipts, dynPol)
+		afterEff := copyPlan(projectedPlan)
+		for qid := range w.state.Quarantined {
+			afterEff = withoutDevice(afterEff, qid)
+		}
+		afterDyn := sim.compileDynamicPolicy(afterEff, nextReceipts, dynPol)
+		privImpact := privilegedEdgesExpanded(beforeDyn.PrivilegedEdges, afterDyn.PrivilegedEdges) ||
+			sshStatusesExpanded(beforeDyn.SSHStatuses, afterDyn.SSHStatuses)
+		if privImpact && !request.PrivilegedOnly && len(resolved) > 1 {
+			w.mu.RUnlock()
+			return nil, errors.New("classification changes that expand privileged dynamic access or SSH must be reviewed one device at a time")
+		}
+		addedEdges, removedEdges := diffAllEdges(currentPlan, beforeDyn.Edges, projectedPlan, afterDyn.Edges)
 		taxDiffs := w.taxonomyProposalDiffs(resolved)
-		projectedSSH := sim.sshAccessProjected(projectedPlan, nodes)
+		projectedSSH := mergeSSHStatuses(sim.sshAccessProjected(projectedPlan, nodes), afterDyn.SSHStatuses)
 		w.mu.RUnlock()
 		inventory := inventoryDigest(nodes)
 		if !apply {
-			addedEdges, removedEdges := diffPlanEdges(currentPlan, projectedPlan)
 			return map[string]any{
-				"revision":        revision,
-				"inventory":       inventory,
-				"taxonomy_diffs":  taxDiffs,
-				"privileged_only": request.PrivilegedOnly,
-				"plan":            projectedPlan,
-				"added_edges":     addedEdges,
-				"removed_edges":   removedEdges,
-				"projected_ssh":   projectedSSH,
-				"blocked":         blocked,
-				"apply":           false,
+				"revision":          revision,
+				"inventory":         inventory,
+				"taxonomy_diffs":    taxDiffs,
+				"privileged_only":   request.PrivilegedOnly,
+				"privileged_impact": privImpact,
+				"plan":              projectedPlan,
+				"added_edges":       addedEdges,
+				"removed_edges":     removedEdges,
+				"projected_ssh":     projectedSSH,
+				"blocked":           blocked,
+				"apply":             false,
 			}, nil
 		}
 		if request.Revision != revision || request.Inventory != inventory {
@@ -403,20 +415,28 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 			w.mu.RUnlock()
 			return nil, errors.New("requires an active human device and a changed device class")
 		}
+		if !shared && r.Taxonomy != nil && r.Taxonomy.AssetType == "server" {
+			w.mu.RUnlock()
+			return nil, errors.New("server devices must be reclassified through a reviewed taxonomy proposal")
+		}
+		if !shared && r.Taxonomy != nil && r.Taxonomy.AssetType == "shared-device" && len(w.state.DynamicRules) > 0 {
+			w.mu.RUnlock()
+			return nil, errors.New("reclassifying a shared device to personal while dynamic rules exist requires a reviewed taxonomy proposal")
+		}
 		revision := w.state.Revision
 		blocked := w.state.Blocked
 		currentPlan := copyPlan(w.state.Plan)
 		projectedPlan := copyPlan(w.state.Plan)
 		if len(w.state.UserAccess) > 0 {
-			sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads}
-			sim.state.Receipts = maps.Clone(w.state.Receipts)
+			nextRecs := maps.Clone(w.state.Receipts)
 			r.ExcludeUserGrants = shared
 			if shared {
 				r.DeviceClass = "shared"
 			} else {
 				r.DeviceClass = ""
 			}
-			sim.state.Receipts[request.DeviceClass.ID] = r
+			nextRecs[request.DeviceClass.ID] = r
+			sim := w.cloneWithReceipts(nextRecs)
 			projectedPlan = compileUserServices(projectedPlan, w.state.UserAccess, nodes, sim)
 		}
 		w.mu.RUnlock()

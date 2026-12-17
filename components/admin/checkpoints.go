@@ -90,6 +90,15 @@ func readCheckpointsFile(path string) (checkpointLedger, error) {
 	if path == "" {
 		return checkpointLedger{Version: 1, Checkpoints: []policyCheckpoint{}}, nil
 	}
+	dirInfo, err := os.Lstat(filepath.Dir(path))
+	if err != nil || !ownedPrivate(dirInfo, true) {
+		return checkpointLedger{}, errors.New("checkpoint directory permissions are unsafe")
+	}
+	if linfo, lerr := os.Lstat(path); os.IsNotExist(lerr) {
+		return checkpointLedger{Version: 1, Checkpoints: []policyCheckpoint{}}, nil
+	} else if lerr != nil || !ownedPrivate(linfo, false) {
+		return checkpointLedger{}, errors.New("checkpoint archive permissions are unsafe")
+	}
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return checkpointLedger{Version: 1, Checkpoints: []policyCheckpoint{}}, nil
@@ -135,8 +144,12 @@ func writeCheckpointsFile(path string, ledger checkpointLedger) error {
 	if len(ledger.Checkpoints) > maxPolicyCheckpoints {
 		ledger.Checkpoints = ledger.Checkpoints[len(ledger.Checkpoints)-maxPolicyCheckpoints:]
 	}
-	b, err := json.MarshalIndent(ledger, "", "  ")
-	if err != nil || len(b) > maxResponse {
+	b, err := json.Marshal(ledger)
+	for err == nil && len(b)+1 > maxResponse && len(ledger.Checkpoints) > 1 {
+		ledger.Checkpoints = ledger.Checkpoints[1:]
+		b, err = json.Marshal(ledger)
+	}
+	if err != nil || len(b)+1 > maxResponse {
 		return errors.New("checkpoint archive exceeds size limit")
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".tailgate-checkpoints-")
@@ -163,13 +176,25 @@ func writeCheckpointsFile(path string, ledger checkpointLedger) error {
 }
 
 func capturePolicyCheckpoint(state workflowState, actor, action, proposalID, comment string) policyCheckpoint {
-	recs := make(map[string]receiptCheckpoint, len(state.Receipts))
+	approvedSet := make(map[string]bool, len(state.Plan.Devices))
+	for _, id := range state.Plan.Devices {
+		approvedSet[id] = true
+	}
+	recs := make(map[string]receiptCheckpoint, len(approvedSet))
 	for id, r := range state.Receipts {
+		if !approvedSet[id] {
+			continue
+		}
+		tax := cloneTaxonomy(r.Taxonomy)
+		if tax != nil {
+			tax.VerifiedAt = ""
+			tax.VerifiedBy = ""
+		}
 		recs[id] = receiptCheckpoint{
 			Fingerprint:        r.Fingerprint,
 			DeviceClass:        r.DeviceClass,
 			ExcludeUserGrants:  r.ExcludeUserGrants,
-			Taxonomy:           cloneTaxonomy(r.Taxonomy),
+			Taxonomy:           tax,
 			PrivilegedApproved: r.PrivilegedApproved,
 		}
 	}
@@ -311,13 +336,15 @@ func (w *workflow) planRollbackToCheckpoint(cp policyCheckpoint, nodes []approva
 		nextDynamic.IdentityGroups[i].UserIDs = kept
 	}
 	nextDynamic = normalizeDynamicPolicy(nextDynamic)
-	w.canonicalizeDynamicRulePrivilege(&nextDynamic)
-	if err = nextDynamic.validateStructure(); err != nil {
-		return dynamicPolicy{}, nil, accessPlan{}, nil, nil, 0, false, err
-	}
 
 	// 2. Restore device taxonomy & privileged opt-in strictly for currently
-	// approved, unexpired, non-quarantined, fingerprint-matching receipts.
+	// approved, live-eligible, unexpired, non-quarantined, fingerprint-matching receipts.
+	// Rollback never resurrects revoked users/devices, never elevates
+	// PrivilegedApproved false -> true, and never reverts shared devices to personal-device.
+	liveNodes := make(map[string]approvalNode, len(nodes))
+	for _, n := range nodes {
+		liveNodes[n.ID] = n
+	}
 	approvedSet := make(map[string]bool, len(w.state.Plan.Devices))
 	for _, id := range w.state.Plan.Devices {
 		approvedSet[id] = true
@@ -354,6 +381,31 @@ func (w *workflow) planRollbackToCheckpoint(cp policyCheckpoint, nodes []approva
 			skippedDevices = append(skippedDevices, rollbackSkippedDevice{DeviceID: id, Reason: "approval expired"})
 			continue
 		}
+		n, hasNode := liveNodes[id]
+		if !hasNode {
+			if hasCP {
+				skippedDevices = append(skippedDevices, rollbackSkippedDevice{DeviceID: id, Reason: "device not present in live inventory"})
+			}
+			continue
+		}
+		if ok, reason := w.eligible(n); !ok {
+			if hasCP {
+				skippedDevices = append(skippedDevices, rollbackSkippedDevice{DeviceID: id, Reason: "device is not currently eligible: " + reason})
+			}
+			continue
+		}
+		if nodeFingerprint(n) != liveRec.Fingerprint {
+			if hasCP {
+				skippedDevices = append(skippedDevices, rollbackSkippedDevice{DeviceID: id, Reason: "live device key fingerprint does not match receipt"})
+			}
+			continue
+		}
+		if !liveRec.Workload && !liveRec.excludesUserGrants() && w.hasRevokedRequestLocked(googleSubject(liveRec.ProviderID)) {
+			if hasCP {
+				skippedDevices = append(skippedDevices, rollbackSkippedDevice{DeviceID: id, Reason: "device owner company access is revoked"})
+			}
+			continue
+		}
 		if !hasCP {
 			// Device was approved after the checkpoint: never revoke/delete it
 			// implicitly, but clear privileged opt-in if it didn't exist then.
@@ -372,10 +424,18 @@ func (w *workflow) planRollbackToCheckpoint(cp policyCheckpoint, nodes []approva
 			skippedDevices = append(skippedDevices, rollbackSkippedDevice{DeviceID: id, Reason: "machine key fingerprint changed"})
 			continue
 		}
-		// Never promote a shared-transferred device back to personal/privileged.
-		if liveRec.TransferApproval != "" && ((cpRec.Taxonomy != nil && cpRec.Taxonomy.AssetType == "personal-device") || cpRec.PrivilegedApproved) {
-			skippedDevices = append(skippedDevices, rollbackSkippedDevice{DeviceID: id, Reason: "transferred shared device cannot revert to personal or privileged"})
+		// Never promote any currently shared device back to personal-device.
+		if liveRec.excludesUserGrants() && cpRec.Taxonomy != nil && cpRec.Taxonomy.AssetType == "personal-device" {
+			skippedDevices = append(skippedDevices, rollbackSkippedDevice{DeviceID: id, Reason: "shared device cannot revert to personal-device via rollback"})
 			continue
+		}
+
+		// Never elevate PrivilegedApproved from false -> true via rollback;
+		// only allow true -> false.
+		wantPriv := cpRec.PrivilegedApproved
+		if !liveRec.PrivilegedApproved && cpRec.PrivilegedApproved {
+			wantPriv = false
+			skippedDevices = append(skippedDevices, rollbackSkippedDevice{DeviceID: id, Reason: "privileged authorization cannot be re-granted via rollback; re-grant separately"})
 		}
 
 		var wantTax *deviceTaxonomy
@@ -395,7 +455,7 @@ func (w *workflow) planRollbackToCheckpoint(cp policyCheckpoint, nodes []approva
 		}
 
 		taxChanged := !taxonomyCoreEqual(liveRec.Taxonomy, wantTax)
-		privChanged := liveRec.PrivilegedApproved != cpRec.PrivilegedApproved
+		privChanged := liveRec.PrivilegedApproved != wantPriv
 		if !taxChanged && !privChanged {
 			continue
 		}
@@ -404,7 +464,7 @@ func (w *workflow) planRollbackToCheckpoint(cp policyCheckpoint, nodes []approva
 			tc.Taxonomy = wantTax
 		}
 		if privChanged {
-			v := cpRec.PrivilegedApproved
+			v := wantPriv
 			tc.PrivilegedApproved = &v
 		}
 		updated, applyErr := applyTaxonomyChangeToReceipt(liveRec, tc, who, nowRFC)
@@ -414,9 +474,12 @@ func (w *workflow) planRollbackToCheckpoint(cp policyCheckpoint, nodes []approva
 		}
 		taxChanges = append(taxChanges, tc)
 		nextReceipts[id] = updated
-		if !liveRec.PrivilegedApproved && updated.PrivilegedApproved {
-			privImpact = true
-		}
+	}
+
+	sim := w.cloneWithReceipts(nextReceipts)
+	sim.canonicalizeDynamicRulePrivilege(&nextDynamic)
+	if err = nextDynamic.validateStructure(); err != nil {
+		return dynamicPolicy{}, nil, accessPlan{}, nil, nil, 0, false, err
 	}
 
 	currentDyn := normalizeDynamicPolicy(w.activeDynamicPolicy())
@@ -425,8 +488,6 @@ func (w *workflow) planRollbackToCheckpoint(cp policyCheckpoint, nodes []approva
 	}
 
 	nextPlan = copyPlan(w.state.Plan)
-	sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
-	sim.state.Receipts = nextReceipts
 	if len(w.state.UserAccess) > 0 && len(taxChanges) > 0 {
 		nextPlan = compileUserServices(nextPlan, w.state.UserAccess, nodes, sim)
 	}
@@ -437,11 +498,71 @@ func (w *workflow) planRollbackToCheckpoint(cp policyCheckpoint, nodes []approva
 		afterEff = withoutDevice(afterEff, qid)
 	}
 	afterDyn := sim.compileDynamicPolicy(afterEff, nextReceipts, nextDynamic)
-	if privilegedEdgesExpanded(beforeDyn.PrivilegedEdges, afterDyn.PrivilegedEdges) || sshStatusesExpanded(beforeDyn.SSHStatuses, afterDyn.SSHStatuses) {
+	if privilegedEdgesExpanded(beforeDyn.PrivilegedEdges, afterDyn.PrivilegedEdges) ||
+		sshStatusesExpanded(beforeDyn.SSHStatuses, afterDyn.SSHStatuses) ||
+		dynamicPolicyAddsOrChangesPrivilegedRule(currentDyn, nextDynamic) {
 		privImpact = true
 	}
 
 	return nextDynamic, taxChanges, nextPlan, nextReceipts, skippedDevices, skippedUsers, privImpact, nil
+}
+
+func dynamicPolicyAddsOrChangesPrivilegedRule(before, after dynamicPolicy) bool {
+	beforeRules := make(map[string]dynamicAccessRule, len(before.Rules))
+	for _, r := range before.Rules {
+		beforeRules[r.ID] = r
+	}
+	beforeIG := make(map[string]identityGroup, len(before.IdentityGroups))
+	for _, g := range before.IdentityGroups {
+		beforeIG[g.Name] = g
+	}
+	afterIG := make(map[string]identityGroup, len(after.IdentityGroups))
+	for _, g := range after.IdentityGroups {
+		afterIG[g.Name] = g
+	}
+	beforeDG := make(map[string]dynamicGroup, len(before.DynamicGroups))
+	for _, g := range before.DynamicGroups {
+		beforeDG[g.Name] = g
+	}
+	afterDG := make(map[string]dynamicGroup, len(after.DynamicGroups))
+	for _, g := range after.DynamicGroups {
+		afterDG[g.Name] = g
+	}
+	beforePP := make(map[string]portProfile, len(before.PortProfiles))
+	for _, p := range before.PortProfiles {
+		beforePP[p.Name] = p
+	}
+	afterPP := make(map[string]portProfile, len(after.PortProfiles))
+	for _, p := range after.PortProfiles {
+		afterPP[p.Name] = p
+	}
+	selectorChanged := func(sel dynamicSelector) bool {
+		switch sel.Kind {
+		case "identity_group":
+			return digest(beforeIG[sel.Name]) != digest(afterIG[sel.Name])
+		case "dynamic_group":
+			return digest(beforeDG[sel.Name]) != digest(afterDG[sel.Name])
+		}
+		return false
+	}
+	for _, r := range after.Rules {
+		if !r.Enabled || (!r.Privileged && r.Kind != "ssh") {
+			continue
+		}
+		prev, ok := beforeRules[r.ID]
+		if !ok || !prev.Enabled || digest(prev) != digest(r) {
+			return true
+		}
+		if selectorChanged(r.Source) || selectorChanged(r.Destination) {
+			return true
+		}
+		for _, pp := range r.PortProfiles {
+			if digest(beforePP[pp]) != digest(afterPP[pp]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *app) proposeRollback(ctx context.Context, targetRevision uint64, revision uint64, inventory, comment, who string) (rollbackProposalResult, error) {
@@ -508,8 +629,10 @@ func (a *app) proposeRollback(ctx context.Context, targetRevision uint64, revisi
 	if err != nil {
 		return rollbackProposalResult{}, err
 	}
-	sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
-	sim.state.Receipts = nextReceipts
+	if err = validateTaxonomyChangesWithMode(taxChanges, false, true); err != nil {
+		return rollbackProposalResult{}, err
+	}
+	sim := w.cloneWithReceipts(nextReceipts)
 	if len(w.state.Quarantined) > 0 {
 		if err = canonicalizePlan(&nextPlan); err != nil {
 			return rollbackProposalResult{}, err
@@ -560,21 +683,23 @@ func (a *app) proposeRollback(ctx context.Context, targetRevision uint64, revisi
 	id := randomToken()
 	polCopy := cloneDynamicPolicy(nextDyn)
 	candidate.Proposals = append(candidate.Proposals, accessProposal{
-		ID:                   id,
-		Revision:             candidate.Revision,
-		Inventory:            inventory,
-		Plan:                 nextPlan,
-		DynamicPolicy:        &polCopy,
-		TaxonomyChanges:      taxChanges,
-		RollbackFromRevision: targetRevision,
-		PrivilegedImpact:     privImpact,
-		Comment:              comment,
-		Status:               "pending",
-		CreatedAt:            nowRFC,
-		Actor:                who,
+		ID:                     id,
+		Revision:               candidate.Revision,
+		Inventory:              inventory,
+		Plan:                   nextPlan,
+		DynamicPolicy:          &polCopy,
+		TaxonomyChanges:        taxChanges,
+		RollbackFromRevision:   targetRevision,
+		RollbackSkippedDevices: skippedDevices,
+		RollbackSkippedUsers:   skippedUsers,
+		PrivilegedImpact:       privImpact,
+		Comment:                comment,
+		Status:                 "pending",
+		CreatedAt:              nowRFC,
+		Actor:                  who,
 	})
 	recordWorkflowAudit(&candidate, who, fmt.Sprintf("rollback proposed (to revision %d)", targetRevision), id)
-	if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
+	if err = pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); err != nil {
 		return rollbackProposalResult{}, errors.New("rollback proposal exceeds approval ledger capacity")
 	}
 	if err = w.store.write(candidate); err != nil {

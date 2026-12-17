@@ -85,12 +85,14 @@ type accessProposal struct {
 	InventoryPolicy   *inventoryPolicy       `json:"inventory_policy,omitempty"`
 	SSHAccess         *[]sshAccessPin        `json:"ssh_access,omitempty"`
 	SSHIdentityAccess *[]sshIdentityAccess   `json:"ssh_identity_access,omitempty"`
-	TaxonomyChanges      []taxonomyChange       `json:"taxonomy_changes,omitempty"`
-	PrivilegedOnly       bool                   `json:"privileged_only,omitempty"`
-	PrivilegedImpact     bool                   `json:"privileged_impact,omitempty"`
-	DynamicPolicy        *dynamicPolicy         `json:"dynamic_policy,omitempty"`
-	RollbackFromRevision uint64                 `json:"rollback_from_revision,omitempty"`
-	ID                   string                 `json:"id"`
+	TaxonomyChanges        []taxonomyChange        `json:"taxonomy_changes,omitempty"`
+	PrivilegedOnly         bool                    `json:"privileged_only,omitempty"`
+	PrivilegedImpact       bool                    `json:"privileged_impact,omitempty"`
+	DynamicPolicy          *dynamicPolicy          `json:"dynamic_policy,omitempty"`
+	RollbackFromRevision   uint64                  `json:"rollback_from_revision,omitempty"`
+	RollbackSkippedDevices []rollbackSkippedDevice `json:"rollback_skipped_devices,omitempty"`
+	RollbackSkippedUsers   int                     `json:"rollback_skipped_users,omitempty"`
+	ID                     string                  `json:"id"`
 	Revision          uint64                 `json:"revision"`
 	Inventory         string                 `json:"inventory"`
 	Plan              accessPlan             `json:"plan"`
@@ -492,7 +494,41 @@ func loadWorkflow(path string) (*workflow, error) {
 		w.state.DenialVerified = false
 		w.state.Pending = ""
 	}
+	if w.state.Revision > 0 && w.checkpointPath() != "" {
+		if _, statErr := os.Lstat(w.checkpointPath()); os.IsNotExist(statErr) {
+			w.recordCheckpoint(w.state, "system:startup", "baseline checkpoint", "", "Baseline checkpoint captured on startup")
+		}
+	}
 	return w, nil
+}
+
+// pruneProposalsForLedgerBudget evicts oldest non-pending historical proposals
+// when approaching the 2 MiB privateState ceiling so approval/rejection/new
+// proposals cannot deadlock on accumulated completed proposal payloads.
+func pruneProposalsForLedgerBudget(state *workflowState, limit int) error {
+	for {
+		encoded, err := json.MarshalIndent(state, "", "  ")
+		if err != nil {
+			return err
+		}
+		if len(encoded)+1 <= limit {
+			return nil
+		}
+		dropIdx := -1
+		for i, p := range state.Proposals {
+			if p.Status != "pending" {
+				dropIdx = i
+				break
+			}
+		}
+		if dropIdx < 0 {
+			return errors.New("approval ledger exceeds capacity")
+		}
+		pruned := make([]accessProposal, 0, len(state.Proposals)-1)
+		pruned = append(pruned, state.Proposals[:dropIdx]...)
+		pruned = append(pruned, state.Proposals[dropIdx+1:]...)
+		state.Proposals = pruned
+	}
 }
 
 func validateStoredEffectivePlan(w *workflow) error {
@@ -1159,6 +1195,21 @@ type prefetchedPolicy struct {
 	err error
 }
 
+func (w *workflow) cloneWithReceipts(receipts map[string]deviceReceipt) *workflow {
+	sim := &workflow{
+		guardHeartbeat:    w.guardHeartbeat,
+		inventoryAccess:   w.inventoryAccess,
+		sshAccess:         w.sshAccess,
+		sshIdentityAccess: w.sshIdentityAccess,
+		store:             w.store,
+		domains:           w.domains,
+		workloads:         w.workloads,
+		state:             w.state,
+	}
+	sim.state.Receipts = receipts
+	return sim
+}
+
 func (a *app) workflowSnapshot(ctx context.Context) (*workflowView, error) {
 	nodes, err := a.approvalInventory(ctx)
 	if err != nil {
@@ -1322,9 +1373,7 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			if len(p.TaxonomyChanges) > 0 {
 				v.ProposalTaxonomy[p.ID] = w.taxonomyProposalDiffs(p.TaxonomyChanges)
 				if _, nextReceipts, simErr := w.simulateTaxonomyChanges(p.TaxonomyChanges, p.Plan, nodes, "", ""); simErr == nil {
-					sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess, inventoryAccess: w.inventoryAccess, guardHeartbeat: w.guardHeartbeat}
-					sim.state.Receipts = nextReceipts
-					sshProjW = sim
+					sshProjW = w.cloneWithReceipts(nextReceipts)
 					evalReceipts = nextReceipts
 				}
 			}
@@ -1337,7 +1386,7 @@ func (a *app) workflowSnapshotFromNodes(ctx context.Context, nodes []approvalNod
 			for qid := range w.state.Quarantined {
 				afterEff = withoutDevice(afterEff, qid)
 			}
-			afterDyn := sshProjW.compileDynamicPolicy(afterEff, evalReceipts, afterDynPol)
+			afterDyn := sshProjW.compileDynamicPolicyWithServices(afterEff, evalReceipts, afterDynPol, pServices)
 			v.ProposalSSH[p.ID] = mergeSSHStatuses(sshProjW.sshAccessProjectedWithServices(p.Plan, nodes, p.SSHAccess, p.SSHIdentityAccess, pServices), afterDyn.SSHStatuses)
 			added, removed := diffAllEdges(w.state.Plan, activeDyn.Edges, p.Plan, afterDyn.Edges)
 			v.ProposalEdges[p.ID] = planEdgeDiff{Added: added, Removed: removed}
@@ -1613,7 +1662,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		if len(candidate.Audit) > 512 {
 			candidate.Audit = candidate.Audit[len(candidate.Audit)-512:]
 		}
-		if encoded, err := json.MarshalIndent(candidate, "", "  "); err != nil || len(encoded) > maxResponse-4096 {
+		if err := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); err != nil {
 			w.mu.Unlock()
 			return errors.New("inventory policy exceeds approval ledger capacity")
 		}
@@ -1638,9 +1687,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			w.mu.RUnlock()
 			return taxErr
 		}
-		sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
-		sim.state.Receipts = nextTaxonomyReceipts
-		evalW = sim
+		evalW = w.cloneWithReceipts(nextTaxonomyReceipts)
 	}
 	if p.DynamicPolicy != nil {
 		if p.RollbackFromRevision > 0 {
@@ -1722,6 +1769,12 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			}
 		}
 	}
+	if p.DynamicPolicy != nil {
+		if err := w.validateDynamicPolicyVerifiedUsers(*p.DynamicPolicy); err != nil {
+			w.mu.Unlock()
+			return err
+		}
+	}
 	staged, err := cloneWorkflowState(w.state)
 	if err != nil {
 		w.mu.Unlock()
@@ -1764,6 +1817,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 	}
 	staged.Pending = p.ID
 	recordWorkflowAudit(&staged, who, "application started", p.ID)
+	_ = pruneProposalsForLedgerBudget(&staged, maxResponse)
 	if err = w.store.write(staged); err != nil {
 		w.mu.Unlock()
 		return err
@@ -1854,14 +1908,13 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		w.mu.RLock()
 		compileW := w
 		if len(p.TaxonomyChanges) > 0 {
-			sim := &workflow{state: w.state, domains: w.domains, workloads: w.workloads, sshAccess: w.sshAccess, sshIdentityAccess: w.sshIdentityAccess}
-			sim.state.Receipts = maps.Clone(w.state.Receipts)
+			nextRecs := maps.Clone(w.state.Receipts)
 			for _, tc := range p.TaxonomyChanges {
 				if updated, ok := nextTaxonomyReceipts[tc.DeviceID]; ok {
-					sim.state.Receipts[tc.DeviceID] = updated
+					nextRecs[tc.DeviceID] = updated
 				}
 			}
-			compileW = sim
+			compileW = w.cloneWithReceipts(nextRecs)
 		}
 		if len(toTag) > 0 {
 			err = validatePlan(&effectivePlan, nodes, compileW)
@@ -1881,7 +1934,16 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		return a.blockWorkflowWithDetail("Policy application failed; review reconciliation and re-enrollment requirements", err.Error())
 	}
 	w.mu.Lock()
+	prevPlanDevices := slices.Clone(w.state.Plan.Devices)
 	w.state.Plan = p.Plan
+	for _, prevID := range prevPlanDevices {
+		if !slices.Contains(p.Plan.Devices, prevID) {
+			if rec, ok := w.state.Receipts[prevID]; ok && rec.PrivilegedApproved {
+				rec.PrivilegedApproved = false
+				w.state.Receipts[prevID] = rec
+			}
+		}
+	}
 	if len(w.state.CompanyRevokedExcluded) > 0 {
 		for _, id := range p.Plan.Devices {
 			delete(w.state.CompanyRevokedExcluded, id)
@@ -1976,6 +2038,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 		}
 	}
 	w.record(who, auditAction, p.ID)
+	_ = pruneProposalsForLedgerBudget(&w.state, maxResponse)
 	err = w.store.write(w.state)
 	if err == nil {
 		w.recordCheckpoint(w.state, who, auditAction, p.ID, p.Comment)
@@ -2250,13 +2313,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			audit = audit[len(audit)-512:]
 		}
 		candidate.Audit = audit
-		encoded, marshalErr := json.MarshalIndent(candidate, "", "  ")
-		if marshalErr != nil {
-			err = marshalErr
-			w.mu.Unlock()
-			break
-		}
-		if len(encoded) > maxResponse-4096 {
+		if budgetErr := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); budgetErr != nil {
 			err = errors.New("workflow ledger capacity exceeded")
 			w.mu.Unlock()
 			break
@@ -2393,7 +2450,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		candidate := w.state
 		candidate.Proposals = proposals
 		candidate.Audit = audit
-		if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
+		if budgetErr := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); budgetErr != nil {
 			err = errors.New("workflow ledger capacity exceeded")
 			w.mu.Unlock()
 			break
@@ -2503,7 +2560,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		if len(candidate.Audit) > 512 {
 			candidate.Audit = candidate.Audit[len(candidate.Audit)-512:]
 		}
-		if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
+		if budgetErr := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); budgetErr != nil {
 			err = errors.New("inventory policy proposal exceeds approval ledger capacity")
 			w.mu.Unlock()
 			break
@@ -2553,6 +2610,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		if !found {
 			err = errors.New("pending proposal not found")
 		} else {
+			_ = pruneProposalsForLedgerBudget(&w.state, maxResponse)
 			err = w.store.write(w.state)
 		}
 		w.mu.Unlock()

@@ -318,6 +318,7 @@ func (a *app) admitCompanyDevicesWithQuarantine(ctx context.Context, nodes []app
 			}
 			expiry := humanDeadline(n.Expiry)
 			tag := "tag:tailgate-" + digest(randomToken())[:32]
+			nowRFC := time.Now().UTC().Format(time.RFC3339)
 			w.state.Receipts[n.ID] = deviceReceipt{
 				ID:          n.ID,
 				Fingerprint: nodeFingerprint(n),
@@ -325,7 +326,15 @@ func (a *app) admitCompanyDevicesWithQuarantine(ctx context.Context, nodes []app
 				Original:    n.UserIdentity.user,
 				ProviderID:  n.UserIdentity.ProviderID,
 				Expiry:      expiry,
-				ApprovedAt:  time.Now().UTC().Format(time.RFC3339),
+				ApprovedAt:  nowRFC,
+				Taxonomy: &deviceTaxonomy{
+					AssetType:  "personal-device",
+					AssetRole:  "unknown",
+					Hosting:    "unknown",
+					Country:    "unknown",
+					VerifiedAt: nowRFC,
+					VerifiedBy: "system:company-approval",
+				},
 			}
 		}
 		r := w.state.Receipts[n.ID]
@@ -352,12 +361,14 @@ func (a *app) admitCompanyDevicesWithQuarantine(ctx context.Context, nodes []app
 	}
 	w.state.Revision++
 	w.record("system:company-approval", "company devices admitted", "")
+	_ = pruneProposalsForLedgerBudget(&w.state, maxResponse)
 	if err := w.store.write(w.state); err != nil {
 		_ = json.Unmarshal(previous, &w.state)
 		w.mu.Unlock()
 		a.setDegraded("Approval state persistence failed: " + err.Error())
 		return err
 	}
+	w.recordCheckpoint(w.state, "system:company-approval", "company devices admitted", "", "Automatic company device admission")
 	var stage string
 	var stageErr error
 	if len(toTag) > 0 {

@@ -2882,7 +2882,7 @@ td.select-col {
 .asset-badge.taxonomy-drift {
   background: #fdf3dc;
   color: #7a4b00;
-  border-color: #ebd09b;
+  border: 1px solid #ebd09b;
 }
 .taxonomy-diff-box {
   background: #f5f7f3;

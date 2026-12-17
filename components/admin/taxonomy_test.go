@@ -55,7 +55,7 @@ func TestTaxonomyValidationAndReceiptInvariants(t *testing.T) {
 					Hosting:     "mobile",
 					Country:     "unknown",
 					Environment: "prod",
-					Projects:    []string{"mashreq", "rakuten"},
+					Projects:    []string{"alpha", "beta"},
 				}
 				r.PrivilegedApproved = true
 				return r
@@ -86,7 +86,7 @@ func TestTaxonomyValidationAndReceiptInvariants(t *testing.T) {
 					Hosting:     "hetzner",
 					Country:     "germany",
 					Environment: "uat",
-					Projects:    []string{"mashreq"},
+					Projects:    []string{"alpha"},
 				}
 				return r
 			}(),
@@ -263,7 +263,7 @@ func TestTaxonomyAndPrivilegedProposalsEnforceSeparationAndEdgeDiffs(t *testing.
 				Hosting:     "mobile",
 				Country:     "unknown",
 				Environment: "prod",
-				Projects:    []string{"rakuten", "mashreq", "rakuten"},
+				Projects:    []string{"beta", "alpha", "beta"},
 			},
 		}},
 		"comment": "Classify Alice laptop",
@@ -273,7 +273,7 @@ func TestTaxonomyAndPrivilegedProposalsEnforceSeparationAndEdgeDiffs(t *testing.
 	}
 	var taxResp taxonomyProposalResult
 	_ = json.Unmarshal(r.Body.Bytes(), &taxResp)
-	if len(taxResp.TaxonomyDiffs) != 1 || taxResp.TaxonomyDiffs[0].After == nil || !slices.Equal(taxResp.TaxonomyDiffs[0].After.Projects, []string{"mashreq", "rakuten"}) {
+	if len(taxResp.TaxonomyDiffs) != 1 || taxResp.TaxonomyDiffs[0].After == nil || !slices.Equal(taxResp.TaxonomyDiffs[0].After.Projects, []string{"alpha", "beta"}) {
 		t.Fatalf("unexpected taxonomy diff: %+v", taxResp.TaxonomyDiffs)
 	}
 	if ar := f.request("approve", map[string]string{"id": taxResp.ProposalID}); ar.Code != 200 {
@@ -334,7 +334,7 @@ func TestTaxonomyAndPrivilegedProposalsEnforceSeparationAndEdgeDiffs(t *testing.
 				Hosting:     "on-prem",
 				Country:     "japan",
 				Environment: "uat",
-				Projects:    []string{"rakuten"},
+				Projects:    []string{"beta"},
 			},
 		}},
 		"comment": "Reclassify device 1 as Japan kiosk",
@@ -463,7 +463,7 @@ func TestLedgerTaxonomyOverridesFileAndFlagsDrift(t *testing.T) {
 				Hosting:     "mobile",
 				Country:     "germany",
 				Environment: "uat",
-				Projects:    []string{"mashreq"},
+				Projects:    []string{"alpha"},
 			},
 		}},
 	})
@@ -483,7 +483,7 @@ func TestLedgerTaxonomyOverridesFileAndFlagsDrift(t *testing.T) {
 	snap = snapshot{}
 	_ = json.Unmarshal(rec.Body.Bytes(), &snap)
 	got := snap.Nodes[0]
-	if got.TaxonomySource != "ledger" || !got.TaxonomyDrift || got.Country != "germany" || got.Environment != "uat" || !slices.Equal(got.Projects, []string{"mashreq"}) {
+	if got.TaxonomySource != "ledger" || !got.TaxonomyDrift || got.Country != "germany" || got.Environment != "uat" || !slices.Equal(got.Projects, []string{"alpha"}) {
 		t.Fatalf("expected ledger taxonomy with drift flag, got %+v", got)
 	}
 }
@@ -518,7 +518,7 @@ func TestOperatorTaxonomyBulkSeedPreviewAndApply(t *testing.T) {
 					Hosting:     "hetzner",
 					Country:     "germany",
 					Environment: "uat",
-					Projects:    []string{"mashreq"},
+					Projects:    []string{"alpha"},
 				},
 			},
 		},
@@ -552,7 +552,7 @@ func TestOperatorTaxonomyBulkSeedPreviewAndApply(t *testing.T) {
 		t.Fatalf("expected approved status, got %+v", applied)
 	}
 	got2 := f.a.workflow.state.Receipts["2"]
-	if got2.Taxonomy == nil || got2.Taxonomy.AssetType != "server" || got2.Taxonomy.Environment != "uat" || !slices.Equal(got2.Taxonomy.Projects, []string{"mashreq"}) || !got2.excludesUserGrants() {
+	if got2.Taxonomy == nil || got2.Taxonomy.AssetType != "server" || got2.Taxonomy.Environment != "uat" || !slices.Equal(got2.Taxonomy.Projects, []string{"alpha"}) || !got2.excludesUserGrants() {
 		t.Fatalf("unexpected seeded server receipt: %+v", got2)
 	}
 

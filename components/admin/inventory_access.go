@@ -640,7 +640,7 @@ func (w *workflow) guardStatus(now time.Time) (bool, time.Time, *inventoryError)
 		return false, time.Time{}, &inventoryError{Category: "guard_unready", Message: "Inventory guard heartbeat permissions are invalid"}
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 4096))
-	if err != nil || strings.TrimSpace(string(raw)) != w.store.path {
+	if err != nil || w.store == nil || strings.TrimSpace(string(raw)) != w.store.path {
 		return false, info.ModTime(), &inventoryError{Category: "guard_unready", Message: "Inventory guard heartbeat does not match this approval ledger"}
 	}
 	age := now.Sub(info.ModTime())
@@ -687,7 +687,8 @@ func (w *workflow) inventoryAudience(policy parsedLivePolicy) ([]inventoryAudien
 		return nil, w.state.Pending == "inventory-access" || w.state.Pending == "inventory-withdrawal"
 	}
 	effective := w.effectiveBaselinePlan()
-	base := len(effective.Grants) + len(effective.DeviceGrants) + len(effective.Transport)
+	dynCount := len(w.compileDynamicPolicy(effective, w.state.Receipts, w.activeDynamicPolicy()).Grants)
+	base := len(effective.Grants) + len(effective.DeviceGrants) + len(effective.Transport) + dynCount
 	if !policy.ok || policy.hash != w.state.PolicyHash || base > len(policy.live.Grants) {
 		return nil, true
 	}
@@ -751,6 +752,22 @@ func (a *app) withdrawFromLedger(ctx context.Context, path string) error {
 	a.workflow = w
 	return a.withdrawInventory(ctx)
 }
+func (w *workflow) compileBaselineGrantsPolicy(effective accessPlan) (compiledPolicy, error) {
+	raw, err := compileAccess(effective, w.state.Receipts)
+	if err != nil {
+		return compiledPolicy{}, err
+	}
+	var baseline compiledPolicy
+	if err := json.Unmarshal([]byte(raw), &baseline); err != nil {
+		return compiledPolicy{}, err
+	}
+	dynGrants := w.compileDynamicPolicy(effective, w.state.Receipts, w.activeDynamicPolicy()).Grants
+	if len(dynGrants) > 0 {
+		baseline.Grants = append(baseline.Grants, dynGrants...)
+	}
+	return baseline, nil
+}
+
 func (a *app) withdrawInventory(ctx context.Context) error {
 	w := a.workflow
 	store := w.store
@@ -771,9 +788,9 @@ func (a *app) withdrawInventory(ctx context.Context) error {
 	if err != nil || hash != w.state.PolicyHash {
 		return a.blockWorkflow("Policy drift during independent withdrawal")
 	}
-	var live, baseline compiledPolicy
-	base, err := compileAccess(w.effectiveBaselinePlan(), w.state.Receipts)
-	if err != nil || json.Unmarshal([]byte(base), &baseline) != nil || json.Unmarshal([]byte(raw), &live) != nil ||
+	var live compiledPolicy
+	baseline, err := w.compileBaselineGrantsPolicy(w.effectiveBaselinePlan())
+	if err != nil || json.Unmarshal([]byte(raw), &live) != nil ||
 		len(live.Grants) < len(baseline.Grants) || digest(live.Grants[:len(baseline.Grants)]) != digest(baseline.Grants) {
 		return a.blockWorkflow("Unverified baseline during independent withdrawal")
 	}
@@ -820,9 +837,9 @@ func (a *app) checkInstalledBaseline(ctx context.Context) error {
 		return err
 	}
 	hash, err := canonicalPolicy(raw)
-	var live, baseline compiledPolicy
-	expected, compileErr := compileAccess(w.effectiveBaselinePlan(), w.state.Receipts)
-	if err != nil || hash != w.state.PolicyHash || compileErr != nil || json.Unmarshal([]byte(expected), &baseline) != nil || json.Unmarshal([]byte(raw), &live) != nil || digest(baseline.Grants) != digest(live.Grants) {
+	var live compiledPolicy
+	baseline, compileErr := w.compileBaselineGrantsPolicy(w.effectiveBaselinePlan())
+	if err != nil || hash != w.state.PolicyHash || compileErr != nil || json.Unmarshal([]byte(raw), &live) != nil || digest(baseline.Grants) != digest(live.Grants) {
 		return errors.New("installed policy contains unverified permissions")
 	}
 	return nil

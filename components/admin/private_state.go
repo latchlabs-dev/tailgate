@@ -76,7 +76,7 @@ func (s *privateState) read(output any) (bool, error) {
 }
 func (s *privateState) write(input any) error {
 	b, err := json.MarshalIndent(input, "", "  ")
-	if err != nil || len(b) > maxResponse {
+	if err != nil || len(b)+1 > maxResponse {
 		return errors.New("private state exceeds its limit")
 	}
 	f, err := os.CreateTemp(filepath.Dir(s.path), ".tailgate-state-")

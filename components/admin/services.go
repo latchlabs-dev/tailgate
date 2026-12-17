@@ -295,8 +295,8 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 	if err = validateServices(services); err != nil {
 		return err
 	}
-	if found && prevService.Privileged != service.Privileged && service.Port == "tcp:22" && w.hasSSHIdentityForDestination(service.Destination) {
-		return errors.New("use service update to change privileged status on a tcp:22 service with SSH identity rules")
+	if found && prevService.Privileged != service.Privileged && ((service.Port == "tcp:22" && w.hasSSHIdentityForDestination(service.Destination)) || w.hasDynamicRuleOverlappingService(service.Destination, service.Port)) {
+		return errors.New("use service update to change privileged status on a service with active SSH identity or dynamic rules")
 	}
 	if service.Privileged {
 		for _, entry := range w.state.UserAccess {
@@ -309,6 +309,9 @@ func (a *app) saveService(ctx context.Context, service serviceDefinition, revisi
 		}
 		if service.Port == "tcp:22" && w.hasSSHIdentityForDestination(service.Destination) {
 			return errors.New("remove SSH identity rules before marking a tcp:22 service privileged")
+		}
+		if w.hasDynamicRuleOverlappingService(service.Destination, service.Port) {
+			return errors.New("use service update to mark a service privileged while overlapping dynamic rules are active")
 		}
 	}
 	candidate, err := cloneWorkflowState(w.state)
@@ -414,8 +417,9 @@ func (a *app) updateService(ctx context.Context, origDst, origPort string, servi
 	}
 	privilegedChanged := origService.Privileged != service.Privileged
 	privilegedAffectsSSH := privilegedChanged && (origPort == "tcp:22" || service.Port == "tcp:22") && (w.hasSSHIdentityForDestination(origDst) || w.hasSSHIdentityForDestination(service.Destination))
+	privilegedAffectsDynamic := privilegedChanged && (w.hasDynamicRuleOverlappingService(origDst, origPort) || w.hasDynamicRuleOverlappingService(service.Destination, service.Port))
 	hasActiveGrants := hasUserRecipients || planHasServiceGrant(w.state.Plan, origDst, origPort)
-	needsPolicyProposal := (oldKey != newKey && hasActiveGrants) || (privilegedChanged && (hasUserRecipients || hasTeamGrants)) || privilegedAffectsSSH
+	needsPolicyProposal := (oldKey != newKey && hasActiveGrants) || (privilegedChanged && (hasUserRecipients || hasTeamGrants)) || privilegedAffectsSSH || privilegedAffectsDynamic
 	if !needsPolicyProposal {
 		checked := w.effectiveBaselinePlan()
 		if err = validatePlan(&checked, nodes, w); err != nil {
@@ -546,7 +550,7 @@ func (a *app) deleteService(ctx context.Context, dst, port string, revision uint
 			break
 		}
 	}
-	hasActiveGrants := planHasServiceGrant(w.state.Plan, dst, port) || (dstApproved && hasUserRecipients)
+	hasActiveGrants := planHasServiceGrant(w.state.Plan, dst, port) || (dstApproved && hasUserRecipients) || (target.Privileged && w.hasDynamicRuleOverlappingService(dst, port))
 	if !hasActiveGrants {
 		candidate, err := cloneWorkflowState(w.state)
 		if err != nil {
@@ -635,7 +639,7 @@ func (a *app) appendServiceProposalLocked(plan accessPlan, userAccess []userServ
 		Actor:            who,
 	})
 	recordWorkflowAudit(&candidate, who, "proposed", id)
-	if encoded, err := json.MarshalIndent(candidate, "", "  "); err != nil || len(encoded) > maxResponse-4096 {
+	if err := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); err != nil {
 		return serviceMutationResult{}, errors.New("proposal exceeds approval ledger capacity")
 	}
 	if err := w.store.write(candidate); err != nil {
