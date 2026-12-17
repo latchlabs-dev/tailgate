@@ -384,3 +384,65 @@ func TestMachineActionSucceedsWhenDeviceAuditWriteFails(t *testing.T) {
 	}
 }
 
+func TestDeviceKeyExpiryAuditEvents(t *testing.T) {
+	u := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			_, _ = io.WriteString(w, `{"node":{"id":"9","givenName":"exit-london"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer u.Close()
+
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(dir, "device-audit.json")
+	opts := options{
+		listen:          "127.0.0.1:18100",
+		origin:          "http://127.0.0.1:18100",
+		upstream:        u.URL,
+		keyFile:         credential(t, "api", testKey),
+		loginFile:       credential(t, "login", testLogin),
+		deviceAuditFile: auditPath,
+		writes:          true,
+	}
+	a, err := newApp(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie, csrf := authorized(t, a)
+	if w := call(a, "POST", "/api/machines/9/expiry", `{"mode":"disable","confirmation":"exit-london"}`, cookie, csrf, a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("disable expiry failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := call(a, "POST", "/api/machines/9/expiry", `{"mode":"enable","confirmation":"exit-london"}`, cookie, csrf, a.o.origin, "127.0.0.1:18100"); w.Code != 200 {
+		t.Fatalf("enable expiry failed: %d %s", w.Code, w.Body.String())
+	}
+	a.deviceAudit.close()
+
+	restarted, err := newApp(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.deviceAudit.close()
+	cookie2, _ := authorized(t, restarted)
+
+	w := call(restarted, "GET", "/api/audit?category=device", "", cookie2, "", "", "127.0.0.1:18100")
+	if w.Code != 200 {
+		t.Fatalf("GET /api/audit failed: %d %s", w.Code, w.Body.String())
+	}
+	var resp auditResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Total != 2 || len(resp.Events) != 2 {
+		t.Fatalf("expected 2 device expiry events, got %d", resp.Total)
+	}
+	if resp.Events[0].Action != "device-expiry-enabled" || resp.Events[0].Details != "Enabled key expiry for exit-london (#9)" {
+		t.Fatalf("unexpected enabled event: %+v", resp.Events[0])
+	}
+	if resp.Events[1].Action != "device-expiry-disabled" || resp.Events[1].Details != "Disabled key expiry for exit-london (#9)" {
+		t.Fatalf("unexpected disabled event: %+v", resp.Events[1])
+	}
+}

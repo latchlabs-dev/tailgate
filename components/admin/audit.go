@@ -249,6 +249,10 @@ func formatDeviceDetails(e deviceAudit) string {
 		return fmt.Sprintf("%s renamed to %s (#%s)", name, e.NewName, e.DeviceID)
 	case "device-expired":
 		return fmt.Sprintf("Expired key for %s (#%s)", name, e.DeviceID)
+	case "device-expiry-disabled":
+		return fmt.Sprintf("Disabled key expiry for %s (#%s)", name, e.DeviceID)
+	case "device-expiry-enabled":
+		return fmt.Sprintf("Enabled key expiry for %s (#%s)", name, e.DeviceID)
 	case "device-deleted":
 		return fmt.Sprintf("Deleted %s (#%s)", name, e.DeviceID)
 	default:

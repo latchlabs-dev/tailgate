@@ -1153,6 +1153,7 @@ dialog.drawer {
 .member-badge-neutral { background:#edeeef; color:#3f493f; }
 .member-badge-online { background:#d8fae0; color:#005323; }
 .member-badge-pending { background:#ffecd9; color:#903f00; }
+.member-badge-expired { background:#ffecea; color:#8f2d24; border:1px solid #f2ccc8; }
 .member-status-dot { width:6px; height:6px; border-radius:50%; background:#15803d; flex-shrink:0; }
 .member-device-row { padding:16px 20px; transition:background 0.15s ease; }
 .member-device-row:hover { background:#f8f9fa; }
@@ -1165,6 +1166,7 @@ dialog.drawer {
 .member-device-ip { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:13px; color:#191c1d; }
 .member-meta-sep { color:var(--text-muted); }
 .member-expiry-soon { color:#b45309; font-weight:500; }
+.member-device-actions { display:flex; align-items:center; gap:8px; flex-shrink:0; flex-wrap:wrap; justify-content:flex-end; }
 .member-remove-btn { flex-shrink:0; background:transparent; border:1px solid transparent; border-radius:6px; padding:5px 10px; font-size:12px; font-weight:500; color:#3f493f; }
 .member-remove-btn:hover { background:#edeeef; color:#191c1d; }
 .member-remove-btn.is-active { background:#ffdad6; color:#ba1a1a; }
@@ -1216,6 +1218,8 @@ dialog.drawer {
   .member-page-head h1 { font-size:24px; }
   .member-confirm-controls { flex-direction:column; align-items:stretch; }
   .member-confirm-buttons { justify-content:flex-start; }
+  .member-device-top { flex-direction:column; gap:10px; }
+  .member-device-actions { justify-content:flex-start; }
   .onboarding-server-row { flex-direction: column; align-items: flex-start; }
   .onboarding-command-actions .primary,
   .member-panel .onboarding-command-actions .primary,
@@ -1768,6 +1772,36 @@ td.select-col {
 .drawer-details-section .definition {
   margin-top: 0;
   gap: 14px 16px;
+}
+.expiry-soon-text {
+  color: var(--badge-amber-text);
+  font-weight: 500;
+}
+.drawer-key-expiry-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+.drawer-key-expiry-section h3 {
+  font-size: 14px;
+  font-weight: 620;
+  margin: 0 0 10px;
+  color: #242622;
+}
+.drawer-key-expiry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.drawer-key-expiry-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+.drawer-key-expiry-row button {
+  flex-shrink: 0;
 }
 .route-settings {
   margin-top: 22px;
