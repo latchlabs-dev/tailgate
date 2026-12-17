@@ -310,22 +310,29 @@ The normal approval monitor checks the snapshot every 30 seconds. Administrators
 
 ### Independent inventory expiry
 
-Install the four units from inventory-guard/ in /etc/systemd/system and
+Install the three units from inventory-guard/ in /etc/systemd/system and
 guard.py as root-owned /opt/tailgate/lib/inventory-guard.py. The withdrawal unit
 uses the admin service account, the same private controller credential, the
 same workflow ledger, and HEADSCALE_URL from /etc/tailgate-admin/inventory-guard.env.
 Match these paths to the installation. Pin the exact ledger path in the guard, verification and withdrawal units. Before migrating
 the ledger, withdraw and verify the installed grants against its old path. Run systemctl daemon-reload,
-then systemctl enable --now tailgate-inventory-guard.timer. Verify a successful
-guard run before enabling inventory rules. On a shared host, publisher_uid
+then systemctl enable --now tailgate-inventory-guard.service. When upgrading from
+the legacy timer unit, disable and remove it first (`systemctl disable --now tailgate-inventory-guard.timer`,
+remove `/etc/systemd/system/tailgate-inventory-guard.timer`, then run `systemctl daemon-reload`
+and `systemctl enable --now tailgate-inventory-guard.service`). Verify a successful
+guard startup before enabling inventory rules. On a shared host, publisher_uid
 may name the dedicated local snapshot producer by numeric UID. The file must
 be regular and protected against group and other writes.
 
-The writer requires a recent guard heartbeat for its own ledger. The independent
-five-second timer checks the durably installed expiry. When due, it fences the
+The writer requires a recent guard heartbeat for its own ledger. The persistent
+guard daemon observes the ledger every 5 seconds via metadata checks (waking
+early at durably installed grant expiry or pending deadlines), skips re-reading
+unchanged ledgers, and verifies unit load state plus the idle baseline before
+refreshing its heartbeat every 15 seconds. When due, it fences the
 console, takes the exclusive policy lock, withdraws the derived grants, verifies
 policy readback, and restarts a previously running console. Read-only startup
-also withdraws outstanding grants. Check and alert on failed timer jobs.
+also withdraws outstanding grants. Check and alert on failed guard service runs
+or restarts.
 Withdrawal requires a reachable Headscale controller and propagation to peers.
 The ledger retains the most recent accepted source timestamp and digest even
 when a newer snapshot makes no policy changes.
