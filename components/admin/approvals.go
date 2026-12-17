@@ -1140,6 +1140,7 @@ func (a *app) applyProposal(ctx context.Context, id, who string) error {
 			w.mu.Unlock()
 			return errors.New("proposal revision is stale")
 		}
+		snapPtr, snapErr = w.checkSnapshotFreshness(snapPtr, snapErr)
 		if err := w.validateInventoryPolicyContext(p.InventoryPolicy, snapPtr, snapErr); err != nil {
 			w.mu.Unlock()
 			return err
@@ -1595,21 +1596,25 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			w.mu.Unlock()
 			break
 		}
+		snapPtr, snapErr = w.checkSnapshotFreshness(snapPtr, snapErr)
 		if err = w.validateInventoryPolicyContext(in.InventoryPolicy, snapPtr, snapErr); err != nil {
 			w.mu.Unlock()
 			break
 		}
 		normalized := normalizeInventoryPolicy(*in.InventoryPolicy)
+		candidate := w.state
 		if len(w.state.Proposals) >= 128 {
-			pruned := []accessProposal{}
+			pruned := make([]accessProposal, 0, len(w.state.Proposals)+1)
 			for _, p := range w.state.Proposals {
 				if p.Status == "pending" {
 					pruned = append(pruned, p)
 				}
 			}
-			w.state.Proposals = pruned
+			candidate.Proposals = pruned
+		} else {
+			candidate.Proposals = append([]accessProposal(nil), w.state.Proposals...)
 		}
-		if len(w.state.Proposals) >= 128 {
+		if len(candidate.Proposals) >= 128 {
 			err = errors.New("pending proposal limit reached")
 			w.mu.Unlock()
 			break
@@ -1626,18 +1631,29 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 			Actor:           actor(s),
 		}
-		candidate := w.state
-		candidate.Proposals = append(append([]accessProposal{}, w.state.Proposals...), proposal)
+		candidate.Proposals = append(candidate.Proposals, proposal)
+		candidate.Audit = append([]workflowAudit(nil), w.state.Audit...)
+		candidate.Audit = append(candidate.Audit, workflowAudit{
+			At:       time.Now().UTC().Format(time.RFC3339),
+			Actor:    actor(s),
+			Action:   "inventory policy proposed",
+			Proposal: id,
+			Revision: candidate.Revision,
+		})
+		if len(candidate.Audit) > 512 {
+			candidate.Audit = candidate.Audit[len(candidate.Audit)-512:]
+		}
 		if encoded, marshalErr := json.MarshalIndent(candidate, "", "  "); marshalErr != nil || len(encoded) > maxResponse-4096 {
 			err = errors.New("inventory policy proposal exceeds approval ledger capacity")
 			w.mu.Unlock()
 			break
 		}
-		w.state.Proposals = append(w.state.Proposals, proposal)
-		w.record(actor(s), "inventory policy proposed", id)
-		err = w.store.write(w.state)
+		err = w.store.write(candidate)
+		if err == nil {
+			w.state = candidate
+			response["proposal_id"] = id
+		}
 		w.mu.Unlock()
-		response["proposal_id"] = id
 	case "/api/workflow/inventory-sync":
 		if w.inventoryAccess == nil {
 			err = errors.New("inventory access is not configured")

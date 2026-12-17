@@ -3331,6 +3331,11 @@ test("Inventory access card surfaces exact error cause and affected bindings whe
  assert.match(alertEl.textContent, /Inventory guard heartbeat is missing/);
  assert.match(alertEl.textContent, /kiosk-17/);
  assert.match(alertEl.textContent, /External fingerprint in snapshot does not match bound fingerprint/);
+
+ // Verify node_quarantined binding renders amber "Node quarantined" badge.
+ const qMeta = h.run(`bindingStatusMeta("node_quarantined")`);
+ assert.equal(qMeta.label, "Node quarantined");
+ assert.equal(qMeta.cls, "badge amber");
 });
 
 test("verifiedCompanyMembers handles mixed RFC3339 timestamps and tie-breakers, and inventoryGroupDialog lets admins uncheck revoked or unverified members", async () => {

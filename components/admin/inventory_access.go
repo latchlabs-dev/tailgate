@@ -239,6 +239,21 @@ func (w *workflow) verifiedGoogleSubjects() map[string]string {
 	return out
 }
 
+func (w *workflow) checkSnapshotFreshness(snapshot *inventorySnapshot, snapErr *inventoryError) (*inventorySnapshot, *inventoryError) {
+	if snapErr != nil || snapshot == nil {
+		return nil, snapErr
+	}
+	prior, _ := time.Parse(time.RFC3339Nano, w.state.InventoryGeneration)
+	hash := digest(*snapshot)
+	if snapshot.Generated.Before(prior) {
+		return nil, &inventoryError{Category: "rollback", Message: "Inventory snapshot timestamp rolled back before the accepted generation"}
+	}
+	if snapshot.Generated.Equal(prior) && hash != w.state.InventoryDigest {
+		return nil, &inventoryError{Category: "conflict", Message: "Inventory snapshot conflicts with the accepted generation"}
+	}
+	return snapshot, nil
+}
+
 func (w *workflow) validateInventoryPolicyContext(p *inventoryPolicy, snapshot *inventorySnapshot, snapErr *inventoryError) error {
 	if p == nil {
 		return errors.New("inventory policy is required")
@@ -258,9 +273,7 @@ func (w *workflow) validateInventoryPolicyContext(p *inventoryPolicy, snapshot *
 	for _, id := range w.state.Plan.Devices {
 		planDevices[id] = true
 	}
-	if len(p.Bindings) > 0 && snapshot == nil && snapErr != nil {
-		return errors.New("live inventory snapshot is unavailable; cannot verify device bindings")
-	}
+	active := w.activeInventoryPolicy()
 	for external, b := range p.Bindings {
 		if !planDevices[b.Node] {
 			return errors.New("binding " + external + " references a node that is not currently approved")
@@ -272,7 +285,14 @@ func (w *workflow) validateInventoryPolicyContext(p *inventoryPolicy, snapshot *
 		if expiredAt(r.effectiveExpiry()) {
 			return errors.New("binding " + external + " references an expired node approval")
 		}
-		if snapshot != nil {
+		prev, existed := active.Bindings[external]
+		if !existed || prev != b {
+			if snapshot == nil {
+				if snapErr != nil && snapErr.Message != "" {
+					return errors.New("live inventory snapshot is unavailable; cannot verify device bindings: " + snapErr.Message)
+				}
+				return errors.New("live inventory snapshot is unavailable; cannot verify device bindings")
+			}
 			extFP, exists := snapshot.Identities[external]
 			if !exists || extFP != b.ExternalFingerprint {
 				return errors.New("binding " + external + " does not match the live inventory snapshot identity")
@@ -769,6 +789,7 @@ func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySn
 			Status:              "matched",
 		}
 		r, hasReceipt := w.state.Receipts[b.Node]
+		_, quarantined := w.state.Quarantined[b.Node]
 		switch {
 		case !hasReceipt:
 			bv.Status = "missing_receipt"
@@ -782,6 +803,9 @@ func (w *workflow) buildInventoryView(nodes []approvalNode, snapshot inventorySn
 		case expiredAt(r.effectiveExpiry()):
 			bv.Status = "node_expired"
 			bv.Detail = "Bound node approval has expired"
+		case quarantined:
+			bv.Status = "node_quarantined"
+			bv.Detail = "Bound node is currently quarantined"
 		case unavailable:
 			bv.Status = "snapshot_unavailable"
 			bv.Detail = effectiveErr.Message

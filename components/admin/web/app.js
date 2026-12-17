@@ -2558,6 +2558,8 @@ function bindingStatusMeta(status) {
       return { label: "Node unapproved", cls: "badge amber" };
     case "node_expired":
       return { label: "Node expired", cls: "badge pending" };
+    case "node_quarantined":
+      return { label: "Node quarantined", cls: "badge amber" };
     case "missing_receipt":
       return { label: "Missing receipt", cls: "badge pending" };
     case "snapshot_unavailable":

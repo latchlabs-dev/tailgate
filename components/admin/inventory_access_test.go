@@ -718,3 +718,346 @@ func TestBuildInventoryViewClearsResolvedErrorsAndExcludesExpiredReceiptTags(t *
 		t.Fatalf("expected expired receipt node to have no inventory_tags, got %+v", view.InventoryTags["2"])
 	}
 }
+
+func TestInventoryProposeStoreWriteFailureLeavesStateUnchanged(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-propose-fail.json")
+	externalFP := digest("kiosk-propose-fail")
+	w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 600,
+	}
+	b, _ := json.Marshal(inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Identities: map[string]string{"kiosk-1": externalFP},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}},
+	})
+	if err := os.WriteFile(snapPath, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed 128 completed proposals so pruning would also run during propose.
+	w.mu.Lock()
+	for len(w.state.Proposals) < 128 {
+		w.state.Proposals = append(w.state.Proposals, accessProposal{
+			ID:     "done-" + digest(len(w.state.Proposals))[:8],
+			Status: "approved",
+		})
+	}
+	proposalsBefore := len(w.state.Proposals)
+	auditBefore := len(w.state.Audit)
+	w.mu.Unlock()
+
+	res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	if res.Code != 200 {
+		t.Fatalf("GET /api/workflow failed: %d", res.Code)
+	}
+	var view workflowView
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+
+	ledgerDir := filepath.Dir(w.store.path)
+	if err := os.Chmod(ledgerDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ledgerDir, 0700) })
+
+	proposeBody, _ := json.Marshal(map[string]any{
+		"revision":  view.Revision,
+		"inventory": view.Inventory,
+		"inventory_policy": inventoryPolicy{
+			Groups: map[string][]string{"support": {"subject-1"}},
+			Bindings: map[string]inventoryBinding{
+				"kiosk-1": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: externalFP},
+			},
+			Rules: []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+		},
+		"comment": "should fail write",
+	})
+	res = call(f.a, "POST", "/api/workflow/inventory-propose", string(proposeBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 when store.write fails during inventory-propose, got %d %s", res.Code, res.Body.String())
+	}
+
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if len(w.state.Proposals) != proposalsBefore {
+		t.Fatalf("expected proposals count unchanged (%d), got %d", proposalsBefore, len(w.state.Proposals))
+	}
+	if len(w.state.Audit) != auditBefore {
+		t.Fatalf("expected audit count unchanged (%d), got %d", auditBefore, len(w.state.Audit))
+	}
+}
+
+func TestInventoryOutageAllowsRemovalsButRejectsNewBindings(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{
+		approvedCompanyRequest("alice@example.com", "subject-1", nil),
+		approvedCompanyRequest("bob@example.com", "subject-2", nil),
+	}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-outage.json")
+	fp1 := digest("kiosk-outage-1")
+	fp2 := digest("kiosk-outage-2")
+	fp3 := digest("kiosk-outage-3")
+	w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 600,
+		Groups:        map[string][]string{"support": {"subject-1", "subject-2"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "1", Fingerprint: w.state.Receipts["1"].Fingerprint, ExternalFingerprint: fp1},
+			"kiosk-2": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: fp2},
+		},
+		Rules: []inventoryAccessRule{
+			{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}},
+			{Group: "support", Tag: "folder:east", Ports: []string{"tcp:443"}},
+		},
+	}
+
+	// Write an expired snapshot to simulate an exporter outage.
+	expiredSnap, _ := json.Marshal(inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().Add(-20 * time.Minute).UTC(),
+		Identities: map[string]string{"kiosk-1": fp1, "kiosk-2": fp2, "kiosk-3": fp3},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}, "kiosk-2": {"folder:east"}, "kiosk-3": {"folder:west"}},
+	})
+	if err := os.WriteFile(snapPath, expiredSnap, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	getView := func() workflowView {
+		t.Helper()
+		res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+		if res.Code != 200 {
+			t.Fatalf("GET /api/workflow failed: %d", res.Code)
+		}
+		var v workflowView
+		_ = json.Unmarshal(res.Body.Bytes(), &v)
+		return v
+	}
+
+	// 1. Removing a rule, removing a group member, and unbinding kiosk-2 while keeping kiosk-1 unchanged must succeed.
+	view := getView()
+	reduced := inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "1", Fingerprint: w.state.Receipts["1"].Fingerprint, ExternalFingerprint: fp1},
+		},
+		Rules: []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+	}
+	proposeBody, _ := json.Marshal(map[string]any{
+		"revision":         view.Revision,
+		"inventory":        view.Inventory,
+		"inventory_policy": reduced,
+		"comment":          "emergency removal during outage",
+	})
+	res := call(f.a, "POST", "/api/workflow/inventory-propose", string(proposeBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 200 {
+		t.Fatalf("expected emergency removal propose to succeed during expired snapshot, got %d %s", res.Code, res.Body.String())
+	}
+	var propResp struct {
+		ProposalID string `json:"proposal_id"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &propResp)
+	approveBody, _ := json.Marshal(map[string]string{"id": propResp.ProposalID})
+	res = call(f.a, "POST", "/api/workflow/approve", string(approveBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 200 {
+		t.Fatalf("expected emergency removal approve to succeed during expired snapshot, got %d %s", res.Code, res.Body.String())
+	}
+	if w.state.InventoryPolicy == nil || len(w.state.InventoryPolicy.Bindings) != 1 || len(w.state.InventoryPolicy.Rules) != 1 || len(w.state.InventoryPolicy.Groups["support"]) != 1 {
+		t.Fatalf("expected reduced inventory policy persisted, got %+v", w.state.InventoryPolicy)
+	}
+
+	// 2. Adding a new binding while the snapshot is expired must be rejected.
+	view = getView()
+	withNewBinding := inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "1", Fingerprint: w.state.Receipts["1"].Fingerprint, ExternalFingerprint: fp1},
+			"kiosk-3": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: fp3},
+		},
+		Rules: []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+	}
+	proposeBody, _ = json.Marshal(map[string]any{
+		"revision":         view.Revision,
+		"inventory":        view.Inventory,
+		"inventory_policy": withNewBinding,
+		"comment":          "add binding during outage",
+	})
+	res = call(f.a, "POST", "/api/workflow/inventory-propose", string(proposeBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 when adding a new binding during expired snapshot, got %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestInventoryRollbackAndConflictRejectNewBindings(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-rollback-conflict.json")
+	fp1 := digest("kiosk-rc-1")
+	w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 600,
+	}
+	writeSnap := func(s inventorySnapshot) {
+		t.Helper()
+		b, _ := json.Marshal(s)
+		if err := os.WriteFile(snapPath, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	acceptedTime := time.Now().Add(-2 * time.Minute).UTC().Truncate(time.Second)
+	acceptedSnap := inventorySnapshot{
+		Version:    1,
+		Generated:  acceptedTime,
+		Identities: map[string]string{"kiosk-existing": digest("existing")},
+		Devices:    map[string][]string{"kiosk-existing": {"folder:west"}},
+	}
+	w.mu.Lock()
+	w.state.InventoryGeneration = acceptedTime.Format(time.RFC3339Nano)
+	w.state.InventoryDigest = digest(acceptedSnap)
+	w.mu.Unlock()
+
+	res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	var view workflowView
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+
+	newPolicy := inventoryPolicy{
+		Groups: map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: fp1},
+		},
+		Rules: []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+	}
+	proposeBody, _ := json.Marshal(map[string]any{
+		"revision":         view.Revision,
+		"inventory":        view.Inventory,
+		"inventory_policy": newPolicy,
+		"comment":          "new binding",
+	})
+
+	// 1. Rolled-back snapshot (older than accepted generation) must reject new binding on propose.
+	rolledBack := inventorySnapshot{
+		Version:    1,
+		Generated:  acceptedTime.Add(-30 * time.Second),
+		Identities: map[string]string{"kiosk-1": fp1},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}},
+	}
+	writeSnap(rolledBack)
+	res = call(f.a, "POST", "/api/workflow/inventory-propose", string(proposeBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 for rolled-back snapshot during propose, got %d %s", res.Code, res.Body.String())
+	}
+
+	// 2. Conflicting snapshot (same generation timestamp, different digest) must reject new binding on propose.
+	conflicting := inventorySnapshot{
+		Version:    1,
+		Generated:  acceptedTime,
+		Identities: map[string]string{"kiosk-1": fp1},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}},
+	}
+	writeSnap(conflicting)
+	res = call(f.a, "POST", "/api/workflow/inventory-propose", string(proposeBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 for conflicting snapshot during propose, got %d %s", res.Code, res.Body.String())
+	}
+
+	// 3. Propose succeeds against a valid newer snapshot, then approve rejects if snapshot rolls back or conflicts.
+	newer := inventorySnapshot{
+		Version:    1,
+		Generated:  acceptedTime.Add(30 * time.Second),
+		Identities: map[string]string{"kiosk-1": fp1},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}},
+	}
+	writeSnap(newer)
+	res = call(f.a, "POST", "/api/workflow/inventory-propose", string(proposeBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 200 {
+		t.Fatalf("expected propose to succeed against newer snapshot, got %d %s", res.Code, res.Body.String())
+	}
+	var propResp struct {
+		ProposalID string `json:"proposal_id"`
+	}
+	_ = json.Unmarshal(res.Body.Bytes(), &propResp)
+	approveBody, _ := json.Marshal(map[string]string{"id": propResp.ProposalID})
+
+	writeSnap(rolledBack)
+	res = call(f.a, "POST", "/api/workflow/approve", string(approveBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 for rolled-back snapshot during approve, got %d %s", res.Code, res.Body.String())
+	}
+
+	writeSnap(conflicting)
+	res = call(f.a, "POST", "/api/workflow/approve", string(approveBody), f.cookie, f.csrf, f.a.o.origin, "127.0.0.1:18100")
+	if res.Code != 409 {
+		t.Fatalf("expected 409 for conflicting snapshot during approve, got %d %s", res.Code, res.Body.String())
+	}
+}
+
+func TestBuildInventoryViewReportsQuarantinedBoundNode(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.approve(t)
+	w := f.a.workflow
+	w.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	w.guardHeartbeat = credential(t, "heartbeat", w.store.path)
+	snapPath := privateFilename(t, "inventory-quarantined.json")
+	externalFP := digest("kiosk-quarantined-hw")
+	w.inventoryAccess = &inventoryAccessConfig{
+		Snapshot:      snapPath,
+		MaxAgeSeconds: 600,
+		Groups:        map[string][]string{"support": {"subject-1"}},
+		Bindings: map[string]inventoryBinding{
+			"kiosk-1": {Node: "2", Fingerprint: w.state.Receipts["2"].Fingerprint, ExternalFingerprint: externalFP},
+		},
+		Rules: []inventoryAccessRule{{Group: "support", Tag: "folder:west", Ports: []string{"tcp:22"}}},
+	}
+	b, _ := json.Marshal(inventorySnapshot{
+		Version:    1,
+		Generated:  time.Now().UTC(),
+		Identities: map[string]string{"kiosk-1": externalFP},
+		Devices:    map[string][]string{"kiosk-1": {"folder:west"}},
+	})
+	if err := os.WriteFile(snapPath, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	w.mu.Lock()
+	if w.state.Quarantined == nil {
+		w.state.Quarantined = map[string]quarantinedDevice{}
+	}
+	w.state.Quarantined["2"] = quarantinedDevice{
+		ID:     "2",
+		Reason: "suspected compromise",
+		Since:  time.Now().UTC().Format(time.RFC3339),
+	}
+	w.mu.Unlock()
+
+	res := call(f.a, "GET", "/api/workflow", "", f.cookie, "", "", "127.0.0.1:18100")
+	if res.Code != 200 {
+		t.Fatalf("GET /api/workflow failed: %d %s", res.Code, res.Body.String())
+	}
+	var view workflowView
+	_ = json.Unmarshal(res.Body.Bytes(), &view)
+	if len(view.InventoryBindings) != 1 {
+		t.Fatalf("expected 1 binding view, got %d", len(view.InventoryBindings))
+	}
+	bv := view.InventoryBindings[0]
+	if bv.Status != "node_quarantined" {
+		t.Fatalf("expected binding status node_quarantined, got %q (detail=%q)", bv.Status, bv.Detail)
+	}
+	if bv.Detail != "Bound node is currently quarantined" {
+		t.Fatalf("unexpected detail for quarantined node: %q", bv.Detail)
+	}
+	if len(view.InventoryTags["2"]) != 0 {
+		t.Fatalf("expected quarantined node to have no inventory_tags, got %+v", view.InventoryTags["2"])
+	}
+}
