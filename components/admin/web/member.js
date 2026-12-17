@@ -184,12 +184,24 @@ function openReauthDrawer(device, data) {
     const signInHeading = data.email
       ? "Sign in with " + data.email + "."
       : "Sign in with your company Google account.";
+    const autoRestorePaused = Boolean(data.blocked || data.writes === false);
+    if (autoRestorePaused) {
+      body.push(
+        el("div", {class: "member-notice-warn", role: "status"}, "Automatic approval restoration is currently paused while access changes are read-only or blocked. You can still renew this device's key now, but an administrator will need to restore your approval and service access after you sign in.")
+      );
+    }
+    const introCopy = autoRestorePaused
+      ? "Renew this device's key without removing it."
+      : "Renew this device's key without removing it. After you sign in with Google, Tailgate restores your approval and service access automatically.";
+    const confirmCopy = autoRestorePaused
+      ? "After you sign in, contact an administrator to restore approval and service access, then select Check device status to confirm your device shows Approved and Online."
+      : "After sign-in finishes, it may take up to ~30 seconds for Tailgate to restore approval and renew your device receipt before Check device status reflects Approved and Online.";
     body.push(
-      el("p", {}, "Renew this device's key without removing it. After you sign in with Google, Tailgate restores your approval and service access automatically."),
+      el("p", {}, introCopy),
       el("ol", {class: "member-steps"},
         el("li", {}, el("strong", {}, "Run the re-authentication command."), onboarding),
         el("li", {}, el("strong", {}, signInHeading), el("p", {}, "Complete the browser sign-in flow using your company Google account.")),
-        el("li", {}, el("strong", {}, "Confirm updated status."), el("p", {}, "After sign-in finishes, it may take up to ~30 seconds for Tailgate to restore approval and renew your device receipt before Check device status reflects Approved and Online."), button("Check device status", "secondary member-btn-sm", () => { closeDrawer(); void refresh(); }))
+        el("li", {}, el("strong", {}, "Confirm updated status."), el("p", {}, confirmCopy), button("Check device status", "secondary member-btn-sm", () => { closeDrawer(); void refresh(); }))
       )
     );
   } else {

@@ -2055,6 +2055,47 @@ test("member /start shows Key expired badge and Re-authenticate drawer with pre-
   } finally {
     readOnlyPortal.cleanup();
   }
+
+  // Read-only (writes=false) and blocked (blocked=true) with controlURL: commands remain available,
+  // but drawer displays a paused/read-only notice and does not promise automatic 30-second restoration.
+  for (const [label, flags] of [
+    ["writes=false", { writes: false, deviceWrites: false, blocked: false }],
+    ["blocked=true", { writes: true, deviceWrites: true, blocked: true }],
+  ]) {
+    const pausedPortal = await mountMemberPortal({
+      email: "alex@example.com",
+      approved: true,
+      ...flags,
+      controlURL: "https://control.example.com",
+      requests: [{ id: "req-1", status: "approved" }],
+      services: [{ name: "Grafana", port: "tcp:3000" }],
+      devicesAvailable: true,
+      devices: [
+        { id: "dev-expired", name: "alex-macbook-pro", status: "approved", online: false, os: "macOS", ipAddresses: ["100.64.0.10"], expiry: expiredISO },
+      ],
+    });
+    try {
+      const row = pausedPortal.memberMain.querySelector(".member-device-row");
+      const reauthBtn = row.querySelectorAll(".member-device-actions button").find((b) => b.textContent === "Re-authenticate");
+      assert.ok(reauthBtn && !reauthBtn.attributes.has("disabled"), `Re-authenticate stays enabled (${label})`);
+      await reauthBtn.dispatch("click");
+      const drawer = pausedPortal.root.querySelector("dialog");
+      assert.ok(drawer && drawer.open, `Drawer opens (${label})`);
+      const notice = drawer.querySelector(".member-notice-warn");
+      assert.ok(notice, `Drawer shows paused/read-only notice (${label})`);
+      assert.ok(notice.textContent.includes("Automatic approval restoration is currently paused"), `Notice mentions paused restoration (${label})`);
+      assert.ok(notice.textContent.includes("administrator will need to restore"), `Notice mentions administrator restoration (${label})`);
+      assert.ok(!drawer.textContent.includes("restores your approval and service access automatically"), `Drawer omits automatic restoration promise (${label})`);
+      assert.ok(!drawer.textContent.includes("~30 seconds"), `Drawer omits ~30-second automatic promise (${label})`);
+      assert.equal(
+        drawer.querySelector(".onboarding-command").textContent,
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale up --force-reauth",
+        `Re-auth command remains available (${label})`,
+      );
+    } finally {
+      pausedPortal.cleanup();
+    }
+  }
 });
 
 test("Audit logs tab loads unified events, applies filters, and builds filtered CSV and JSON export URLs", async () => {
