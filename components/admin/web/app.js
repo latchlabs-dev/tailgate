@@ -3594,39 +3594,51 @@ function planEditor() {
   const panelHost = el("div", { class: "plan-tab-panel" });
 
   const renderDevicesTab = () => {
-    const selectedSet = new Set(planState.device_ids);
-    const newCount = planState.device_ids.filter((id) => !existingApproved.has(id)).length;
-    const unapprovedReferenced = new Set();
-    for (const t of planState.teams) {
-      for (const id of t.device_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
-    }
-    for (const g of planState.grants) {
-      for (const id of g.destination_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
-    }
-    for (const dg of planState.device_grants || []) {
-      if (!selectedSet.has(dg.destination_id)) unapprovedReferenced.add(dg.destination_id);
-      for (const id of dg.device_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
-    }
-    for (const tg of planState.transport_grants || []) {
-      if (!selectedSet.has(tg.destination_id)) unapprovedReferenced.add(tg.destination_id);
-      for (const id of tg.source_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
-    }
-    const unapprovedWarning = unapprovedReferenced.size
-      ? el(
-          "div",
-          { class: "notice notice-warning", role: "status" },
-          `${unapprovedReferenced.size} unchecked ${unapprovedReferenced.size === 1 ? "device is" : "devices are"} still referenced by teams or grants and will be pruned on submit unless re-selected.`,
-        )
-      : null;
-    const limitWarning =
-      planState.device_ids.length > 512
-        ? el("div", { class: "inline-field-error", role: "alert" }, "Plan exceeds the 512 approved devices limit.")
-        : newCount > 16
-          ? el("div", { class: "inline-field-error", role: "alert" }, `Approve at most 16 new devices per proposal (${newCount} selected).`)
-          : null;
+    const noticesHost = el("div", { class: "plan-device-notices" });
+    const updateDeviceWarnings = () => {
+      const selectedSet = new Set(planState.device_ids);
+      const newCount = planState.device_ids.filter((id) => !existingApproved.has(id)).length;
+      const unapprovedReferenced = new Set();
+      for (const t of planState.teams) {
+        for (const id of t.device_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+      }
+      for (const g of planState.grants) {
+        for (const id of g.destination_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+      }
+      for (const dg of planState.device_grants || []) {
+        if (!selectedSet.has(dg.destination_id)) unapprovedReferenced.add(dg.destination_id);
+        for (const id of dg.device_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+      }
+      for (const tg of planState.transport_grants || []) {
+        if (!selectedSet.has(tg.destination_id)) unapprovedReferenced.add(tg.destination_id);
+        for (const id of tg.source_ids) if (!selectedSet.has(id)) unapprovedReferenced.add(id);
+      }
+      const notices = [];
+      if (planState.device_ids.length > 512) {
+        notices.push(
+          el("div", { class: "inline-field-error", role: "alert" }, "Plan exceeds the 512 approved devices limit."),
+        );
+      } else if (newCount > 16) {
+        notices.push(
+          el("div", { class: "inline-field-error", role: "alert" }, `Approve at most 16 new devices per proposal (${newCount} selected).`),
+        );
+      }
+      if (unapprovedReferenced.size) {
+        notices.push(
+          el(
+            "div",
+            { class: "notice notice-warning", role: "status" },
+            `${unapprovedReferenced.size} unchecked ${unapprovedReferenced.size === 1 ? "device is" : "devices are"} still referenced by teams or grants and will be pruned on submit unless re-selected.`,
+          ),
+        );
+      }
+      noticesHost.replaceChildren(...notices);
+      noticesHost.hidden = notices.length === 0;
+    };
 
     const rowsWrap = el("div", { class: "plan-checklist-items" });
     const renderRows = () => {
+      const selectedSet = new Set(planState.device_ids);
       const q = deviceQuery.trim().toLowerCase();
       const filtered = eligible.filter((n) =>
         !q || `${n.name} ${n.email || ""} #${n.id}`.toLowerCase().includes(q),
@@ -3649,7 +3661,7 @@ function planEditor() {
                 planState.device_ids = planState.device_ids.filter((id) => id !== n.id);
               }
               syncDraftFromState();
-              renderPanel();
+              updateDeviceWarnings();
             },
           });
           input.checked = selectedSet.has(n.id);
@@ -3676,16 +3688,22 @@ function planEditor() {
       },
     });
     renderRows();
+    updateDeviceWarnings();
 
     const loadLastPlan = w.last_plan
-      ? button("Load last approved plan", "secondary", () => {
-          planState = clonePlanState(w.last_plan);
-          editingTeamIdx = null;
-          editingGrantIdx = null;
-          syncDraftFromState();
-          setError("");
-          renderPanel();
-        })
+      ? button(
+          "Load last approved plan",
+          "secondary",
+          () => {
+            planState = clonePlanState(w.last_plan);
+            editingTeamIdx = null;
+            editingGrantIdx = null;
+            syncDraftFromState();
+            setError("");
+            renderPanel(["plan-load-last"]);
+          },
+          { "data-focus-key": "plan-load-last" },
+        )
       : null;
 
     return el(
@@ -3699,8 +3717,7 @@ function planEditor() {
         el("div", { class: "plan-filter-bar" }, filterInput),
         rowsWrap,
       ),
-      limitWarning,
-      unapprovedWarning,
+      noticesHost,
       loadLastPlan ? el("div", { class: "plan-draft-tools" }, loadLastPlan) : null,
     );
   };
@@ -3734,6 +3751,7 @@ function planEditor() {
       placeholder: "developers",
       maxlength: "32",
       value: draftName,
+      "data-focus-key": "plan-team-name",
       oninput: () => {
         draftName = nameInput.value.trim();
         titleSpan.textContent = draftName || "New team";
@@ -3793,19 +3811,21 @@ function planEditor() {
     const cancelTeam = () => {
       editingTeamIdx = null;
       setError("");
-      renderPanel();
+      renderPanel(isNew ? ["plan-team-add"] : [`plan-team-edit:${idx}`, "plan-team-add"]);
     };
 
     const deleteTeam = () => {
+      let nextIdx = -1;
       if (!isNew) {
         const removedName = planState.teams[idx].name;
         planState.teams.splice(idx, 1);
         planState.grants = planState.grants.filter((g) => g.team !== removedName);
         syncDraftFromState();
+        nextIdx = Math.min(idx, planState.teams.length - 1);
       }
       editingTeamIdx = null;
       setError("");
-      renderPanel();
+      renderPanel(nextIdx >= 0 ? [`plan-team-edit:${nextIdx}`, "plan-team-add"] : ["plan-team-add"]);
     };
 
     const saveTeam = () => {
@@ -3819,12 +3839,14 @@ function planEditor() {
         setCardErr("Select at least one approved device for this team.");
         return;
       }
+      let savedIdx = idx;
       if (isNew) {
         if (planState.teams.length >= 64) {
           setCardErr("Maximum of 64 teams reached.");
           return;
         }
         planState.teams.push({ name: trimmed, device_ids: Array.from(memberSet) });
+        savedIdx = planState.teams.length - 1;
       } else {
         const oldName = planState.teams[idx].name;
         planState.teams[idx] = { name: trimmed, device_ids: Array.from(memberSet) };
@@ -3837,7 +3859,7 @@ function planEditor() {
       editingTeamIdx = null;
       setError("");
       syncDraftFromState();
-      renderPanel();
+      renderPanel([`plan-team-edit:${savedIdx}`, "plan-team-add"]);
     };
 
     return el(
@@ -3883,11 +3905,16 @@ function planEditor() {
         el(
           "div",
           { class: "plan-item-actions" },
-          button("Edit", "secondary", () => {
-            editingTeamIdx = idx;
-            teamMemberQuery = "";
-            renderPanel();
-          }),
+          button(
+            "Edit",
+            "secondary",
+            () => {
+              editingTeamIdx = idx;
+              teamMemberQuery = "";
+              renderPanel(["plan-team-name"]);
+            },
+            { "data-focus-key": `plan-team-edit:${idx}` },
+          ),
           button("Delete", "secondary danger-outline", () => {
             const removedName = planState.teams[idx].name;
             planState.teams.splice(idx, 1);
@@ -3895,7 +3922,8 @@ function planEditor() {
             if (editingTeamIdx === idx) editingTeamIdx = null;
             else if (editingTeamIdx !== null && editingTeamIdx > idx) editingTeamIdx--;
             syncDraftFromState();
-            renderPanel();
+            const nextIdx = Math.min(idx, planState.teams.length - 1);
+            renderPanel(nextIdx >= 0 ? [`plan-team-edit:${nextIdx}`, "plan-team-add"] : ["plan-team-add"]);
           }),
         ),
       );
@@ -3905,11 +3933,16 @@ function planEditor() {
       items.push(renderTeamCard(-1, { name: "", device_ids: [] }));
     }
 
-    const addBtn = button("+ Add team", "secondary", () => {
-      editingTeamIdx = -1;
-      teamMemberQuery = "";
-      renderPanel();
-    });
+    const addBtn = button(
+      "+ Add team",
+      "secondary",
+      () => {
+        editingTeamIdx = -1;
+        teamMemberQuery = "";
+        renderPanel(["plan-team-name"]);
+      },
+      { "data-focus-key": "plan-team-add" },
+    );
     if (planState.teams.length >= 64 || editingTeamIdx === -1) addBtn.disabled = true;
 
     return el(
@@ -3938,6 +3971,7 @@ function planEditor() {
     const teamSelect = el(
       "select",
       {
+        "data-focus-key": "plan-grant-team",
         onchange: () => {
           draftTeam = teamSelect.value;
           titleSpan.textContent = isNew ? "New grant" : `grant:${draftTeam}`;
@@ -3994,42 +4028,46 @@ function planEditor() {
     });
     renderDests();
 
-    const chipsWrap = el("div", { class: "port-chips" });
-    const renderChips = () => {
-      if (!portsList.length) {
-        chipsWrap.replaceChildren(el("span", { class: "secondary-text" }, "No ports added yet."));
-        return;
-      }
-      chipsWrap.replaceChildren(
-        ...portsList.map((port) =>
-          el(
-            "span",
-            { class: "port-chip" },
-            el("span", {}, port),
-            el(
-              "button",
-              {
-                type: "button",
-                class: "chip-remove",
-                "aria-label": `Remove port ${port}`,
-                onclick: () => {
-                  portsList = portsList.filter((p) => p !== port);
-                  renderChips();
-                },
-              },
-              "×",
-            ),
-          ),
-        ),
-      );
-    };
-    renderChips();
-
     const portInput = el("input", {
       type: "text",
       placeholder: "tcp:443 or udp:53",
       maxlength: "16",
     });
+
+    const chipsWrap = el("div", { class: "port-chips" });
+    const renderChips = ({ focusIndex = null } = {}) => {
+      if (!portsList.length) {
+        chipsWrap.replaceChildren(el("span", { class: "secondary-text" }, "No ports added yet."));
+        if (focusIndex !== null) portInput.focus();
+        return;
+      }
+      const removeButtons = [];
+      chipsWrap.replaceChildren(
+        ...portsList.map((port, chipIdx) => {
+          const removeBtn = el(
+            "button",
+            {
+              type: "button",
+              class: "chip-remove",
+              "aria-label": `Remove port ${port}`,
+              onclick: () => {
+                portsList = portsList.filter((p) => p !== port);
+                renderChips({ focusIndex: chipIdx });
+              },
+            },
+            "×",
+          );
+          removeButtons.push(removeBtn);
+          return el("span", { class: "port-chip" }, el("span", {}, port), removeBtn);
+        }),
+      );
+      if (focusIndex !== null) {
+        const nextBtn = removeButtons[Math.min(focusIndex, removeButtons.length - 1)];
+        (nextBtn || portInput).focus();
+      }
+    };
+    renderChips();
+
     const addPortValue = () => {
       const raw = portInput.value.trim().toLowerCase();
       if (!raw) return;
@@ -4060,17 +4098,19 @@ function planEditor() {
     const cancelGrant = () => {
       editingGrantIdx = null;
       setError("");
-      renderPanel();
+      renderPanel(isNew ? ["plan-grant-add"] : [`plan-grant-edit:${idx}`, "plan-grant-add"]);
     };
 
     const deleteGrant = () => {
+      let nextIdx = -1;
       if (!isNew) {
         planState.grants.splice(idx, 1);
         syncDraftFromState();
+        nextIdx = Math.min(idx, planState.grants.length - 1);
       }
       editingGrantIdx = null;
       setError("");
-      renderPanel();
+      renderPanel(nextIdx >= 0 ? [`plan-grant-edit:${nextIdx}`, "plan-grant-add"] : ["plan-grant-add"]);
     };
 
     const saveGrant = () => {
@@ -4095,19 +4135,21 @@ function planEditor() {
         destination_ids: Array.from(destSet),
         ports: [...portsList],
       };
+      let savedIdx = idx;
       if (isNew) {
         if (planState.grants.length >= 128) {
           setCardErr("Maximum of 128 grants reached.");
           return;
         }
         planState.grants.push(nextGrant);
+        savedIdx = planState.grants.length - 1;
       } else {
         planState.grants[idx] = nextGrant;
       }
       editingGrantIdx = null;
       setError("");
       syncDraftFromState();
-      renderPanel();
+      renderPanel([`plan-grant-edit:${savedIdx}`, "plan-grant-add"]);
     };
 
     return el(
@@ -4165,17 +4207,23 @@ function planEditor() {
         el(
           "div",
           { class: "plan-item-actions" },
-          button("Edit", "secondary", () => {
-            editingGrantIdx = idx;
-            grantDestQuery = "";
-            renderPanel();
-          }),
+          button(
+            "Edit",
+            "secondary",
+            () => {
+              editingGrantIdx = idx;
+              grantDestQuery = "";
+              renderPanel(["plan-grant-team"]);
+            },
+            { "data-focus-key": `plan-grant-edit:${idx}` },
+          ),
           button("Delete", "secondary danger-outline", () => {
             planState.grants.splice(idx, 1);
             if (editingGrantIdx === idx) editingGrantIdx = null;
             else if (editingGrantIdx !== null && editingGrantIdx > idx) editingGrantIdx--;
             syncDraftFromState();
-            renderPanel();
+            const nextIdx = Math.min(idx, planState.grants.length - 1);
+            renderPanel(nextIdx >= 0 ? [`plan-grant-edit:${nextIdx}`, "plan-grant-add"] : ["plan-grant-add"]);
           }),
         ),
       );
@@ -4185,11 +4233,16 @@ function planEditor() {
       items.push(renderGrantCard(-1, { team: planState.teams[0]?.name || "", destination_ids: [], ports: [] }));
     }
 
-    const addBtn = button("+ Add grant", "secondary", () => {
-      editingGrantIdx = -1;
-      grantDestQuery = "";
-      renderPanel();
-    });
+    const addBtn = button(
+      "+ Add grant",
+      "secondary",
+      () => {
+        editingGrantIdx = -1;
+        grantDestQuery = "";
+        renderPanel(["plan-grant-team"]);
+      },
+      { "data-focus-key": "plan-grant-add" },
+    );
     if (!planState.teams.length || planState.grants.length >= 128 || editingGrantIdx === -1) {
       addBtn.disabled = true;
     }
@@ -4212,11 +4265,33 @@ function planEditor() {
     );
   };
 
-  const renderPanel = () => {
+  const renderPanel = (focusTargets = []) => {
+    const active = document.activeElement;
+    const shouldRestoreFocus = Boolean(active && panelHost.contains?.(active));
+    const fallbackKey = shouldRestoreFocus ? focusKeyOf(active) : null;
     updateTabCounts();
     if (activeTab === "devices") panelHost.replaceChildren(renderDevicesTab());
     else if (activeTab === "teams") panelHost.replaceChildren(renderTeamsTab());
     else panelHost.replaceChildren(renderGrantsTab());
+    if (!shouldRestoreFocus) return;
+    const keys = [...focusTargets];
+    if (fallbackKey && !keys.includes(fallbackKey)) keys.push(fallbackKey);
+    for (const key of keys) {
+      const target = findFocusTarget(key, panelHost);
+      if (
+        target?.isConnected &&
+        !target.disabled &&
+        !target.hidden &&
+        typeof target.focus === "function"
+      ) {
+        target.focus();
+        return;
+      }
+    }
+    const fallback = firstFocusable(panelHost) || tabButtons[activeTab];
+    if (fallback?.isConnected && typeof fallback.focus === "function") {
+      fallback.focus();
+    }
   };
 
   draft.addEventListener("input", () => {

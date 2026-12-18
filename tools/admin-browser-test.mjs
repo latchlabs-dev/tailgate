@@ -7562,3 +7562,138 @@ test("Guided autogroup wizard bundles inline identity group, dynamic group, port
   assert.match(modal.textContent, /alpha-uat-1/);
   modal.close();
 });
+
+test("planEditor preserves focus on device toggles, restores focus on structural edits, and never steals focus from draft JSON", async () => {
+  const h = await signedIn();
+  const focusFixture = {
+    ...workflowFixture,
+    devices: [
+      { id: "1", name: "laptop-maya", email: "maya@example.com", eligible: true, approved: true },
+      { id: "2", name: "workstation-leo", email: "leo@example.com", eligible: true, approved: true },
+      { id: "3", name: "db-prod-01", email: "ops@example.com", eligible: true, approved: true },
+    ],
+    plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [
+        { name: "developers", device_ids: ["1"] },
+        { name: "ops", device_ids: ["2"] },
+      ],
+      grants: [
+        { team: "developers", destination_ids: ["3"], ports: ["tcp:443", "tcp:22"] },
+        { team: "ops", destination_ids: ["3"], ports: ["tcp:5432"] },
+      ],
+    },
+    last_plan: {
+      device_ids: ["1", "2", "3"],
+      teams: [{ name: "developers", device_ids: ["1"] }],
+      grants: [{ team: "developers", destination_ids: ["3"], ports: ["tcp:443"] }],
+    },
+  };
+  h.run(`data.workflow = ${JSON.stringify(focusFixture)}; location.hash = '#access'; render(); planEditor();`);
+  const modal = h.element("modal");
+  const panelHost = modal.querySelector(".plan-tab-panel");
+
+  // 1. Toggling a device checkbox keeps the exact same DOM input focused and updates warnings in place.
+  const dev1Box = panelHost.querySelectorAll('input[type="checkbox"]').find((i) => i.value === "1");
+  dev1Box.focus();
+  dev1Box.checked = false;
+  await dev1Box.dispatch("change");
+  assert.equal(h.document.activeElement, dev1Box);
+  assert.equal(dev1Box.isConnected, true);
+  assert.match(panelHost.querySelector(".notice-warning").textContent, /1 unchecked device is still referenced/);
+  dev1Box.checked = true;
+  await dev1Box.dispatch("change");
+  assert.equal(h.document.activeElement, dev1Box);
+  assert.equal(panelHost.querySelector(".plan-device-notices").hidden, true);
+
+  // 2. Load last approved plan restores focus to plan-load-last.
+  const loadLastBtn = panelHost.querySelector('[data-focus-key="plan-load-last"]');
+  assert.ok(loadLastBtn, "expected Load last approved plan button with data-focus-key");
+  loadLastBtn.focus();
+  await loadLastBtn.dispatch("click");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "plan-load-last");
+
+  // 3. Typing valid JSON in draft textarea calls renderPanel without stealing focus from draft.
+  const draft = modal.querySelector("#plan-draft");
+  draft.focus();
+  draft.value = JSON.stringify(focusFixture.plan, null, 2);
+  await draft.dispatch("input");
+  assert.equal(h.document.activeElement, draft);
+
+  // 4. Switching tabs keeps focus on the tab button.
+  const teamsTab = modal.querySelectorAll("button").find((b) => b.getAttribute("data-plan-tab") === "teams");
+  teamsTab.focus();
+  await teamsTab.dispatch("click");
+  assert.equal(h.document.activeElement, teamsTab);
+
+  // 5. Teams tab structural edits: Edit -> plan-team-name, Save -> plan-team-edit:0, + Add -> plan-team-name, Cancel -> plan-team-add, Delete -> next row or plan-team-add.
+  const editTeam0 = panelHost.querySelector('[data-focus-key="plan-team-edit:0"]');
+  editTeam0.focus();
+  await editTeam0.dispatch("click");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "plan-team-name");
+
+  const saveTeamBtn = panelHost.querySelectorAll("button").find((b) => b.textContent === "Save team");
+  saveTeamBtn.focus();
+  await saveTeamBtn.dispatch("click");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "plan-team-edit:0");
+
+  const addTeamBtn = panelHost.querySelector('[data-focus-key="plan-team-add"]');
+  addTeamBtn.focus();
+  await addTeamBtn.dispatch("click");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "plan-team-name");
+
+  const cancelNewTeam = panelHost.querySelectorAll("button").find((b) => b.textContent === "Cancel");
+  cancelNewTeam.focus();
+  await cancelNewTeam.dispatch("click");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "plan-team-add");
+
+  // Delete second team (idx 1) -> focus moves to remaining row plan-team-edit:0.
+  const delTeamBtns = panelHost.querySelectorAll("button").filter((b) => b.textContent === "Delete");
+  delTeamBtns[1].focus();
+  await delTeamBtns[1].dispatch("click");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "plan-team-edit:0");
+
+  // 6. Grants tab structural edits & port chip removal.
+  const grantsTab = modal.querySelectorAll("button").find((b) => b.getAttribute("data-plan-tab") === "grants");
+  grantsTab.focus();
+  await grantsTab.dispatch("click");
+  assert.equal(h.document.activeElement, grantsTab);
+
+  const editGrant0 = panelHost.querySelector('[data-focus-key="plan-grant-edit:0"]');
+  editGrant0.focus();
+  await editGrant0.dispatch("click");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "plan-grant-team");
+
+  // Remove first port chip -> focus moves to remaining chip remove button; remove last chip -> focus moves to portInput.
+  const firstChipRemove = panelHost.querySelector(".chip-remove");
+  firstChipRemove.focus();
+  await firstChipRemove.dispatch("click");
+  assert.equal(h.document.activeElement.className, "chip-remove");
+  assert.equal(h.document.activeElement.getAttribute("aria-label"), "Remove port tcp:22");
+  await h.document.activeElement.dispatch("click");
+  assert.equal(h.document.activeElement, panelHost.querySelector("#plan-allowed-ports"));
+
+  const cancelGrant = panelHost.querySelectorAll("button").find((b) => b.textContent === "Cancel");
+  cancelGrant.focus();
+  await cancelGrant.dispatch("click");
+  assert.equal(h.document.activeElement.getAttribute("data-focus-key"), "plan-grant-edit:0");
+
+  // 7. Deleting the last grant when no teams exist skips disabled + Add grant and falls back to tabButtons.grants.
+  draft.focus();
+  draft.value = JSON.stringify({
+    device_ids: ["1", "3"],
+    teams: [],
+    grants: [{ team: "orphan", destination_ids: ["3"], ports: ["tcp:443"] }],
+  });
+  await draft.dispatch("input");
+  assert.equal(h.document.activeElement, draft);
+
+  const delOrphanGrant = panelHost.querySelectorAll("button").find((b) => b.textContent === "Delete");
+  delOrphanGrant.focus();
+  await delOrphanGrant.dispatch("click");
+  assert.equal(panelHost.querySelector('[data-focus-key="plan-grant-add"]').disabled, true);
+  assert.equal(h.document.activeElement, grantsTab);
+
+  modal.close();
+});
+
