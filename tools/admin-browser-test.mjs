@@ -7562,3 +7562,83 @@ test("Guided autogroup wizard bundles inline identity group, dynamic group, port
   assert.match(modal.textContent, /alpha-uat-1/);
   modal.close();
 });
+
+test("machines() .copy-ip buttons expose aria-label, hide decorative glyph, copy primary IP, and omit button when empty", async () => {
+  const h = await signedIn();
+  h.run(`
+    data.nodes = [
+      {
+        id: "1",
+        name: "private-device",
+        givenName: "private-device",
+        ipAddresses: ["100.64.0.2", "fd7a:115c:a1e0::2"],
+        online: true,
+        user: { id: "1", email: "alice@example.com" },
+        tags: [],
+        approvedRoutes: [],
+      },
+      {
+        id: "2",
+        name: "no-ip-device",
+        givenName: "no-ip-device",
+        ipAddresses: [],
+        online: false,
+        user: { id: "1", email: "alice@example.com" },
+        tags: [],
+        approvedRoutes: [],
+      },
+    ];
+    location.hash = "#machines";
+    render();
+  `);
+
+  const rows = h.element("main").querySelectorAll("tbody tr");
+  assert.equal(rows.length, 2);
+
+  // First device: multiple IPs -> uses primary IP (ipAddresses[0]) for visible text, aria-label, and clipboard copy.
+  const copyButtons = h.element("main").querySelectorAll(".copy-ip");
+  assert.equal(copyButtons.length, 1);
+  const copyBtn = copyButtons[0];
+  assert.equal(copyBtn.attributes.get("aria-label"), "Copy 100.64.0.2");
+  assert.equal(copyBtn.attributes.get("data-focus-key"), "device-copy-ip:1");
+  assert.equal(copyBtn.attributes.get("type"), "button");
+  assert.equal(copyBtn.querySelector(".mono").textContent, "100.64.0.2");
+  const copyMark = copyBtn.querySelector(".copy-mark");
+  assert.equal(copyMark.attributes.get("aria-hidden"), "true");
+  assert.equal(copyMark.textContent, "⧉");
+
+  await copyBtn.dispatch("click");
+  await settle();
+  assert.deepEqual(h.copied, ["100.64.0.2"]);
+
+  // Second device: empty ipAddresses -> omits .copy-ip button and renders em dash.
+  const noIpRow = rows.find((r) => r.textContent.includes("no-ip-device"));
+  assert.ok(noIpRow, "expected row for device without IP");
+  assert.equal(noIpRow.querySelector(".copy-ip"), null);
+  const cells = noIpRow.querySelectorAll("td");
+  assert.ok(cells.some((td) => td.textContent.trim() === "—"));
+
+  // button() applies optional attrs without overriding core class, type, or onclick defaults.
+  const guarded = h.run(`
+    (() => {
+      let called = false;
+      const b = button("Check", "primary", () => { called = true; }, {
+        "aria-label": "Custom label",
+        class: "overridden",
+        type: "submit",
+        onclick: () => { called = false; },
+      });
+      return {
+        ariaLabel: b.attributes.get("aria-label"),
+        cls: b.className,
+        type: b.attributes.get("type"),
+        click: async () => { await b.dispatch("click"); return called; },
+      };
+    })()
+  `);
+  assert.equal(guarded.ariaLabel, "Custom label");
+  assert.equal(guarded.cls, "primary");
+  assert.equal(guarded.type, "button");
+  assert.equal(await guarded.click(), true);
+});
+
