@@ -99,7 +99,7 @@ const el = (tag, attrs = {}, ...children) => {
   return n;
 };
 const button = (label, cls, fn, attrs = {}) =>
-  el("button", { class: cls, type: "button", onclick: fn, ...attrs }, label);
+  el("button", { ...attrs, class: cls, type: "button", onclick: fn }, label);
 const closeButton = (label, onClose) =>
   el(
     "button",
@@ -2456,7 +2456,10 @@ function machines() {
               ],
               "copy-ip",
               () => copy(n.ipAddresses[0]),
-              { "data-focus-key": `device-copy-ip:${n.id}` },
+              {
+                "aria-label": "Copy " + n.ipAddresses[0],
+                "data-focus-key": `device-copy-ip:${n.id}`,
+              },
             )
           : "—",
         el("div", { class: "secondary-text mono" }, n.version || ""),
