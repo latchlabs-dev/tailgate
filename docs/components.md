@@ -45,3 +45,7 @@ The [Go gateway](../components/gateway/README.md) uses two isolated official cli
 ## Privacy and updates
 
 Controller client-logtail and update checks are disabled; client distributions still need platform-specific telemetry and update qualification. The selected release baseline does not constitute fleet certification. Supply-chain and client platform evidence belongs in the deployment journal. See [upstream provenance](provenance.md) for sources and license boundaries.
+
+## Optional virtual flow logs
+
+The [flow collector and Linux observer](../components/flowlog/README.md) use Tailscale's native Logtail protocol for private IPv4 flow reporting. They run separately from the controller and require explicit configuration.
