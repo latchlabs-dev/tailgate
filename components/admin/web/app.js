@@ -6841,8 +6841,8 @@ function dynamicAutogroupWizard() {
     onclick: onClick,
   }, el("strong", {}, label), el("span", { class: "secondary-text" }, desc));
 
-  const stepBody = el("div", { class: "wizard-step-body" });
-  const stepper = el("div", { class: "wizard-stepper", role: "tablist", "aria-label": "Guided autogroup setup steps" });
+  const stepBody = el("div", { class: "wizard-step-body", tabindex: "-1" });
+  const stepper = el("nav", { class: "wizard-stepper", "aria-label": "Guided autogroup setup steps" });
   const footer = el("div", { class: "dialog-actions wizard-footer" });
 
   const validateStep = (s) => {
@@ -6898,32 +6898,49 @@ function dynamicAutogroupWizard() {
     return true;
   };
 
-  const renderStep = () => {
+  const stepItems = [
+    { n: 1, title: "1. Who (Source)" },
+    { n: 2, title: "2. Targets (Destination)" },
+    { n: 3, title: "3. Access & Review" },
+  ];
+  const stepButtons = stepItems.map((item) => el("button", {
+    type: "button",
+    id: `wiz-step-${item.n}`,
+    class: "wizard-step",
+    onclick: () => {
+      if (item.n === step) return;
+      if (item.n < step || validateStep(step)) {
+        step = item.n;
+        if (step === 3) syncSuggestions();
+        renderStep({ focusTarget: "step" });
+      }
+    },
+  }, item.title));
+  stepper.append(...stepButtons);
+
+  let renderedFooterStep = null;
+
+  const renderStep = ({ focusTarget = null } = {}) => {
     setError("");
-    stepper.replaceChildren(
-      ...[
-        { n: 1, title: "1. Who (Source)" },
-        { n: 2, title: "2. Targets (Destination)" },
-        { n: 3, title: "3. Access & Review" },
-      ].map((item) => el("button", {
-        type: "button",
-        class: "wizard-step" + (step === item.n ? " active" : step > item.n ? " done" : ""),
-        "aria-selected": step === item.n ? "true" : "false",
-        onclick: () => {
-          if (item.n < step || validateStep(step)) {
-            step = item.n;
-            if (step === 3) syncSuggestions();
-            renderStep();
-          }
-        },
-      }, item.title)),
+    const activeEl = document.activeElement;
+    const activeInWizard = Boolean(
+      activeEl &&
+      (stepBody.contains?.(activeEl) || stepper.contains?.(activeEl) || footer.contains?.(activeEl)),
     );
+    const activeId = activeInWizard ? activeEl.getAttribute?.("id") || activeEl.id || null : null;
+
+    stepButtons.forEach((btn, idx) => {
+      const n = stepItems[idx].n;
+      btn.className = "wizard-step" + (step === n ? " active" : step > n ? " done" : "");
+      if (step === n) btn.setAttribute("aria-current", "step");
+      else btn.removeAttribute("aria-current");
+    });
 
     if (step === 1) {
       const choices = el("div", { class: "wizard-choice-grid" },
-        makeChoiceBtn("Existing group", "Reuse a configured identity or dynamic group", sourceMode === "existing", () => { sourceMode = "existing"; renderStep(); }, "wiz-src-mode-existing"),
-        makeChoiceBtn("New identity group", "Pick verified people right here", sourceMode === "new_identity", () => { sourceMode = "new_identity"; renderStep(); }, "wiz-src-mode-new"),
-        makeChoiceBtn("my-devices mesh", "Each member's own personal devices", sourceMode === "my_devices", () => { sourceMode = "my_devices"; renderStep(); }, "wiz-src-mode-my"));
+        makeChoiceBtn("Existing group", "Reuse a configured identity or dynamic group", sourceMode === "existing", () => { sourceMode = "existing"; renderStep({ focusTarget: "wiz-src-mode-existing" }); }, "wiz-src-mode-existing"),
+        makeChoiceBtn("New identity group", "Pick verified people right here", sourceMode === "new_identity", () => { sourceMode = "new_identity"; renderStep({ focusTarget: "wiz-src-mode-new" }); }, "wiz-src-mode-new"),
+        makeChoiceBtn("my-devices mesh", "Each member's own personal devices", sourceMode === "my_devices", () => { sourceMode = "my_devices"; renderStep({ focusTarget: "wiz-src-mode-my" }); }, "wiz-src-mode-my"));
       const detail = sourceMode === "existing"
         ? el("div", {},
             el("div", { class: "form-field" }, el("label", { for: "wiz-src-existing" }, "Source group"), srcSelect),
@@ -6952,8 +6969,8 @@ function dynamicAutogroupWizard() {
         );
       } else {
         const choices = el("div", { class: "wizard-choice-grid two-col" },
-          makeChoiceBtn("Existing dynamic group", "Target a group you already defined", destMode === "existing_dg", () => { destMode = "existing_dg"; renderStep(); }, "wiz-dst-mode-existing"),
-          makeChoiceBtn("New dynamic group", "Match devices automatically by attributes", destMode === "new_dg", () => { destMode = "new_dg"; renderStep(); }, "wiz-dst-mode-new"));
+          makeChoiceBtn("Existing dynamic group", "Target a group you already defined", destMode === "existing_dg", () => { destMode = "existing_dg"; renderStep({ focusTarget: "wiz-dst-mode-existing" }); }, "wiz-dst-mode-existing"),
+          makeChoiceBtn("New dynamic group", "Match devices automatically by attributes", destMode === "new_dg", () => { destMode = "new_dg"; renderStep({ focusTarget: "wiz-dst-mode-new" }); }, "wiz-dst-mode-new"));
         const detail = destMode === "existing_dg"
           ? el("div", {},
               el("div", { class: "form-field" }, el("label", { for: "wiz-dst-existing" }, "Destination dynamic group"), dgSelect),
@@ -6979,8 +6996,8 @@ function dynamicAutogroupWizard() {
     } else {
       syncSuggestions();
       const kindChoices = el("div", { class: "wizard-choice-grid two-col" },
-        makeChoiceBtn("Application ports", "Specific TCP/UDP ports or reusable port profiles (excludes SSH)", accessKind === "app", () => { accessKind = "app"; syncSuggestions(); renderStep(); }, "wiz-kind-app"),
-        makeChoiceBtn("Explicit SSH (TCP 22)", "Separate privileged lane · OpenSSH or Tailscale SSH accounts", accessKind === "ssh", () => { accessKind = "ssh"; syncSuggestions(); renderStep(); }, "wiz-kind-ssh"));
+        makeChoiceBtn("Application ports", "Specific TCP/UDP ports or reusable port profiles (excludes SSH)", accessKind === "app", () => { accessKind = "app"; syncSuggestions(); renderStep({ focusTarget: "wiz-kind-app" }); }, "wiz-kind-app"),
+        makeChoiceBtn("Explicit SSH (TCP 22)", "Separate privileged lane · OpenSSH or Tailscale SSH accounts", accessKind === "ssh", () => { accessKind = "ssh"; syncSuggestions(); renderStep({ focusTarget: "wiz-kind-ssh" }); }, "wiz-kind-ssh"));
       const accessDetails = accessKind === "app"
         ? el("div", {},
             el("div", { class: "form-field" }, el("label", {}, "Port profiles"), profileChecks),
@@ -7000,39 +7017,56 @@ function dynamicAutogroupWizard() {
       );
     }
 
-    const cancelBtn = button("Cancel", "secondary", () => modal.close());
-    const backBtn = step > 1 ? button("Back", "secondary", () => { step -= 1; renderStep(); }) : null;
-    if (step < 3) {
-      submitBtn = null;
-      const nextBtn = button("Next", "primary", () => {
-        if (!validateStep(step)) return;
-        step += 1;
-        if (step === 3) syncSuggestions();
-        renderStep();
-      });
-      footer.replaceChildren(cancelBtn, backBtn, nextBtn);
-    } else {
-      const { lane } = buildDraftBundle();
-      submitBtn = button(lane.privileged ? "Propose privileged rule" : "Propose autogroup rule", "primary", () => {
-        if (!validateStep(1) || !validateStep(2) || !validateStep(3)) return;
-        const bundle = buildDraftBundle();
-        submitDynamicPolicyChange(
-          (next) => {
-            if (bundle.inlineIG) next.identity_groups.push(bundle.inlineIG);
-            if (bundle.inlineDG) next.dynamic_groups.push(bundle.inlineDG);
-            if (bundle.inlinePP) next.port_profiles.push(bundle.inlinePP);
-            next.rules.push(bundle.rule);
-          },
-          `Guided autogroup rule: ${bundle.rule.id}`,
-          {
-            errorEl: error,
-            submitBtn,
-            comment: commentInput.value.trim(),
-            privilegedOnly: bundle.lane.privileged,
-          },
-        );
-      });
-      footer.replaceChildren(cancelBtn, backBtn, submitBtn);
+    if (renderedFooterStep !== step) {
+      renderedFooterStep = step;
+      const cancelBtn = button("Cancel", "secondary", () => modal.close());
+      const backBtn = step > 1 ? button("Back", "secondary", () => { step -= 1; renderStep({ focusTarget: "step" }); }) : null;
+      if (step < 3) {
+        submitBtn = null;
+        const nextBtn = button("Next", "primary", () => {
+          if (!validateStep(step)) return;
+          step += 1;
+          if (step === 3) syncSuggestions();
+          renderStep({ focusTarget: "step" });
+        });
+        footer.replaceChildren(...[cancelBtn, backBtn, nextBtn].filter(Boolean));
+      } else {
+        const { lane } = buildDraftBundle();
+        submitBtn = button(lane.privileged ? "Propose privileged rule" : "Propose autogroup rule", "primary", () => {
+          if (!validateStep(1) || !validateStep(2) || !validateStep(3)) return;
+          const bundle = buildDraftBundle();
+          submitDynamicPolicyChange(
+            (next) => {
+              if (bundle.inlineIG) next.identity_groups.push(bundle.inlineIG);
+              if (bundle.inlineDG) next.dynamic_groups.push(bundle.inlineDG);
+              if (bundle.inlinePP) next.port_profiles.push(bundle.inlinePP);
+              next.rules.push(bundle.rule);
+            },
+            `Guided autogroup rule: ${bundle.rule.id}`,
+            {
+              errorEl: error,
+              submitBtn,
+              comment: commentInput.value.trim(),
+              privilegedOnly: bundle.lane.privileged,
+            },
+          );
+        });
+        footer.replaceChildren(...[cancelBtn, backBtn, submitBtn].filter(Boolean));
+      }
+    }
+
+    const findById = (id) =>
+      stepBody.querySelector(`#${id}`) ||
+      stepper.querySelector(`#${id}`) ||
+      footer.querySelector(`#${id}`);
+
+    if (focusTarget === "step") {
+      (firstFocusable(stepBody) || stepBody).focus();
+    } else if (typeof focusTarget === "string") {
+      (findById(focusTarget) || firstFocusable(stepBody) || stepBody).focus();
+    } else if (activeInWizard && (!document.activeElement || document.activeElement === document.body || !document.activeElement.isConnected)) {
+      const restored = activeId ? findById(activeId) : null;
+      (restored || firstFocusable(stepBody) || stepBody).focus();
     }
   };
 

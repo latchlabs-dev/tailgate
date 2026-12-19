@@ -7562,3 +7562,155 @@ test("Guided autogroup wizard bundles inline identity group, dynamic group, port
   assert.match(modal.textContent, /alpha-uat-1/);
   modal.close();
 });
+
+test("Guided autogroup wizard uses semantic step nav with aria-current and preserves focus across re-renders", async () => {
+  const aliceID = "a".repeat(64);
+  const snap = {
+    ...privateSnapshot,
+    writes: true,
+    workflow: {
+      ...workflowFixture,
+      writes: true,
+      revision: 61,
+      inventory: "inv-digest-61",
+      users: [{ id: aliceID, email: "alice@example.com", name: "Alice", status: "approved", device_ids: ["1"] }],
+      devices: [
+        {
+          id: "1", name: "alice-laptop", email: "alice@example.com", approved: true, eligible: true,
+          device_class: "personal", privileged_approved: false,
+          taxonomy: { asset_type: "personal-device", asset_role: "laptop", hosting: "mobile", country: "germany" },
+        },
+        {
+          id: "2", name: "alpha-uat-1", email: "", approved: true, eligible: true,
+          device_class: "workload",
+          taxonomy: { asset_type: "server", asset_role: "uat-server", hosting: "hetzner", country: "germany", environment: "uat", projects: ["alpha"] },
+        },
+      ],
+      dynamic_policy: {
+        identity_groups: [{ name: "eng", description: "Engineering", user_ids: [aliceID] }],
+        dynamic_groups: [{ name: "uat-servers", description: "UAT servers", match: { environments: ["uat"] } }],
+        port_profiles: [],
+        rules: [],
+      },
+      proposals: [],
+    },
+    nodes: [
+      { id: "1", givenName: "alice-laptop", name: "alice-laptop", ipAddresses: ["100.64.0.10"], user: { id: "1", name: "alice", email: "alice@example.com" }, online: true },
+      { id: "2", givenName: "alpha-uat-1", name: "alpha-uat-1", ipAddresses: ["100.64.0.20"], user: { id: "2", name: "srv", email: "" }, online: true },
+    ],
+  };
+
+  const h = await signedIn();
+  h.run(`data = ${JSON.stringify(snap)}; location.hash = '#access'; render();`);
+  const main = h.element("main");
+  const modal = h.element("modal");
+
+  await main.querySelector('[data-focus-key="dynamic-guided-setup"]').dispatch("click");
+  assert.equal(modal.open, true);
+
+  // Semantic stepper landmark without tablist / aria-selected mismatch.
+  const stepper = modal.querySelector(".wizard-stepper");
+  assert.ok(stepper, "expected .wizard-stepper");
+  assert.equal(stepper.tagName, "nav", "stepper should be a semantic <nav>");
+  assert.equal(stepper.getAttribute("role"), null, "stepper must not use role=tablist");
+  assert.equal(stepper.getAttribute("aria-label"), "Guided autogroup setup steps");
+
+  const assertStepAria = (activeStep) => {
+    const btns = stepper.querySelectorAll(".wizard-step");
+    assert.equal(btns.length, 3);
+    btns.forEach((btn, idx) => {
+      const n = idx + 1;
+      assert.equal(btn.getAttribute("id"), `wiz-step-${n}`);
+      assert.equal(btn.getAttribute("aria-selected"), null, "step buttons must not set aria-selected");
+      assert.equal(btn.getAttribute("aria-current"), n === activeStep ? "step" : null);
+    });
+  };
+  assertStepAria(1);
+
+  const stepBody = modal.querySelector(".wizard-step-body");
+  assert.ok(stepBody, "expected .wizard-step-body");
+
+  // Step 1 mode toggles retain focus on the clicked choice button and never reset to body.
+  for (const id of ["wiz-src-mode-new", "wiz-src-mode-my", "wiz-src-mode-existing"]) {
+    const btn = modal.querySelector(`#${id}`);
+    assert.ok(btn, `expected #${id}`);
+    btn.focus();
+    await btn.dispatch("click");
+    assert.notEqual(h.document.activeElement, h.document.body, `focus must not reset to body after clicking #${id}`);
+    assert.equal(h.document.activeElement.getAttribute("id"), id, `focus should remain on #${id}`);
+  }
+
+  // Validation failure on stepper click keeps focus on the stepper button without replacing it.
+  const newBtn = modal.querySelector("#wiz-src-mode-new");
+  newBtn.focus();
+  await newBtn.dispatch("click");
+  const step2Btn = stepper.querySelector("#wiz-step-2");
+  step2Btn.focus();
+  await step2Btn.dispatch("click");
+  assertStepAria(1);
+  assert.equal(h.document.activeElement, step2Btn, "failed validation keeps focus on clicked stepper button");
+
+  // Switch back to existing group (valid) and click Next -> moves focus into Step 2 body.
+  const existingSrcBtn = modal.querySelector("#wiz-src-mode-existing");
+  existingSrcBtn.focus();
+  await existingSrcBtn.dispatch("click");
+  const nextBtn1 = modal.querySelectorAll("button").find((b) => b.textContent === "Next");
+  nextBtn1.focus();
+  await nextBtn1.dispatch("click");
+  assertStepAria(2);
+  assert.notEqual(h.document.activeElement, h.document.body, "Next to step 2 must not reset focus to body");
+  assert.ok(stepBody.contains(h.document.activeElement), "Next to step 2 focuses inside stepBody");
+
+  // Step 2 mode toggles retain focus on the clicked choice button.
+  for (const id of ["wiz-dst-mode-new", "wiz-dst-mode-existing"]) {
+    const btn = modal.querySelector(`#${id}`);
+    btn.focus();
+    await btn.dispatch("click");
+    assert.notEqual(h.document.activeElement, h.document.body, `focus must not reset to body after clicking #${id}`);
+    assert.equal(h.document.activeElement.getAttribute("id"), id, `focus should remain on #${id}`);
+  }
+
+  // Advance to Step 3 via stepper button -> moves focus into Step 3 body.
+  const step3Btn = stepper.querySelector("#wiz-step-3");
+  step3Btn.focus();
+  await step3Btn.dispatch("click");
+  assertStepAria(3);
+  assert.notEqual(h.document.activeElement, h.document.body, "stepper jump to step 3 must not reset focus to body");
+  assert.ok(stepBody.contains(h.document.activeElement), "stepper jump to step 3 focuses inside stepBody");
+
+  // Step 3 access kind toggles retain focus on the clicked choice button.
+  for (const id of ["wiz-kind-ssh", "wiz-kind-app"]) {
+    const btn = modal.querySelector(`#${id}`);
+    btn.focus();
+    await btn.dispatch("click");
+    assert.notEqual(h.document.activeElement, h.document.body, `focus must not reset to body after clicking #${id}`);
+    assert.equal(h.document.activeElement.getAttribute("id"), id, `focus should remain on #${id}`);
+  }
+
+  // Back button moves focus into Step 2 body, then stepper 1 moves focus into Step 1 body.
+  const backBtn = modal.querySelectorAll("button").find((b) => b.textContent === "Back");
+  backBtn.focus();
+  await backBtn.dispatch("click");
+  assertStepAria(2);
+  assert.notEqual(h.document.activeElement, h.document.body, "Back to step 2 must not reset focus to body");
+  assert.ok(stepBody.contains(h.document.activeElement), "Back to step 2 focuses inside stepBody");
+
+  const step1Btn = stepper.querySelector("#wiz-step-1");
+  step1Btn.focus();
+  await step1Btn.dispatch("click");
+  assertStepAria(1);
+  assert.notEqual(h.document.activeElement, h.document.body, "stepper jump to step 1 must not reset focus to body");
+  assert.ok(stepBody.contains(h.document.activeElement), "stepper jump to step 1 focuses inside stepBody");
+
+  // Step 2 under my_devices has no interactive controls inside stepBody: focus falls back to stepBody itself.
+  const myBtn = modal.querySelector("#wiz-src-mode-my");
+  myBtn.focus();
+  await myBtn.dispatch("click");
+  const nextToMy = modal.querySelectorAll("button").find((b) => b.textContent === "Next");
+  nextToMy.focus();
+  await nextToMy.dispatch("click");
+  assertStepAria(2);
+  assert.equal(h.document.activeElement, stepBody, "my-devices step 2 focuses stepBody fallback instead of body");
+
+  modal.close();
+});
