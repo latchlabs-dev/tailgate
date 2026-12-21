@@ -2,10 +2,10 @@
 """Prepare a digest-pinned gateway image context from verified local artifacts."""
 import argparse
 import datetime as dt
-import hashlib
 import json
 from pathlib import Path
 import shutil
+from go_build import sha256_file, verify_component_receipt
 from tailgate import ROOT, read_json
 
 
@@ -19,18 +19,21 @@ def prepare(artifacts, platform, output):
             receipt['archive_sha256'] != entry['artifacts'][platform]['sha256']):
         raise ValueError('Client receipt differs from lock')
     binaries = dict(receipt['binary_sha256'])
-    gateway = read_json(artifacts/'tailgate-gateway.receipt.json')
-    source = ROOT/'components/gateway'
-    actual = {str(p.relative_to(source)):hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in sorted(source.rglob('*')) if p.is_file()}
-    if (gateway['platform'] != platform or gateway['source_files'] != actual or
-            gateway['go_version'] != entry['derper_build']['go_version']):
-        raise ValueError('Gateway differs from current source/toolchain')
+    gateway = verify_component_receipt(
+        ROOT,
+        artifacts,
+        'tailgate-gateway',
+        'components/gateway',
+        platform,
+        check_binary=False,
+        go_version=entry['derper_build']['go_version'],
+        message='Gateway differs from current source/toolchain',
+    )
     binaries['tailgate-gateway'] = gateway['sha256']
     if set(binaries) != {'tailscale','tailscaled','tailgate-gateway'}:
         raise ValueError('Unexpected binary receipt entries')
     for name, digest in binaries.items():
-        if hashlib.sha256((artifacts/name).read_bytes()).hexdigest() != digest:
+        if sha256_file(artifacts/name) != digest:
             raise ValueError('Binary differs from receipt: '+name)
     base = lock['validation']['gateway_base']
     created = dt.datetime.fromisoformat(base['created_at'].replace('Z','+00:00'))
