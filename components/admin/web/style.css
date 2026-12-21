@@ -177,17 +177,6 @@ summary:focus-visible {
 .health-summary.healthy::before {background:#3b9560}
 .health-summary.attention::before {background:#b88627}
 .health-summary:hover {border-color:#a7b9a8}
-.avatar {
-  width: 30px;
-  height: 30px;
-  border: 1px solid #d3d8d0;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  background: #e4eae1;
-  font-size: 12px;
-  font-weight: 700;
-}
 .tabs {
   display: flex;
   gap: 31px;
@@ -701,8 +690,6 @@ tbody tr:hover {
 .notice-danger strong {color:#863f37}
 .notice-warning {background:#fff8eb;border-color:#e7cfa0;color:#785216}
 .notice-warning strong {color:#5c3d0d}
-.devices-card-header {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.devices-card-header p {margin:0;flex:1 1 260px}
 .quarantine-status {display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}
 .quarantine-reason {font-size:12px;color:#785216}
 .device-quarantined {background:#fffdf7;border-radius:6px;padding-left:8px;padding-right:8px}
@@ -985,11 +972,6 @@ main.login-shell {
   min-height: 66px;
   flex-wrap: wrap;
 }
-.loading {
-  padding-top: 30px;
-  font-size: 14px;
-  color: var(--text-muted);
-}
 .toast {
   position: fixed;
   top: auto;
@@ -1115,37 +1097,6 @@ dialog label {
   background: #f0f3ec;
   color: #2e3826;
 }
-.platforms {
-  display: flex;
-  gap: 6px;
-  margin: 20px 0;
-}
-.platforms button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.platforms .platform-check {
-  display: none;
-}
-.platforms button[aria-pressed="true"] {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-  font-weight: 650;
-}
-.platforms button[aria-pressed="true"]:hover {
-  background: var(--accent);
-  border-color: var(--accent);
-}
-.platforms button[aria-pressed="true"] .platform-check {
-  display: inline;
-}
-@media (forced-colors: active) {
-  .platforms button[aria-pressed="true"] {
-    border: 2px solid Highlight;
-  }
-}
 dialog.drawer {
   position: fixed;
   inset: 0 0 0 auto;
@@ -1180,24 +1131,11 @@ dialog.drawer.has-footer {
 .drawer .badge {
   margin-top: 15px;
 }
-.user-initials {
-  width: 33px;
-  height: 33px;
-  background: #eef3e7;
-  border-radius: 50%;
-  display: grid;
-  place-items: center;
-  font-weight: 600;
-  color: var(--badge-neutral-text);
-  font-size: 12px;
-}
 .member-panel { max-width: 680px; }
 .member-panel textarea { display:block; width:100%; margin:10px 0 20px; border:1px solid var(--control-border); border-radius:6px; resize:vertical; }
-.member-panel .member-account { overflow-wrap:anywhere; font-size:13px; }
 .member-panel .member-steps, .member-drawer .member-steps { padding-left:22px; text-align:left; margin:16px 0; }
 .member-panel .member-steps li, .member-drawer .member-steps li { margin-bottom:14px; }
 .member-panel code, .member-drawer code, .member-confirm-copy code { overflow-wrap:anywhere; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
-.member-code-block { display:block; background:#f3f4f5; border:1px solid #d5dbd3; border-radius:6px; padding:8px 10px; margin:8px 0 10px; color:#191c1d; }
 .member-topbar { background:#f3f4f5; border-bottom:1px solid #d5dbd3; }
 .member-topbar-inner { max-width:1200px; margin:0 auto; padding:12px 24px; display:flex; align-items:center; justify-content:space-between; gap:16px; }
 .member-brand { display:inline-flex; align-items:center; gap:9px; text-decoration:none; font-size:16px; font-weight:700; letter-spacing:-0.02em; color:#15803d; }
@@ -1614,7 +1552,7 @@ dialog.drawer.has-footer {
 
 .services-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 20px; align-items: start; }
 .services-grid .card { margin: 0; min-width: 0; }
-.service-endpoint, .service-recipient { overflow-wrap: anywhere; }
+.service-endpoint { overflow-wrap: anywhere; }
 .service-card-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
 .service-card-secondary-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .service-form-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
@@ -1911,9 +1849,6 @@ td.select-col {
   .audit-pagination { flex-direction: column; align-items: flex-start; gap: 10px; }
 }
 
-.drawer-copy-row {
-  margin-top: 18px;
-}
 .drawer .drawer-summary-dl {
   margin-top: 20px;
   gap: 12px 16px;

@@ -1626,7 +1626,7 @@ test("machines table selection, bulk bar, filter clearing, and partial failure r
   assert.equal(checkboxes().length, 3, "select-all plus 2 row checkboxes");
 
   // Select first row -> indeterminate select-all and bulk bar visible with 1 selected.
-  const [selectAll, cb1, cb2] = checkboxes();
+  const [selectAll, cb1] = checkboxes();
   cb1.checked = true;
   await cb1.dispatch("change");
   assert.equal(bulkBar().hidden, false);
