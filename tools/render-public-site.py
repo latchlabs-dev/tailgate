@@ -5,7 +5,6 @@ No network, packages, live inventories, secrets, OAuth mutations or deployment.
 """
 import argparse
 import datetime
-import hashlib
 import html
 import importlib.util
 import ipaddress
@@ -15,6 +14,15 @@ import re
 import shutil
 import sys
 from urllib.parse import urlsplit
+
+try:
+    import go_build
+except ImportError:
+    _go_build_spec = importlib.util.spec_from_file_location(
+        'go_build', Path(__file__).resolve().with_name('go_build.py')
+    )
+    go_build = importlib.util.module_from_spec(_go_build_spec)
+    _go_build_spec.loader.exec_module(go_build)
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPONENT = ROOT/'components/public-site'
@@ -154,7 +162,7 @@ def render(config,output):
     errors = output/'enrollment-errors'; errors.mkdir(exist_ok=True)
     for status in enrollment.ERRORS:
         (errors/f'{status}.html').write_text(enrollment_error(c, status), encoding='utf-8')
-    files={str(p.relative_to(output)):hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(output.rglob('*')) if p.is_file()}
+    files=go_build.hash_tree(output)
     return {'pages':['/','/privacy','/terms','/support'],'assets':'/assets/',
             'enrollment_error_statuses':list(enrollment.ERRORS),'files':files}
 

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Disposable, rootless Docker controller/UI/client lab. No company configuration."""
 import argparse
-import hashlib
 import http.cookiejar
 import json
 import os
@@ -12,12 +11,12 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from go_build import build_probe, sha256_file, verify_component_receipt
 from integration import command, free_port
 from tailgate import ROOT, read_json, render
 
 
-def digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+digest = sha256_file
 
 
 def verify_artifacts(directory, admin=False):
@@ -43,13 +42,16 @@ def verify_artifacts(directory, admin=False):
             digest(directory/'derper') != receipt['sha256']):
         raise ValueError('Relay build differs from locked provenance receipt')
     if admin:
-        receipt = read_json(directory/'tailgate-admin.receipt.json')
-        source = ROOT/'components/admin'
-        actual = {str(p.relative_to(source)): digest(p) for p in sorted(source.rglob('*')) if p.is_file()}
-        if (receipt['platform'] != platform or receipt['source_files'] != actual or
-                receipt['go_version'] != entry['derper_build']['go_version'] or
-                digest(directory/'tailgate-admin') != receipt['sha256']):
-            raise ValueError('Admin binary differs from current source/build receipt')
+        verify_component_receipt(
+            ROOT,
+            directory,
+            'tailgate-admin',
+            'components/admin',
+            platform,
+            check_binary=True,
+            go_version=entry['derper_build']['go_version'],
+            message='Admin binary differs from current source/build receipt',
+        )
     return directory
 
 
@@ -61,12 +63,7 @@ def build_image(directory, output, image, admin=False):
     for name in names:
         shutil.copyfile(directory/name, output/name)
         (output/name).chmod(0o755)
-    version = read_json(ROOT/'versions.lock.json')['components']['tailscale']['derper_build']['go_version']
-    if subprocess.check_output(['go','version'], text=True).split()[2] != 'go'+version:
-        raise ValueError('Probe build requires locked Go toolchain')
-    env = dict(os.environ, GOOS='linux', GOARCH='arm64', CGO_ENABLED='0',
-               GOTOOLCHAIN='local', GOWORK='off', GOPROXY='off', GOSUMDB='off')
-    subprocess.run(['go','build','-trimpath','-o',str(output/'probe'),str(ROOT/'tools/probe.go')],env=env,check=True)
+    build_probe(ROOT, 'tools/probe.go', output/'probe')
     # Trust store contains public roots, never a production private key.
     base = read_json(ROOT/'versions.lock.json')['validation']['nginx_image']
     (output/'Dockerfile').write_text('FROM '+base+' AS roots\nFROM scratch\n'

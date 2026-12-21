@@ -16,6 +16,7 @@ import time
 import urllib.request
 import ssl
 from urllib.parse import urlsplit
+from go_build import build_probe
 from tailgate import ROOT, read_json, render
 from prefix_migration import renumber
 
@@ -80,12 +81,7 @@ def run(artifacts, example='pilot'):
         for name in ('headscale','tailscale','tailscaled','derper','lego'):
             shutil.copyfile(artifacts/name,image_dir/name);(image_dir/name).chmod(0o755)
         for path in (cert/'ca.key',cert/'server.key'):path.chmod(0o600)
-        version=lock['components']['tailscale']['derper_build']['go_version']
-        if subprocess.check_output(['go','version'],text=True).split()[2]!='go'+version:
-            raise ValueError('Probe build requires locked Go toolchain')
-        env=dict(os.environ,GOOS='linux',GOARCH='arm64',CGO_ENABLED='0',GOTOOLCHAIN='local',GOWORK='off',
-                 GOPROXY='off',GOSUMDB='off')
-        subprocess.run(['go','build','-trimpath','-o',str(image_dir/'probe'),str(ROOT/'tools/probe.go')],env=env,check=True)
+        build_probe(ROOT, 'tools/probe.go', image_dir/'probe')
         (image_dir/'Dockerfile').write_text('FROM scratch\nCOPY headscale tailscale tailscaled derper lego probe /bin/\nUSER 65532:65532\nENTRYPOINT ["/bin/headscale"]\n')
         image='tailgate-test-binaries:'+suffix
         try:
