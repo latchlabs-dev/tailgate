@@ -552,13 +552,33 @@ async function request(
     if (response.status === 304) {
       return returnMeta ? { notModified: true, etag, value: null } : null;
     }
-    const value = await response.json();
-    if (!revokeSession && epoch !== authEpoch) throw new StaleRequest();
     if (response.status === 401 && path !== "/api/login") {
       if (!revokeSession) await showLogin();
       throw new Error("Sign in to continue");
     }
-    if (!response.ok) throw new Error(value.error || "The request failed");
+    const contentType = response.headers?.get?.("Content-Type") || "";
+    const expectsJSON = !contentType || /\bjson\b/i.test(contentType);
+    let value = null;
+    let parsedJSON = false;
+    if (expectsJSON) {
+      try {
+        value = await response.json();
+        parsedJSON = true;
+      } catch {
+        value = null;
+      }
+    }
+    if (!revokeSession && epoch !== authEpoch) throw new StaleRequest();
+    if (!response.ok) {
+      const serverError =
+        value && typeof value === "object" && typeof value.error === "string"
+          ? value.error
+          : "";
+      throw new Error(serverError || `Request failed (HTTP ${response.status})`);
+    }
+    if (!parsedJSON) {
+      throw new Error(`Unexpected response from server (HTTP ${response.status})`);
+    }
     return returnMeta ? { notModified: false, etag, value } : value;
   } finally {
     pendingRequests.delete(controller);
@@ -10327,8 +10347,7 @@ async function refresh({ background = false } = {}) {
       return;
     }
     if (!data) {
-      await showLogin();
-      document.querySelector(".login-error").textContent = e.message;
+      showBootError(e.message);
     } else if (!document.querySelector(".login")) {
       pendingFocusRestore = null;
       showRefreshBanner(e.message);
@@ -10427,7 +10446,44 @@ async function showLogin() {
   main.replaceChildren(form);
   input.focus();
 }
-document.querySelector("#signout").addEventListener("click", async () => {
+function showBootError(message) {
+  setConsoleVisible(false);
+  const epoch = authEpoch;
+  const retry = button("Retry", "primary", () => {
+    if (epoch !== authEpoch || signingOut || retry.disabled) return;
+    retry.disabled = true;
+    refresh();
+  });
+  const signOutBtn = button("Sign out", "quiet", () => {
+    if (epoch !== authEpoch || signingOut) return;
+    signOut();
+  });
+  retry.disabled = signingOut;
+  signOutBtn.disabled = signingOut;
+  main.replaceChildren(
+    el(
+      "div",
+      { class: "login" },
+      loginBrand(),
+      el("h1", {}, "Could not load Tailgate"),
+      el(
+        "p",
+        {},
+        "Your session is still active. Retry loading the console or sign out.",
+      ),
+      el(
+        "div",
+        { class: "login-error", role: "alert" },
+        message || "The request failed",
+      ),
+      retry,
+      signOutBtn,
+      informationLinks(),
+    ),
+  );
+  retry.focus();
+}
+async function signOut() {
   if (signingOut) return;
   signingOut = true;
   // Capture the old CSRF/cookie before clearing; never permit a new login to
@@ -10446,7 +10502,8 @@ document.querySelector("#signout").addEventListener("click", async () => {
     const submit = document.querySelector(".login .primary");
     if (submit) submit.disabled = false;
   }
-});
+}
+document.querySelector("#signout").addEventListener("click", signOut);
 document.querySelector("#global-refresh")?.addEventListener("click", async () => {
   if (!data) return;
   const btn = document.querySelector("#global-refresh");
