@@ -1528,3 +1528,67 @@ func TestWorkflowDeviceApproveStoreWriteFailureLeavesStateUnchanged(t *testing.T
 		t.Fatalf("expected audit count to remain %d after failed store.write, got %d", origAudit, gotAudit)
 	}
 }
+
+func TestQueueProposalLockedInvariants(t *testing.T) {
+	t.Run("enforces 128 pending limit and preserves state", func(t *testing.T) {
+		f := newApprovalFixture(t)
+		w := f.a.workflow
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		for i := range 128 {
+			w.state.Proposals = append(w.state.Proposals, accessProposal{
+				ID:     fmt.Sprintf("pending-%d", i),
+				Status: "pending",
+				Actor:  "admin",
+			})
+		}
+		origAudit := len(w.state.Audit)
+		err := w.queueProposalLocked(accessProposal{ID: "overflow", Status: "pending", Actor: "admin"}, "proposed", "custom capacity error")
+		if err == nil || err.Error() != "pending proposal limit reached" {
+			t.Fatalf("expected pending proposal limit reached, got %v", err)
+		}
+		if len(w.state.Proposals) != 128 || len(w.state.Audit) != origAudit {
+			t.Fatalf("state mutated on pending limit rejection: proposals=%d audit=%d", len(w.state.Proposals), len(w.state.Audit))
+		}
+	})
+
+	t.Run("enforces 512 audit cap and custom capacity error", func(t *testing.T) {
+		f := newApprovalFixture(t)
+		w := f.a.workflow
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		for i := range 512 {
+			w.state.Audit = append(w.state.Audit, workflowAudit{Action: fmt.Sprintf("old-%d", i)})
+		}
+		if err := w.queueProposalLocked(accessProposal{ID: "p-1", Status: "pending", Actor: "alice"}, "inventory policy proposed", "inventory policy proposal exceeds approval ledger capacity"); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(w.state.Audit) != 512 {
+			t.Fatalf("expected audit log capped at 512, got %d", len(w.state.Audit))
+		}
+		last := w.state.Audit[len(w.state.Audit)-1]
+		if last.Action != "inventory policy proposed" || last.Actor != "alice" || last.Proposal != "p-1" {
+			t.Fatalf("unexpected last audit entry: %+v", last)
+		}
+
+		// Fill ledger with pending proposals so pruning cannot free space.
+		pad := strings.Repeat("z", 60*1024)
+		for i := range 40 {
+			w.state.Proposals = append(w.state.Proposals, accessProposal{
+				ID:      fmt.Sprintf("big-pending-%d", i),
+				Status:  "pending",
+				Comment: pad,
+				Actor:   "admin",
+			})
+		}
+		beforeProposals := len(w.state.Proposals)
+		beforeLastAction := w.state.Audit[len(w.state.Audit)-1].Action
+		err := w.queueProposalLocked(accessProposal{ID: "p-2", Status: "pending", Actor: "alice"}, "taxonomy proposed", "taxonomy proposal exceeds approval ledger capacity")
+		if err == nil || err.Error() != "taxonomy proposal exceeds approval ledger capacity" {
+			t.Fatalf("expected custom capacity error string, got %v", err)
+		}
+		if len(w.state.Proposals) != beforeProposals || w.state.Audit[len(w.state.Audit)-1].Action != beforeLastAction {
+			t.Fatalf("state mutated after ledger capacity failure")
+		}
+	})
+}

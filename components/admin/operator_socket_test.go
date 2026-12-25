@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -540,5 +541,126 @@ func TestOperatorOfflineEmergencyFallbackAndLockConflict(t *testing.T) {
 	}
 	if applied.Status != "approved" || len(applied.Plan.Devices) != 2 || len(applied.Plan.Grants) != 1 {
 		t.Fatalf("unexpected offline apply result: %+v", applied)
+	}
+}
+
+func TestOperatorRequestPrunesNonPendingAndLedgerBudget(t *testing.T) {
+	t.Run("prunes non-pending at 128 proposals", func(t *testing.T) {
+		f := newApprovalFixture(t)
+		for i := range 128 {
+			f.a.workflow.state.Proposals = append(f.a.workflow.state.Proposals, accessProposal{
+				ID:     fmt.Sprintf("done-%d", i),
+				Status: "approved",
+				Actor:  "admin",
+			})
+		}
+		review, err := f.a.executeOperatorRequest(context.Background(), operatorRequest{
+			Actor:   "operator:oncall",
+			Plan:    fixturePlan(),
+			Comment: "Apply with 128 historical proposals",
+		}, false)
+		if err != nil {
+			t.Fatalf("dry-run failed: %v", err)
+		}
+		res, err := f.a.executeOperatorRequest(context.Background(), operatorRequest{
+			Actor:     "operator:oncall",
+			Plan:      fixturePlan(),
+			Comment:   "Apply with 128 historical proposals",
+			Revision:  review["revision"].(uint64),
+			Inventory: review["inventory"].(string),
+		}, true)
+		if err != nil {
+			t.Fatalf("executeOperatorRequest failed with 128 non-pending proposals: %v", err)
+		}
+		if res["status"] != "approved" {
+			t.Fatalf("expected approved status, got %+v", res)
+		}
+		if len(f.a.workflow.state.Proposals) != 1 {
+			t.Fatalf("expected 128 non-pending proposals to be pruned leaving 1 applied proposal, got %d", len(f.a.workflow.state.Proposals))
+		}
+	})
+
+	t.Run("prunes non-pending for ledger byte budget", func(t *testing.T) {
+		f := newApprovalFixture(t)
+		pad := strings.Repeat("y", 60*1024)
+		for i := range 40 {
+			f.a.workflow.state.Proposals = append(f.a.workflow.state.Proposals, accessProposal{
+				ID:      fmt.Sprintf("big-%d", i),
+				Status:  "approved",
+				Comment: pad,
+				Actor:   "admin",
+			})
+		}
+		beforeCount := len(f.a.workflow.state.Proposals)
+		review, err := f.a.executeOperatorRequest(context.Background(), operatorRequest{
+			Actor:   "operator:oncall",
+			Plan:    fixturePlan(),
+			Comment: "Apply under ledger byte budget pressure",
+		}, false)
+		if err != nil {
+			t.Fatalf("dry-run failed: %v", err)
+		}
+		res, err := f.a.executeOperatorRequest(context.Background(), operatorRequest{
+			Actor:     "operator:oncall",
+			Plan:      fixturePlan(),
+			Comment:   "Apply under ledger byte budget pressure",
+			Revision:  review["revision"].(uint64),
+			Inventory: review["inventory"].(string),
+		}, true)
+		if err != nil {
+			t.Fatalf("executeOperatorRequest failed under ledger budget pressure: %v", err)
+		}
+		if res["status"] != "approved" {
+			t.Fatalf("expected approved status, got %+v", res)
+		}
+		if len(f.a.workflow.state.Proposals) >= beforeCount {
+			t.Fatalf("expected non-pending proposals to be pruned for ledger budget: before=%d after=%d", beforeCount, len(f.a.workflow.state.Proposals))
+		}
+	})
+}
+
+func TestOperatorRequestRollsBackOnWriteError(t *testing.T) {
+	f := newApprovalFixture(t)
+	review, err := f.a.executeOperatorRequest(context.Background(), operatorRequest{
+		Actor:   "operator:oncall",
+		Plan:    fixturePlan(),
+		Comment: "Rollback check on store write error",
+	}, false)
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+
+	f.a.workflow.mu.Lock()
+	origStorePath := f.a.workflow.store.path
+	origProposals := len(f.a.workflow.state.Proposals)
+	origAudit := len(f.a.workflow.state.Audit)
+	f.a.workflow.store.path = filepath.Join(t.TempDir(), "missing-dir", "state.json")
+	f.a.workflow.mu.Unlock()
+	t.Cleanup(func() {
+		f.a.workflow.mu.Lock()
+		f.a.workflow.store.path = origStorePath
+		f.a.workflow.mu.Unlock()
+	})
+
+	_, err = f.a.executeOperatorRequest(context.Background(), operatorRequest{
+		Actor:     "operator:oncall",
+		Plan:      fixturePlan(),
+		Comment:   "Rollback check on store write error",
+		Revision:  review["revision"].(uint64),
+		Inventory: review["inventory"].(string),
+	}, true)
+	if err == nil {
+		t.Fatal("expected executeOperatorRequest to fail when store.write fails")
+	}
+
+	f.a.workflow.mu.RLock()
+	gotProposals := len(f.a.workflow.state.Proposals)
+	gotAudit := len(f.a.workflow.state.Audit)
+	f.a.workflow.mu.RUnlock()
+	if gotProposals != origProposals {
+		t.Fatalf("expected proposals count to remain %d after failed store.write, got %d", origProposals, gotProposals)
+	}
+	if gotAudit != origAudit {
+		t.Fatalf("expected audit count to remain %d after failed store.write, got %d", origAudit, gotAudit)
 	}
 }

@@ -660,31 +660,15 @@ func (a *app) proposeRollback(ctx context.Context, targetRevision uint64, revisi
 	dynDiff := diffDynamicPolicies(currentDyn, nextDyn)
 	taxDiffs := w.taxonomyProposalDiffs(taxChanges)
 
-	candidate, err := cloneWorkflowState(w.state)
-	if err != nil {
-		return rollbackProposalResult{}, errors.New("rollback proposal unavailable")
-	}
-	if len(candidate.Proposals) >= 128 {
-		pruned := make([]accessProposal, 0, len(candidate.Proposals))
-		for _, p := range candidate.Proposals {
-			if p.Status == "pending" {
-				pruned = append(pruned, p)
-			}
-		}
-		candidate.Proposals = pruned
-	}
-	if len(candidate.Proposals) >= 128 {
-		return rollbackProposalResult{}, errors.New("pending proposal limit reached")
-	}
 	comment = strings.TrimSpace(comment)
 	if comment == "" {
 		comment = fmt.Sprintf("Rollback dynamic policy & taxonomy to revision %d", targetRevision)
 	}
 	id := randomToken()
 	polCopy := cloneDynamicPolicy(nextDyn)
-	candidate.Proposals = append(candidate.Proposals, accessProposal{
+	proposal := accessProposal{
 		ID:                     id,
-		Revision:               candidate.Revision,
+		Revision:               w.state.Revision,
 		Inventory:              inventory,
 		Plan:                   nextPlan,
 		DynamicPolicy:          &polCopy,
@@ -697,15 +681,10 @@ func (a *app) proposeRollback(ctx context.Context, targetRevision uint64, revisi
 		Status:                 "pending",
 		CreatedAt:              nowRFC,
 		Actor:                  who,
-	})
-	recordWorkflowAudit(&candidate, who, fmt.Sprintf("rollback proposed (to revision %d)", targetRevision), id)
-	if err = pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); err != nil {
-		return rollbackProposalResult{}, errors.New("rollback proposal exceeds approval ledger capacity")
 	}
-	if err = w.store.write(candidate); err != nil {
+	if err = w.queueProposalLocked(proposal, fmt.Sprintf("rollback proposed (to revision %d)", targetRevision), "rollback proposal exceeds approval ledger capacity"); err != nil {
 		return rollbackProposalResult{}, err
 	}
-	w.state = candidate
 	return rollbackProposalResult{
 		ProposalID:       id,
 		RollbackRevision: targetRevision,

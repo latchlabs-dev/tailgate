@@ -601,31 +601,15 @@ func (a *app) deleteService(ctx context.Context, dst, port string, revision uint
 // Caller must hold a.workflow.mu.
 func (a *app) appendServiceProposalLocked(plan accessPlan, userAccess []userServiceAccess, clearUserAccess bool, services []serviceDefinition, clearServices bool, migration *serviceAutoAccessSync, inventory, comment, who string) (serviceMutationResult, error) {
 	w := a.workflow
-	candidate, err := cloneWorkflowState(w.state)
-	if err != nil {
-		return serviceMutationResult{}, errors.New("service proposal unavailable")
-	}
-	if len(candidate.Proposals) >= 128 {
-		pruned := []accessProposal{}
-		for _, p := range candidate.Proposals {
-			if p.Status == "pending" {
-				pruned = append(pruned, p)
-			}
-		}
-		candidate.Proposals = pruned
-	}
-	if len(candidate.Proposals) >= 128 {
-		return serviceMutationResult{}, errors.New("pending proposal limit reached")
-	}
 	id := randomToken()
 	addedEdges, removedEdges := diffPlanEdges(w.state.Plan, plan)
 	var proposalServices []serviceDefinition
 	if len(services) > 0 {
 		proposalServices = services
 	}
-	candidate.Proposals = append(candidate.Proposals, accessProposal{
+	proposal := accessProposal{
 		ID:               id,
-		Revision:         candidate.Revision,
+		Revision:         w.state.Revision,
 		Inventory:        inventory,
 		Plan:             plan,
 		UserAccess:       userAccess,
@@ -637,15 +621,10 @@ func (a *app) appendServiceProposalLocked(plan accessPlan, userAccess []userServ
 		Status:           "pending",
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
 		Actor:            who,
-	})
-	recordWorkflowAudit(&candidate, who, "proposed", id)
-	if err := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); err != nil {
-		return serviceMutationResult{}, errors.New("proposal exceeds approval ledger capacity")
 	}
-	if err := w.store.write(candidate); err != nil {
+	if err := w.queueProposalLocked(proposal, "proposed", "proposal exceeds approval ledger capacity"); err != nil {
 		return serviceMutationResult{}, err
 	}
-	w.state = candidate
 	return serviceMutationResult{
 		ProposalID:   id,
 		AddedEdges:   addedEdges,

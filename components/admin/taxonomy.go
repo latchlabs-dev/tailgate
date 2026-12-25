@@ -561,23 +561,6 @@ func (a *app) proposeTaxonomyChanges(ctx context.Context, rawChanges []taxonomyC
 		return taxonomyProposalResult{}, err
 	}
 
-	candidate, err := cloneWorkflowState(w.state)
-	if err != nil {
-		return taxonomyProposalResult{}, errors.New("taxonomy proposal unavailable")
-	}
-	if len(candidate.Proposals) >= 128 {
-		pruned := make([]accessProposal, 0, len(candidate.Proposals))
-		for _, p := range candidate.Proposals {
-			if p.Status == "pending" {
-				pruned = append(pruned, p)
-			}
-		}
-		candidate.Proposals = pruned
-	}
-	if len(candidate.Proposals) >= 128 {
-		return taxonomyProposalResult{}, errors.New("pending proposal limit reached")
-	}
-
 	comment = strings.TrimSpace(comment)
 	if comment == "" {
 		if privilegedOnly {
@@ -614,9 +597,9 @@ func (a *app) proposeTaxonomyChanges(ctx context.Context, rawChanges []taxonomyC
 	projectedSSH := mergeSSHStatuses(sim.sshAccessProjected(nextPlan, nodes), afterDyn.SSHStatuses)
 	taxDiffs := w.taxonomyProposalDiffs(resolved)
 
-	candidate.Proposals = append(candidate.Proposals, accessProposal{
+	proposal := accessProposal{
 		ID:               id,
-		Revision:         candidate.Revision,
+		Revision:         w.state.Revision,
 		Inventory:        inventory,
 		Plan:             nextPlan,
 		TaxonomyChanges:  resolved,
@@ -626,21 +609,16 @@ func (a *app) proposeTaxonomyChanges(ctx context.Context, rawChanges []taxonomyC
 		Status:           "pending",
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
 		Actor:            who,
-	})
+	}
 	action := "taxonomy proposed"
 	if privilegedOnly {
 		action = "privileged access proposed"
 	} else if privImpact {
 		action = "privileged taxonomy proposed"
 	}
-	recordWorkflowAudit(&candidate, who, action, id)
-	if err = pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); err != nil {
-		return taxonomyProposalResult{}, errors.New("taxonomy proposal exceeds approval ledger capacity")
-	}
-	if err = w.store.write(candidate); err != nil {
+	if err = w.queueProposalLocked(proposal, action, "taxonomy proposal exceeds approval ledger capacity"); err != nil {
 		return taxonomyProposalResult{}, err
 	}
-	w.state = candidate
 	return taxonomyProposalResult{
 		ProposalID:       id,
 		TaxonomyDiffs:    taxDiffs,

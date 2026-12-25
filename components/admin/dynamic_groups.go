@@ -1662,22 +1662,6 @@ func (a *app) proposeDynamicPolicy(ctx context.Context, rawPolicy *dynamicPolicy
 	dynDiff := diffDynamicPolicies(current, normalized)
 	projectedSSH := mergeSSHStatuses(w.sshAccessProjected(w.state.Plan, nodes), afterCompiled.SSHStatuses)
 
-	candidate, err := cloneWorkflowState(w.state)
-	if err != nil {
-		return dynamicProposalResult{}, errors.New("dynamic policy proposal unavailable")
-	}
-	if len(candidate.Proposals) >= 128 {
-		pruned := make([]accessProposal, 0, len(candidate.Proposals))
-		for _, p := range candidate.Proposals {
-			if p.Status == "pending" {
-				pruned = append(pruned, p)
-			}
-		}
-		candidate.Proposals = pruned
-	}
-	if len(candidate.Proposals) >= 128 {
-		return dynamicProposalResult{}, errors.New("pending proposal limit reached")
-	}
 	comment = strings.TrimSpace(comment)
 	if comment == "" {
 		if privilegedOnly {
@@ -1688,9 +1672,9 @@ func (a *app) proposeDynamicPolicy(ctx context.Context, rawPolicy *dynamicPolicy
 	}
 	id := randomToken()
 	polCopy := cloneDynamicPolicy(normalized)
-	candidate.Proposals = append(candidate.Proposals, accessProposal{
+	proposal := accessProposal{
 		ID:             id,
-		Revision:       candidate.Revision,
+		Revision:       w.state.Revision,
 		Inventory:      inventory,
 		Plan:           copyPlan(w.state.Plan),
 		DynamicPolicy:  &polCopy,
@@ -1699,19 +1683,14 @@ func (a *app) proposeDynamicPolicy(ctx context.Context, rawPolicy *dynamicPolicy
 		Status:         "pending",
 		CreatedAt:      time.Now().UTC().Format(time.RFC3339),
 		Actor:          who,
-	})
+	}
 	action := "dynamic policy proposed"
 	if privilegedOnly {
 		action = "privileged dynamic policy proposed"
 	}
-	recordWorkflowAudit(&candidate, who, action, id)
-	if err = pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); err != nil {
-		return dynamicProposalResult{}, errors.New("dynamic policy proposal exceeds approval ledger capacity")
-	}
-	if err = w.store.write(candidate); err != nil {
+	if err = w.queueProposalLocked(proposal, action, "dynamic policy proposal exceeds approval ledger capacity"); err != nil {
 		return dynamicProposalResult{}, err
 	}
-	w.state = candidate
 	return dynamicProposalResult{
 		ProposalID:     id,
 		DynamicDiff:    dynDiff,
