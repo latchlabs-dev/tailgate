@@ -378,6 +378,15 @@ function harness({ fakeTimers = false } = {}) {
             return value;
           },
         }),
+        replyRaw: (body, status = 200, headers = null) => resolve({
+          status,
+          ok: status >= 200 && status < 300,
+          ...(headers ? { headers: new Headers(headers) } : {}),
+          json: async () => {
+            if (status === 304) throw new Error("json() must not be called on 304 Not Modified");
+            return JSON.parse(body);
+          },
+        }),
       });
     }),
   };
@@ -695,16 +704,50 @@ test("an authenticated session reveals chrome only after its current snapshot ar
   assertSignedOut(h);
 });
 
-test("a failed initial snapshot returns to login without exposing authenticated chrome", async () => {
+test("a failed initial snapshot shows boot error recovery without exposing console chrome and supports retry and sign out", async () => {
   const h = harness();
   h.take("/api/session").reply({ authenticated: true, demo: false, csrf: "current-csrf", authMode: "google" });
   await settle();
   assertConsoleHidden(h);
+  const epochBefore = h.run("authEpoch");
   h.take("/api/snapshot").reply({ error: "Network data is unavailable" }, 503);
   await settle();
-  assertSignedOut(h);
+  assertConsoleHidden(h);
+  assert.ok(h.document.querySelector(".login"));
   assert.ok(h.document.querySelector(".login-error").textContent.includes("Network data is unavailable"));
   assert.equal(h.document.querySelector("#login-token"), null);
+  assert.equal(h.run("csrf"), "current-csrf");
+  assert.equal(h.run("authEpoch"), epochBefore);
+
+  // Retry reloads /api/snapshot into the console
+  const retryBtn = h.element("main").querySelectorAll("button").find((b) => b.textContent === "Retry");
+  assert.ok(retryBtn, "expected Retry button on boot error card");
+  retryBtn.dispatch("click");
+  await settle();
+  h.take("/api/snapshot").reply(JSON.parse(JSON.stringify(privateSnapshot)));
+  await settle();
+  h.take("/api/preauth-keys").reply({ preAuthKeys: [] });
+  await settle();
+  assertConsoleVisible(h);
+  assert.equal(h.run("csrf"), "current-csrf");
+
+  // Boot error Sign out returns to login and sends preserved CSRF to /api/logout
+  const h2 = harness();
+  h2.take("/api/session").reply({ authenticated: true, demo: false, csrf: "boot-csrf", authMode: "google" });
+  await settle();
+  h2.take("/api/snapshot").reply({ error: "Upstream unavailable" }, 503);
+  await settle();
+  assertConsoleHidden(h2);
+  assert.equal(h2.run("csrf"), "boot-csrf");
+  const signOutBtn = h2.element("main").querySelectorAll("button").find((b) => b.textContent === "Sign out");
+  assert.ok(signOutBtn, "expected Sign out button on boot error card");
+  const signingOut = signOutBtn.dispatch("click");
+  assertSignedOut(h2);
+  const logoutReq = h2.take("/api/logout");
+  assert.equal(logoutReq.options.headers["X-CSRF-Token"], "boot-csrf");
+  logoutReq.reply({ ok: true });
+  await signingOut;
+  assertSignedOut(h2);
 });
 
 test("a failed token sign-in leaves all console controls hidden", async () => {
@@ -7561,4 +7604,178 @@ test("Guided autogroup wizard bundles inline identity group, dynamic group, port
   assert.match(modal.textContent, /Matches 1 approved device/);
   assert.match(modal.textContent, /alpha-uat-1/);
   modal.close();
+});
+
+test("app.js guards non-JSON 502, malformed 200 JSON, and non-JSON 401 responses without surfacing SyntaxError", async () => {
+  // 1. HTML 502 on initial /api/snapshot shows clear HTTP 502 error in boot error card
+  const h502 = harness();
+  h502.take("/api/session").reply({ authenticated: true, demo: false, csrf: "csrf-502", authMode: "token" });
+  await settle();
+  h502.take("/api/snapshot").replyRaw("<html><body>502 Bad Gateway</body></html>", 502, {
+    "Content-Type": "text/html; charset=utf-8",
+  });
+  await settle();
+  assertConsoleHidden(h502);
+  assert.equal(h502.run("csrf"), "csrf-502");
+  const err502 = h502.document.querySelector(".login-error").textContent;
+  assert.match(err502, /HTTP 502/);
+  assert.doesNotMatch(err502, /SyntaxError|Unexpected token/);
+
+  // 2. Malformed JSON 200 on initial /api/snapshot shows clear HTTP 200 error in boot error card
+  const h200 = harness();
+  h200.take("/api/session").reply({ authenticated: true, demo: false, csrf: "csrf-200", authMode: "token" });
+  await settle();
+  h200.take("/api/snapshot").replyRaw("{broken json", 200, {
+    "Content-Type": "application/json",
+  });
+  await settle();
+  assertConsoleHidden(h200);
+  assert.equal(h200.run("csrf"), "csrf-200");
+  const err200 = h200.document.querySelector(".login-error").textContent;
+  assert.match(err200, /HTTP 200/);
+  assert.doesNotMatch(err200, /SyntaxError|Unexpected token/);
+
+  // 3. Non-JSON 401 on initial /api/snapshot still triggers showLogin() and clears state
+  const h401 = harness();
+  h401.take("/api/session").reply({ authenticated: true, demo: false, csrf: "csrf-401", authMode: "token" });
+  await settle();
+  h401.take("/api/snapshot").replyRaw("<html><body>Unauthorized</body></html>", 401, {
+    "Content-Type": "text/html",
+  });
+  await settle();
+  assertSignedOut(h401);
+  assert.ok(h401.document.querySelector("#login-token"), "expected sign-in form rather than boot error card on 401");
+  assert.equal(h401.element("main").querySelectorAll("button").find((b) => b.textContent === "Retry"), undefined);
+});
+
+test("member.js guards non-JSON 502, malformed 200 JSON, and non-JSON 401 responses without surfacing SyntaxError", async () => {
+  const createMemberHarness = () => {
+    const memberHeader = new Element("header");
+    memberHeader.setAttribute("id", "member-header");
+    const memberMain = new Element("main");
+    memberMain.setAttribute("id", "member-main");
+    const toastEl = new Element("div");
+    toastEl.setAttribute("id", "toast");
+    toastEl.hidden = true;
+    const root = new Element("div");
+    root.append(memberHeader, memberMain, toastEl);
+    const document = {
+      body: root,
+      createElement: (tag) => new Element(tag),
+      createTextNode: (text) => {
+        const node = new DOMNode();
+        node.textContent = text;
+        return node;
+      },
+      querySelector: (selector) => root.querySelector(selector),
+      querySelectorAll: (selector) => root.querySelectorAll(selector),
+      activeElement: null,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const requests = [];
+    const timers = new Set();
+    const context = createContext({
+      document,
+      Node: DOMNode,
+      window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+      location: { reload() {} },
+      navigator: {
+        userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+        clipboard: { writeText: async () => {} },
+      },
+      AbortController,
+      setTimeout: (fn, ms) => {
+        const id = setTimeout(fn, ms);
+        timers.add(id);
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+        clearTimeout(id);
+      },
+      fetch: (path, options) => new Promise((resolve, reject) => {
+        requests.push({
+          path,
+          options,
+          fail: reject,
+          reply: (value, status = 200, headers = null) => resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            ...(headers ? { headers: new Headers(headers) } : {}),
+            json: async () => value,
+          }),
+          replyRaw: (body, status = 200, headers = null) => resolve({
+            status,
+            ok: status >= 200 && status < 300,
+            ...(headers ? { headers: new Headers(headers) } : {}),
+            json: async () => JSON.parse(body),
+          }),
+        });
+      }),
+    });
+    runInContext(onboardingSource, context, { filename: "onboarding.js" });
+    runInContext(memberSource, context, { filename: "member.js" });
+    const take = (path) => {
+      const idx = requests.findIndex((r) => r.path === path);
+      assert.notEqual(idx, -1, `Expected ${path}`);
+      return requests.splice(idx, 1)[0];
+    };
+    return {
+      memberMain,
+      take,
+      run: (code) => runInContext(code, context),
+      cleanup: () => { for (const id of timers) clearTimeout(id); },
+    };
+  };
+
+  // 1. HTML 502 on /api/member shows clear HTTP 502 error in member boot alert
+  const m502 = createMemberHarness();
+  try {
+    m502.take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+    await settle();
+    m502.take("/api/member").replyRaw("<html><body>502 Bad Gateway</body></html>", 502, {
+      "Content-Type": "text/html; charset=utf-8",
+    });
+    await settle();
+    const err502 = m502.memberMain.querySelector(".login-error").textContent;
+    assert.match(err502, /HTTP 502/);
+    assert.doesNotMatch(err502, /SyntaxError|Unexpected token/);
+  } finally {
+    m502.cleanup();
+  }
+
+  // 2. Malformed JSON 200 on /api/member shows clear HTTP 200 error
+  const m200 = createMemberHarness();
+  try {
+    m200.take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+    await settle();
+    m200.take("/api/member").replyRaw("{not valid json", 200, {
+      "Content-Type": "application/json",
+    });
+    await settle();
+    const err200 = m200.memberMain.querySelector(".login-error").textContent;
+    assert.match(err200, /HTTP 200/);
+    assert.doesNotMatch(err200, /SyntaxError|Unexpected token/);
+  } finally {
+    m200.cleanup();
+  }
+
+  // 3. Non-JSON 401 on /api/member signs the member out cleanly without throwing SyntaxError
+  const m401 = createMemberHarness();
+  try {
+    m401.take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+    await settle();
+    m401.take("/api/member").replyRaw("", 401, {
+      "Content-Type": "text/plain",
+    });
+    await settle();
+    assert.equal(m401.run("signedIn"), false);
+    assert.equal(m401.run("csrf"), "");
+    assert.ok(m401.memberMain.textContent.includes("Get started"));
+    assert.ok(m401.memberMain.querySelector(".google-signin"));
+    assert.equal(m401.memberMain.querySelector(".login-error"), null);
+  } finally {
+    m401.cleanup();
+  }
 });
