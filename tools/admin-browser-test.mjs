@@ -423,6 +423,105 @@ function harness({ fakeTimers = false } = {}) {
     },
   };
 }
+function memberPortalHarness({
+  userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+  fetch: customFetch,
+  clipboard,
+} = {}) {
+  const root = new Element("body");
+  const document = {
+    title: "Get started · Tailgate",
+    body: root,
+    activeElement: root,
+    querySelector: (selector) => root.querySelector(selector),
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
+    createElement: (tag) => {
+      const node = new Element(tag);
+      node._doc = document;
+      return node;
+    },
+    createTextNode: (text) => {
+      const node = new DOMNode();
+      node.textContent = text;
+      return node;
+    },
+    createRange: () => ({ selectNodeContents() {} }),
+  };
+  root._doc = document;
+  const memberHeader = document.createElement("div");
+  memberHeader.setAttribute("id", "member-header");
+  const memberMain = document.createElement("main");
+  memberMain.setAttribute("id", "member-main");
+  const toastEl = document.createElement("div");
+  toastEl.setAttribute("id", "toast");
+  toastEl.setAttribute("role", "status");
+  toastEl.hidden = true;
+  root.append(memberHeader, memberMain, toastEl);
+
+  const copied = [];
+  const requests = [];
+  const timers = new Set();
+  const defaultFetch = (path, options) => new Promise((resolve, reject) => {
+    requests.push({
+      path,
+      options,
+      fail: reject,
+      reply: (value, status = 200) => resolve({
+        status,
+        ok: status >= 200 && status < 300,
+        json: async () => value,
+      }),
+    });
+  });
+  const context = createContext({
+    document,
+    Node: DOMNode,
+    URL,
+    window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
+    location: { reload() {} },
+    navigator: {
+      userAgent,
+      clipboard: clipboard !== undefined ? clipboard : { writeText: async (value) => { copied.push(value); } },
+    },
+    AbortController,
+    setTimeout: (fn, ms, ...args) => {
+      const handle = setTimeout((...cbArgs) => {
+        timers.delete(handle);
+        fn(...cbArgs);
+      }, ms, ...args);
+      handle.unref?.();
+      timers.add(handle);
+      return handle;
+    },
+    clearTimeout: (handle) => {
+      timers.delete(handle);
+      clearTimeout(handle);
+    },
+    fetch: customFetch !== undefined ? customFetch : defaultFetch,
+  });
+  runInContext(onboardingSource, context, { filename: "onboarding.js" });
+  runInContext(memberSource, context, { filename: "member.js" });
+
+  const take = (path) => {
+    const idx = requests.findIndex((r) => r.path === path);
+    assert.notEqual(idx, -1, `Expected ${path}`);
+    return requests.splice(idx, 1)[0];
+  };
+
+  return {
+    root,
+    document,
+    memberMain,
+    toastEl,
+    copied,
+    requests,
+    take,
+    cleanup() {
+      for (const handle of timers) clearTimeout(handle);
+      timers.clear();
+    },
+  };
+}
 const privateSnapshot = {
   demo: false,
   writes: true,
@@ -1772,404 +1871,191 @@ test("shared onboarding module detects OS with macOS fallback and wires admin ad
 });
 
 test("approved member /start view renders shared 5-OS onboarding in setup drawer and enriched device status rows", async () => {
-  const root = new Element("body");
-  const document = {
-    title: "Get started · Tailgate",
-    body: root,
-    activeElement: root,
-    querySelector: (selector) => root.querySelector(selector),
-    querySelectorAll: (selector) => root.querySelectorAll(selector),
-    createElement: (tag) => {
-      const node = new Element(tag);
-      node._doc = document;
-      return node;
-    },
-    createTextNode: (text) => {
-      const node = new DOMNode();
-      node.textContent = text;
-      return node;
-    },
-    createRange: () => ({ selectNodeContents() {} }),
-  };
-  root._doc = document;
-  const memberHeader = document.createElement("div");
-  memberHeader.setAttribute("id", "member-header");
-  const memberMain = document.createElement("main");
-  memberMain.setAttribute("id", "member-main");
-  const toastEl = document.createElement("div");
-  toastEl.setAttribute("id", "toast");
-  toastEl.setAttribute("role", "status");
-  toastEl.hidden = true;
-  root.append(memberHeader, memberMain, toastEl);
+  const { root, memberMain, toastEl, copied, take, cleanup } = memberPortalHarness();
+  try {
+    take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+    await settle();
+    take("/api/member").reply({
+      email: "alex@example.com",
+      approved: true,
+      controlURL: "https://control.example.com",
+      requests: [{ id: "req-1", status: "approved", auto_access: { service: "Grafana" } }],
+      services: [{ name: "Grafana", port: "tcp:3000" }],
+      devicesAvailable: true,
+      devices: [
+        { id: "dev-1", name: "alex-macbook-pro", status: "approved", online: true, os: "macOS", ipAddresses: ["100.64.0.10"], lastSeen: "2026-12-11T19:00:00Z" },
+        { id: "dev-2", name: "alex-iphone", status: "waiting", online: false, os: "iOS", ipAddresses: ["100.64.0.11"], lastSeen: new Date(Date.now() - 5 * 60000).toISOString() },
+      ],
+    });
+    await settle();
 
-  const copied = [];
-  const requests = [];
-  const timers = new Set();
-  const context = createContext({
-    document,
-    Node: DOMNode,
-    window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
-    location: { reload() {} },
-    navigator: {
-      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-      clipboard: { writeText: async (value) => { copied.push(value); } },
-    },
-    AbortController,
-    setTimeout: (fn, ms) => {
-      const id = setTimeout(fn, ms);
-      timers.add(id);
-      return id;
-    },
-    clearTimeout: (id) => {
-      timers.delete(id);
-      clearTimeout(id);
-    },
-    fetch: (path, options) => new Promise((resolve, reject) => {
-      requests.push({
-        path,
-        options,
-        fail: reject,
-        reply: (value, status = 200) => resolve({
-          status,
-          ok: status >= 200 && status < 300,
-          json: async () => value,
-        }),
-      });
-    }),
-  });
-  runInContext(onboardingSource, context, { filename: "onboarding.js" });
-  runInContext(memberSource, context, { filename: "member.js" });
+    // Device rows render OS, online/offline status, and approval status
+    const rows = memberMain.querySelectorAll(".member-device-row");
+    assert.equal(rows.length, 2);
+    assert.ok(rows[0].textContent.includes("alex-macbook-pro"));
+    assert.ok(rows[0].textContent.includes("macOS"));
+    assert.ok(rows[0].textContent.includes("Online"));
+    assert.ok(rows[0].textContent.includes("Approved"));
+    assert.ok(rows[1].textContent.includes("alex-iphone"));
+    assert.ok(rows[1].textContent.includes("iOS"));
+    assert.ok(rows[1].textContent.includes("Offline (5m ago)"));
+    assert.ok(rows[1].textContent.includes("Finishing setup"));
 
-  const take = (path) => {
-    const idx = requests.findIndex((r) => r.path === path);
-    assert.notEqual(idx, -1, `Expected ${path}`);
-    return requests.splice(idx, 1)[0];
-  };
-  take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
-  await settle();
-  take("/api/member").reply({
-    email: "alex@example.com",
-    approved: true,
-    controlURL: "https://control.example.com",
-    requests: [{ id: "req-1", status: "approved", auto_access: { service: "Grafana" } }],
-    services: [{ name: "Grafana", port: "tcp:3000" }],
-    devicesAvailable: true,
-    devices: [
-      { id: "dev-1", name: "alex-macbook-pro", status: "approved", online: true, os: "macOS", ipAddresses: ["100.64.0.10"], lastSeen: "2026-12-11T19:00:00Z" },
-      { id: "dev-2", name: "alex-iphone", status: "waiting", online: false, os: "iOS", ipAddresses: ["100.64.0.11"], lastSeen: new Date(Date.now() - 5 * 60000).toISOString() },
-    ],
-  });
-  await settle();
+    // Open Connect another device drawer and verify shared 5-OS onboarding panel
+    const connectBtn = memberMain.querySelectorAll("button").find((b) => b.textContent === "Connect another device");
+    assert.ok(connectBtn, "Connect another device button is rendered");
+    await connectBtn.dispatch("click");
+    const drawer = root.querySelector("dialog");
+    assert.ok(drawer && drawer.open, "Setup drawer opens");
 
-  // Device rows render OS, online/offline status, and approval status
-  const rows = memberMain.querySelectorAll(".member-device-row");
-  assert.equal(rows.length, 2);
-  assert.ok(rows[0].textContent.includes("alex-macbook-pro"));
-  assert.ok(rows[0].textContent.includes("macOS"));
-  assert.ok(rows[0].textContent.includes("Online"));
-  assert.ok(rows[0].textContent.includes("Approved"));
-  assert.ok(rows[1].textContent.includes("alex-iphone"));
-  assert.ok(rows[1].textContent.includes("iOS"));
-  assert.ok(rows[1].textContent.includes("Offline (5m ago)"));
-  assert.ok(rows[1].textContent.includes("Finishing setup"));
+    // Auto-detected Windows from navigator.userAgent
+    const tabs = drawer.querySelectorAll('[role="tab"]');
+    assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
+    assert.equal(tabs[1].attributes.get("aria-selected"), "true");
+    assert.equal(drawer.querySelector(".onboarding-command").textContent, "tailscale login --login-server=https://control.example.com");
 
-  // Open Connect another device drawer and verify shared 5-OS onboarding panel
-  const connectBtn = memberMain.querySelectorAll("button").find((b) => b.textContent === "Connect another device");
-  assert.ok(connectBtn, "Connect another device button is rendered");
-  await connectBtn.dispatch("click");
-  const drawer = root.querySelector("dialog");
-  assert.ok(drawer && drawer.open, "Setup drawer opens");
+    // No external custom control server docs link
+    const links = drawer.querySelectorAll("a");
+    assert.ok(links.every((a) => !String(a.attributes.get("href") || "").includes("set-up-custom-control-server")));
 
-  // Auto-detected Windows from navigator.userAgent
-  const tabs = drawer.querySelectorAll('[role="tab"]');
-  assert.deepEqual(tabs.map((t) => t.textContent), ["macOS", "Windows", "Linux", "iOS", "Android"]);
-  assert.equal(tabs[1].attributes.get("aria-selected"), "true");
-  assert.equal(drawer.querySelector(".onboarding-command").textContent, "tailscale login --login-server=https://control.example.com");
+    // Copy command updates accessible toast
+    await drawer.querySelector(".onboarding-copy-command").dispatch("click");
+    await settle();
+    assert.equal(copied.at(-1), "tailscale login --login-server=https://control.example.com");
+    assert.equal(toastEl.hidden, false);
+    assert.ok(toastEl.textContent.includes("copied to clipboard"));
 
-  // No external custom control server docs link
-  const links = drawer.querySelectorAll("a");
-  assert.ok(links.every((a) => !String(a.attributes.get("href") || "").includes("set-up-custom-control-server")));
-
-  // Copy command updates accessible toast
-  await drawer.querySelector(".onboarding-copy-command").dispatch("click");
-  await settle();
-  assert.equal(copied.at(-1), "tailscale login --login-server=https://control.example.com");
-  assert.equal(toastEl.hidden, false);
-  assert.ok(toastEl.textContent.includes("copied to clipboard"));
-
-  // Step 4 setup guidance points members to Active services instead of asking an administrator
-  assert.ok(drawer.textContent.includes("Active services"));
-  assert.ok(!drawer.textContent.includes("provided by your administrator"));
-  for (const id of timers) clearTimeout(id);
+    // Step 4 setup guidance points members to Active services instead of asking an administrator
+    assert.ok(drawer.textContent.includes("Active services"));
+    assert.ok(!drawer.textContent.includes("provided by your administrator"));
+  } finally {
+    cleanup();
+  }
 });
 
 test("member portal renders derived service hosts, Open/Copy actions, SSH commands, and offline/unavailable fallbacks", async () => {
-  const root = new Element("body");
-  const document = {
-    title: "Get started · Tailgate",
-    body: root,
-    activeElement: root,
-    querySelector: (selector) => root.querySelector(selector),
-    querySelectorAll: (selector) => root.querySelectorAll(selector),
-    createElement: (tag) => {
-      const el = new Element(tag);
-      el._doc = document;
-      return el;
-    },
-    createTextNode: (text) => {
-      const node = new DOMNode();
-      node.textContent = text;
-      return node;
-    },
-    createRange: () => ({ selectNodeContents() {} }),
-  };
-  root._doc = document;
-  const memberHeader = document.createElement("div");
-  memberHeader.setAttribute("id", "member-header");
-  const memberMain = document.createElement("main");
-  memberMain.setAttribute("id", "member-main");
-  const toastEl = document.createElement("div");
-  toastEl.setAttribute("id", "toast");
-  toastEl.setAttribute("role", "status");
-  toastEl.hidden = true;
-  root.append(memberHeader, memberMain, toastEl);
-
-  const copied = [];
-  const requests = [];
-  const timers = new Set();
-  const context = createContext({
-    document,
-    Node: DOMNode,
-    URL,
-    window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
-    location: { reload() {} },
-    navigator: {
-      userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
-      clipboard: { writeText: async (value) => { copied.push(value); } },
-    },
-    AbortController,
-    setTimeout: (fn, ms) => {
-      const id = setTimeout(fn, ms);
-      timers.add(id);
-      return id;
-    },
-    clearTimeout: (id) => {
-      timers.delete(id);
-      clearTimeout(id);
-    },
-    fetch: (path, options) => new Promise((resolve, reject) => {
-      requests.push({
-        path,
-        options,
-        fail: reject,
-        reply: (value, status = 200) => resolve({
-          status,
-          ok: status >= 200 && status < 300,
-          json: async () => value,
-        }),
-      });
-    }),
+  const { memberMain, toastEl, copied, take, cleanup } = memberPortalHarness({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
   });
-  runInContext(onboardingSource, context, { filename: "onboarding.js" });
-  runInContext(memberSource, context, { filename: "member.js" });
+  try {
+    take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+    await settle();
+    take("/api/member").reply({
+      email: "alice@example.com",
+      approved: true,
+      controlURL: "https://control.example.com",
+      requests: [],
+      services: [
+        {
+          name: "Internal dashboard",
+          port: "tcp:443",
+          host: "dashboard.apps.example.com",
+          ip: "100.64.0.2",
+          online: true,
+          url: "https://dashboard.apps.example.com",
+        },
+        {
+          name: "Grafana",
+          port: "tcp:3000",
+          host: "grafana.mesh.example.com",
+          ip: "100.64.0.3",
+          online: true,
+        },
+        {
+          name: "Production SSH",
+          port: "tcp:22",
+          host: "bastion.mesh.example.com",
+          ip: "100.64.0.4",
+          online: true,
+          ssh: { user: "deploy", command: "ssh deploy@bastion.mesh.example.com" },
+        },
+        {
+          name: "Offline portal",
+          port: "tcp:443",
+          host: "offline.apps.example.com",
+          ip: "100.64.0.5",
+          online: false,
+          url: "https://offline.apps.example.com",
+        },
+        {
+          name: "Unavailable app",
+          port: "tcp:8443",
+        },
+        {
+          name: "Unsafe scheme",
+          port: "tcp:443",
+          host: "evil.example.com",
+          online: true,
+          url: "javascript:alert(1)",
+        },
+      ],
+      devicesAvailable: true,
+      devices: [],
+    });
+    await settle();
 
-  const take = (path) => {
-    const idx = requests.findIndex((r) => r.path === path);
-    assert.notEqual(idx, -1, `Expected ${path}`);
-    return requests.splice(idx, 1)[0];
-  };
-  take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
-  await settle();
-  take("/api/member").reply({
-    email: "alice@example.com",
-    approved: true,
-    controlURL: "https://control.example.com",
-    requests: [],
-    services: [
-      {
-        name: "Internal dashboard",
-        port: "tcp:443",
-        host: "dashboard.apps.example.com",
-        ip: "100.64.0.2",
-        online: true,
-        url: "https://dashboard.apps.example.com",
-      },
-      {
-        name: "Grafana",
-        port: "tcp:3000",
-        host: "grafana.mesh.example.com",
-        ip: "100.64.0.3",
-        online: true,
-      },
-      {
-        name: "Production SSH",
-        port: "tcp:22",
-        host: "bastion.mesh.example.com",
-        ip: "100.64.0.4",
-        online: true,
-        ssh: { user: "deploy", command: "ssh deploy@bastion.mesh.example.com" },
-      },
-      {
-        name: "Offline portal",
-        port: "tcp:443",
-        host: "offline.apps.example.com",
-        ip: "100.64.0.5",
-        online: false,
-        url: "https://offline.apps.example.com",
-      },
-      {
-        name: "Unavailable app",
-        port: "tcp:8443",
-      },
-      {
-        name: "Unsafe scheme",
-        port: "tcp:443",
-        host: "evil.example.com",
-        online: true,
-        url: "javascript:alert(1)",
-      },
-    ],
-    devicesAvailable: true,
-    devices: [],
-  });
-  await settle();
+    const rows = memberMain.querySelectorAll(".member-service-row");
+    assert.equal(rows.length, 6);
 
-  const rows = memberMain.querySelectorAll(".member-service-row");
-  assert.equal(rows.length, 6);
+    // Row 0: standard HTTPS web service renders Open link + Copy button
+    const dashOpen = rows[0].querySelector("a");
+    assert.ok(dashOpen);
+    assert.equal(dashOpen.textContent, "Open");
+    assert.equal(dashOpen.getAttribute("href"), "https://dashboard.apps.example.com/");
+    assert.equal(dashOpen.getAttribute("target"), "_blank");
+    assert.equal(dashOpen.getAttribute("rel"), "noopener noreferrer");
+    assert.ok(rows[0].textContent.includes("dashboard.apps.example.com"));
+    const dashCopy = rows[0].querySelector("button");
+    await dashCopy.dispatch("click");
+    assert.equal(copied.at(-1), "dashboard.apps.example.com");
+    assert.equal(toastEl.hidden, false);
+    assert.ok(toastEl.textContent.includes("copied to clipboard"));
 
-  // Row 0: standard HTTPS web service renders Open link + Copy button
-  const dashOpen = rows[0].querySelector("a");
-  assert.ok(dashOpen);
-  assert.equal(dashOpen.textContent, "Open");
-  assert.equal(dashOpen.getAttribute("href"), "https://dashboard.apps.example.com/");
-  assert.equal(dashOpen.getAttribute("target"), "_blank");
-  assert.equal(dashOpen.getAttribute("rel"), "noopener noreferrer");
-  assert.ok(rows[0].textContent.includes("dashboard.apps.example.com"));
-  const dashCopy = rows[0].querySelector("button");
-  await dashCopy.dispatch("click");
-  assert.equal(copied.at(-1), "dashboard.apps.example.com");
-  assert.equal(toastEl.hidden, false);
-  assert.ok(toastEl.textContent.includes("copied to clipboard"));
+    // Row 1: non-standard port renders host:port + Copy only (no Open link)
+    assert.equal(rows[1].querySelector("a"), null);
+    assert.ok(rows[1].textContent.includes("grafana.mesh.example.com:3000"));
+    await rows[1].querySelector("button").dispatch("click");
+    assert.equal(copied.at(-1), "grafana.mesh.example.com:3000");
 
-  // Row 1: non-standard port renders host:port + Copy only (no Open link)
-  assert.equal(rows[1].querySelector("a"), null);
-  assert.ok(rows[1].textContent.includes("grafana.mesh.example.com:3000"));
-  await rows[1].querySelector("button").dispatch("click");
-  assert.equal(copied.at(-1), "grafana.mesh.example.com:3000");
+    // Row 2: SSH service renders code command + Copy only
+    assert.equal(rows[2].querySelector("a"), null);
+    const sshCode = rows[2].querySelector("code.member-service-command");
+    assert.ok(sshCode);
+    assert.equal(sshCode.textContent, "ssh deploy@bastion.mesh.example.com");
+    await rows[2].querySelector("button").dispatch("click");
+    assert.equal(copied.at(-1), "ssh deploy@bastion.mesh.example.com");
+    assert.ok(toastEl.textContent.includes("SSH command copied to clipboard"));
 
-  // Row 2: SSH service renders code command + Copy only
-  assert.equal(rows[2].querySelector("a"), null);
-  const sshCode = rows[2].querySelector("code.member-service-command");
-  assert.ok(sshCode);
-  assert.equal(sshCode.textContent, "ssh deploy@bastion.mesh.example.com");
-  await rows[2].querySelector("button").dispatch("click");
-  assert.equal(copied.at(-1), "ssh deploy@bastion.mesh.example.com");
-  assert.ok(toastEl.textContent.includes("SSH command copied to clipboard"));
+    // Row 3: Offline destination omits Open link and displays Offline badge
+    assert.equal(rows[3].querySelector("a"), null);
+    assert.ok(rows[3].textContent.includes("Offline"));
+    assert.ok(rows[3].querySelector("button"), "Copy still available for known host");
 
-  // Row 3: Offline destination omits Open link and displays Offline badge
-  assert.equal(rows[3].querySelector("a"), null);
-  assert.ok(rows[3].textContent.includes("Offline"));
-  assert.ok(rows[3].querySelector("button"), "Copy still available for known host");
+    // Row 4: Unavailable address displays fallback text and no buttons/links
+    assert.equal(rows[4].querySelector("a"), null);
+    assert.equal(rows[4].querySelector("button"), null);
+    assert.ok(rows[4].textContent.includes("Address unavailable"));
 
-  // Row 4: Unavailable address displays fallback text and no buttons/links
-  assert.equal(rows[4].querySelector("a"), null);
-  assert.equal(rows[4].querySelector("button"), null);
-  assert.ok(rows[4].textContent.includes("Address unavailable"));
-
-  // Row 5: Non-HTTP(S) URL scheme is blocked from rendering Open link
-  assert.equal(rows[5].querySelector("a"), null);
-
-  for (const id of timers) clearTimeout(id);
+    // Row 5: Non-HTTP(S) URL scheme is blocked from rendering Open link
+    assert.equal(rows[5].querySelector("a"), null);
+  } finally {
+    cleanup();
+  }
 });
 
 test("member /start shows Key expired badge and Re-authenticate drawer with pre-selected OS and --force-reauth commands", async () => {
-  const mountMemberPortal = async (memberPayload, userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)") => {
-    const root = new Element("body");
-    const document = {
-      title: "Get started · Tailgate",
-      body: root,
-      activeElement: root,
-      querySelector: (selector) => root.querySelector(selector),
-      querySelectorAll: (selector) => root.querySelectorAll(selector),
-      createElement: (tag) => {
-        const node = new Element(tag);
-        node._doc = document;
-        return node;
-      },
-      createTextNode: (text) => {
-        const node = new DOMNode();
-        node.textContent = text;
-        return node;
-      },
-      createRange: () => ({ selectNodeContents() {} }),
-    };
-    root._doc = document;
-    const memberHeader = document.createElement("div");
-    memberHeader.setAttribute("id", "member-header");
-    const memberMain = document.createElement("main");
-    memberMain.setAttribute("id", "member-main");
-    const toastEl = document.createElement("div");
-    toastEl.setAttribute("id", "toast");
-    toastEl.setAttribute("role", "status");
-    toastEl.hidden = true;
-    root.append(memberHeader, memberMain, toastEl);
-
-    const copied = [];
-    const requests = [];
-    const timers = new Set();
-    const context = createContext({
-      document,
-      Node: DOMNode,
-      window: { getSelection: () => ({ removeAllRanges() {}, addRange() {} }) },
-      location: { reload() {} },
-      navigator: {
-        userAgent,
-        clipboard: { writeText: async (value) => { copied.push(value); } },
-      },
-      AbortController,
-      setTimeout: (fn, ms) => {
-        const id = setTimeout(fn, ms);
-        timers.add(id);
-        return id;
-      },
-      clearTimeout: (id) => {
-        timers.delete(id);
-        clearTimeout(id);
-      },
-      fetch: (path, options) => new Promise((resolve, reject) => {
-        requests.push({
-          path,
-          options,
-          fail: reject,
-          reply: (value, status = 200) => resolve({
-            status,
-            ok: status >= 200 && status < 300,
-            json: async () => value,
-          }),
-        });
-      }),
-    });
-    runInContext(onboardingSource, context, { filename: "onboarding.js" });
-    runInContext(memberSource, context, { filename: "member.js" });
-
-    const take = (path) => {
-      const idx = requests.findIndex((r) => r.path === path);
-      assert.notEqual(idx, -1, `Expected ${path}`);
-      return requests.splice(idx, 1)[0];
-    };
-    take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
-    await settle();
-    take("/api/member").reply(memberPayload);
-    await settle();
-    return {
-      root,
-      memberMain,
-      toastEl,
-      copied,
-      requests,
-      take,
-      cleanup: () => { for (const id of timers) clearTimeout(id); },
-    };
+  const mountMemberPortal = async (memberPayload, userAgent) => {
+    const portal = memberPortalHarness(userAgent !== undefined ? { userAgent } : {});
+    try {
+      portal.take("/api/session").reply({ authenticated: true, role: "member", csrf: "member-csrf" });
+      await settle();
+      portal.take("/api/member").reply(memberPayload);
+      await settle();
+      return portal;
+    } catch (err) {
+      portal.cleanup();
+      throw err;
+    }
   };
 
   const now = Date.now();
