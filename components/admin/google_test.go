@@ -107,6 +107,14 @@ func newGoogleFixture(t *testing.T) *googleFixture {
 			if mode == "unapproved-email" {
 				claims["email"] = "mallory@example.com"
 			}
+			if mode == "unapproved-gmail" {
+				claims["email"] = "outsider@gmail.com"
+				claims["hd"] = ""
+			}
+			if mode == "injected-email" {
+				claims["email"] = "mallory@example.com\nflow=admin fake=\"1\""
+				claims["hd"] = "evil.example\r\nstage=ok"
+			}
 			if mode == "bad-nonce" {
 				claims["nonce"] = "another-browser"
 			}
@@ -498,11 +506,24 @@ func TestGoogleStartsBoundedWithoutForwardedHeaderTrust(t *testing.T) {
 		t.Fatal("start budget did not bound state")
 	}
 }
-func TestGoogleFailureDiagnosticsAreFiniteAndNeverExposeCredentialsOrClaims(t *testing.T) {
-	cases := []struct{ mode, stage string }{
-		{"missing-cookie", "transaction_cookie"}, {"state-lost-after-start", "transaction_missing"}, {"expired-state", "transaction_expired"}, {"callback-query", "callback_query"},
-		{"token-rejected", "provider_exchange"}, {"untrusted-metadata", "provider_discovery"}, {"malformed-id-token", "id_token_format"}, {"weak-key", "id_token_keys"}, {"bad-signature", "id_token_signature"},
-		{"bad-nonce", "claims_nonce"}, {"expired-token", "claims_time"}, {"missing-hd", "claims_workspace_domain"}, {"unverified-email", "claims_email_verified"}, {"unapproved-email", "account_allowlist"}, {"wrong-audience", "claims_audience"}, {"changed-pin", "identity_pin"},
+func TestGoogleFailureDiagnosticsIncludeFlowAndAttemptedIdentityWithoutSecrets(t *testing.T) {
+	cases := []struct{ mode, stage, email, hd string }{
+		{"missing-cookie", "transaction_cookie", "", ""},
+		{"state-lost-after-start", "transaction_missing", "", ""},
+		{"expired-state", "transaction_expired", "", ""},
+		{"callback-query", "callback_query", "", ""},
+		{"token-rejected", "provider_exchange", "", ""},
+		{"untrusted-metadata", "provider_discovery", "", ""},
+		{"malformed-id-token", "id_token_format", "", ""},
+		{"weak-key", "id_token_keys", "", ""},
+		{"bad-signature", "id_token_signature", "", ""},
+		{"bad-nonce", "claims_nonce", "alice@example.com", "example.com"},
+		{"expired-token", "claims_time", "alice@example.com", "example.com"},
+		{"missing-hd", "claims_workspace_domain", "alice@example.com", ""},
+		{"unverified-email", "claims_email_verified", "alice@example.com", "example.com"},
+		{"unapproved-email", "account_allowlist", "mallory@example.com", "example.com"},
+		{"wrong-audience", "claims_audience", "alice@example.com", "example.com"},
+		{"changed-pin", "identity_pin", "alice@example.com", "example.com"},
 	}
 	for _, c := range cases {
 		t.Run(c.mode, func(t *testing.T) {
@@ -530,16 +551,79 @@ func TestGoogleFailureDiagnosticsAreFiniteAndNeverExposeCredentialsOrClaims(t *t
 			}
 			w := call(f.a, "GET", path, "", binding, "", "", "admin.example.com")
 			u := assertGoogleRejection(t, w)
-			want := "google_auth result=rejected stage=" + c.stage + " reference=" + u.Query().Get("ref") + "\n"
-			if f.logs.String() != want {
-				t.Fatalf("unexpected diagnostic classification: %q", f.logs.String())
+			want := "google_auth result=rejected flow=admin stage=" + c.stage
+			if c.email != "" {
+				want += " email=" + c.email
 			}
-			for _, private := range []string{googleTestID, googleTestSecret, testKey, "good-code", "alice@example.com", "mallory@example.com", "test-google-subject", "previous-private-subject", "provider-body-secret", "opaque-fixture-id-token", state, f.nonce, f.verifier} {
+			if c.hd != "" {
+				want += " hd=" + c.hd
+			}
+			want += " reference=" + u.Query().Get("ref") + "\n"
+			if f.logs.String() != want {
+				t.Fatalf("unexpected diagnostic classification:\ngot:  %q\nwant: %q", f.logs.String(), want)
+			}
+			for _, private := range []string{googleTestID, googleTestSecret, testKey, "good-code", "test-google-subject", "previous-private-subject", "provider-body-secret", "opaque-fixture-id-token", state, f.nonce, f.verifier} {
 				if strings.Contains(f.logs.String(), private) || strings.Contains(w.Body.String(), private) {
-					t.Fatal("authentication diagnostic exposed private input")
+					t.Fatal("authentication diagnostic exposed private secret or token")
+				}
+			}
+			for _, browserPrivate := range []string{"alice@example.com", "mallory@example.com"} {
+				if strings.Contains(w.Body.String(), browserPrivate) || strings.Contains(u.String(), browserPrivate) {
+					t.Fatal("browser rejection response exposed identity claim")
 				}
 			}
 		})
+	}
+}
+func TestGoogleMemberFlowDiagnosticsAndLogSanitization(t *testing.T) {
+	f := newGoogleFixture(t)
+	f.a.google.memberDomains = map[string]bool{"company.example": true}
+	startMember := func() (string, string) {
+		t.Helper()
+		// Member start requires workflow enabled on app; simulate member flow directly via flow.member.
+		state, binding := f.start(t)
+		f.a.google.mu.Lock()
+		f.a.google.flows[state].member = true
+		f.a.google.mu.Unlock()
+		return state, binding
+	}
+
+	// Unapproved personal Gmail on member flow logs flow=member and email without hd.
+	state, binding := startMember()
+	f.mu.Lock()
+	f.mode = "unapproved-gmail"
+	f.mu.Unlock()
+	w := f.callback(state, binding)
+	u, err := url.Parse(w.Header().Get("Location"))
+	if err != nil || w.Code != http.StatusSeeOther || u.Path != "/auth/google/error" || u.Query().Get("flow") != "member" || u.Query().Get("reason") != "account-not-approved" {
+		t.Fatalf("unexpected member rejection redirect: %d %q", w.Code, w.Header().Get("Location"))
+	}
+	want := "google_auth result=rejected flow=member stage=account_allowlist email=outsider@gmail.com reference=" + u.Query().Get("ref") + "\n"
+	if f.logs.String() != want {
+		t.Fatalf("unexpected member diagnostic:\ngot:  %q\nwant: %q", f.logs.String(), want)
+	}
+	if strings.Contains(w.Body.String(), "outsider@gmail.com") || strings.Contains(u.String(), "outsider@gmail.com") {
+		t.Fatal("member browser error leaked attempted email")
+	}
+
+	// Control characters, newlines, spaces and quotes in claims are sanitized against log injection.
+	f.logs.Reset()
+	state, binding = startMember()
+	f.mu.Lock()
+	f.mode = "injected-email"
+	f.mu.Unlock()
+	w = f.callback(state, binding)
+	u, err = url.Parse(w.Header().Get("Location"))
+	if err != nil || w.Code != http.StatusSeeOther {
+		t.Fatalf("unexpected injected-email redirect: %d", w.Code)
+	}
+	got := f.logs.String()
+	if strings.Count(got, "\n") != 1 {
+		t.Fatalf("diagnostic log injected extra newline: %q", got)
+	}
+	wantSanitized := "google_auth result=rejected flow=member stage=account_allowlist email=mallory@example.com_flow=admin_fake=_1_ hd=evil.example__stage=ok reference=" + u.Query().Get("ref") + "\n"
+	if got != wantSanitized {
+		t.Fatalf("unexpected sanitized diagnostic:\ngot:  %q\nwant: %q", got, wantSanitized)
 	}
 }
 func TestGoogleErrorPageAndCorrelation(t *testing.T) {
@@ -577,15 +661,15 @@ func TestGoogleErrorPageAndCorrelation(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `href="/auth/google/start"`) || !strings.Contains(w.Body.String(), `href="/start"`) || strings.Contains(w.Body.String(), `href="/auth/google/member/start"`) {
 		t.Fatal("duplicate flow parameter did not fall back to default admin view")
 	}
-	first := f.a.google.diagnose(googleTransactionCookie)
-	second := f.a.google.diagnose(googleTransactionCookie)
+	first := f.a.google.diagnose(googleTransactionCookie, false, googleDiagnosticDetail{})
+	second := f.a.google.diagnose(googleTransactionCookie, false, googleDiagnosticDetail{})
 	if first != second || strings.Count(f.logs.String(), "stage=transaction_cookie") != 1 {
 		t.Fatal("throttled diagnostics lost correlation or became unbounded")
 	}
 	f.a.google.diagnosticMu.Lock()
-	f.a.google.diagnosticUntil[googleTransactionCookie] = googleDiagnosticRecord{}
+	f.a.google.diagnosticUntil[googleDiagnosticKey{stage: googleTransactionCookie}] = googleDiagnosticRecord{}
 	f.a.google.diagnosticMu.Unlock()
-	third := f.a.google.diagnose(googleTransactionCookie)
+	third := f.a.google.diagnose(googleTransactionCookie, false, googleDiagnosticDetail{})
 	if third == first || !googleReferencePattern.MatchString(third) {
 		t.Fatal("new diagnostic window reused its old reference")
 	}
@@ -597,7 +681,7 @@ func TestGoogleSessionCapacityProducesCorrelatedHTMLWithoutSession(t *testing.T)
 		f.a.sessions[fmt.Sprint(i)] = session{expires: time.Now().Add(time.Hour)}
 	}
 	u := assertGoogleRejection(t, f.callback(state, binding))
-	if u.Query().Get("reason") != "unavailable" || len(f.a.sessions) != 1024 || !strings.Contains(f.logs.String(), "stage=session_issue reference="+u.Query().Get("ref")) {
+	if u.Query().Get("reason") != "unavailable" || len(f.a.sessions) != 1024 || !strings.Contains(f.logs.String(), "flow=admin stage=session_issue email=alice@example.com hd=example.com reference="+u.Query().Get("ref")) {
 		t.Fatal("session capacity bypassed or correlation missing")
 	}
 	w := call(f.a, "GET", u.String(), "", "", "", "", "admin.example.com")
@@ -608,15 +692,22 @@ func TestGoogleSessionCapacityProducesCorrelatedHTMLWithoutSession(t *testing.T)
 func TestGoogleDiagnosticRateAndUnknownErrorsStayBounded(t *testing.T) {
 	f := newGoogleFixture(t)
 	for i := 0; i < 100; i++ {
-		f.a.google.diagnose(googleTransactionMissing)
+		f.a.google.diagnose(googleTransactionMissing, false, googleDiagnosticDetail{})
 	}
 	if strings.Count(f.logs.String(), "transaction_missing") != 1 {
 		t.Fatal("authentication diagnostic spam was not bounded")
 	}
-	f.a.google.diagnose(googleErrorStage(errors.New("private-provider-body-secret")))
-	f.a.google.diagnose(googleDiagnostic(255))
+	f.a.google.diagnose(googleErrorStage(errors.New("private-provider-body-secret")), false, googleDiagnosticDetail{})
+	f.a.google.diagnose(googleDiagnostic(255), false, googleDiagnosticDetail{})
 	if strings.Count(f.logs.String(), "stage=internal") != 1 || strings.Contains(f.logs.String(), "private-provider-body-secret") || len(f.a.google.diagnosticUntil) > 2 {
 		t.Fatal("unknown diagnostics leaked values or unbounded categories")
+	}
+	// Distinct flows or distinct attempted emails are not collapsed by each other's throttle window.
+	adminRef := f.a.google.diagnose(googleClaimsAllowlist, false, googleDiagnosticDetail{email: "a@example.com", hd: "example.com"})
+	memberRef := f.a.google.diagnose(googleClaimsAllowlist, true, googleDiagnosticDetail{email: "a@example.com", hd: "example.com"})
+	otherRef := f.a.google.diagnose(googleClaimsAllowlist, false, googleDiagnosticDetail{email: "b@example.com", hd: "example.com"})
+	if adminRef == memberRef || adminRef == otherRef || memberRef == otherRef {
+		t.Fatal("distinct flows or emails were collapsed into one diagnostic reference")
 	}
 }
 func TestGoogleStartBudgetIsPerProxiedClient(t *testing.T) {
