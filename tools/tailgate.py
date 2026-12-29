@@ -3,6 +3,7 @@
 import argparse
 import datetime as dt
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import os
@@ -14,6 +15,15 @@ import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
+
+try:
+    import go_build
+except ImportError:
+    _go_build_spec = importlib.util.spec_from_file_location(
+        'go_build', Path(__file__).resolve().with_name('go_build.py')
+    )
+    go_build = importlib.util.module_from_spec(_go_build_spec)
+    _go_build_spec.loader.exec_module(go_build)
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = '/etc/tailgate'
@@ -301,11 +311,12 @@ def fetch(component, platform, directory):
 def build_derper(platform, directory):
     lock = read_json(ROOT / 'versions.lock.json')['components']['tailscale']
     build = lock['derper_build']
-    require(subprocess.check_output(['go','version'], text=True).split()[2] == 'go' + build['go_version'],
-            'use the locked Go version; toolchain auto-download is disabled')
-    system, arch = platform.split('_')
+    go_build.verify_go_version(
+        ROOT,
+        message='use the locked Go version; toolchain auto-download is disabled',
+    )
     target = Path(directory).resolve(); target.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, GOOS=system, GOARCH=arch, GOTOOLCHAIN='local', GOBIN=str(target))
+    env = go_build.go_env(platform, offline=False)
     # go install cannot use GOBIN for cross compilation; build via a temporary module instead.
     with tempfile.TemporaryDirectory() as temp:
         module = Path(temp)
@@ -319,7 +330,7 @@ def build_derper(platform, directory):
         shutil.copyfile(module/'go.mod', target/'derper.go.mod')
         (target/'derper.build.json').write_text(json.dumps({'source':lock['source'],
              'go_version':build['go_version'], 'platform':platform,
-             'sha256':hashlib.sha256((target/'derper').read_bytes()).hexdigest()}, indent=2)+'\n')
+             'sha256':go_build.sha256_file(target/'derper')}, indent=2)+'\n')
     print('Built locked derper; retain binary hash, go.sum and build receipt with deployment artifacts.')
 
 

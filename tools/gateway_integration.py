@@ -6,7 +6,6 @@ TUN device are confined to private container namespaces; no host network/PID,
 Docker socket, host filesystem, production state or live accounts are mounted.
 """
 import argparse
-import hashlib
 import ipaddress
 import json
 import os
@@ -17,6 +16,7 @@ import subprocess
 import tempfile
 import time
 from docker_lab import verify_artifacts, hardening
+from go_build import go_env, verify_component_receipt, verify_go_version
 from integration import command
 from tailgate import ROOT, read_json, render
 
@@ -24,17 +24,18 @@ from tailgate import ROOT, read_json, render
 def run(artifacts):
     artifacts = verify_artifacts(artifacts)
     lock = read_json(ROOT/'versions.lock.json')
-    receipt = read_json(artifacts/'tailgate-gateway.receipt.json')
-    source = ROOT/'components/gateway'
-    files = {str(p.relative_to(source)):hashlib.sha256(p.read_bytes()).hexdigest()
-             for p in sorted(source.rglob('*')) if p.is_file()}
-    if receipt['source_files'] != files or receipt['sha256'] != hashlib.sha256((artifacts/'tailgate-gateway').read_bytes()).hexdigest():
-        raise ValueError('Gateway does not match source/build receipt')
     version = lock['components']['tailscale']['derper_build']['go_version']
-    if receipt['go_version'] != version or receipt['platform'] != 'linux_arm64':
-        raise ValueError('Gateway build is not locked Linux ARM64')
-    if subprocess.check_output(['go','version'], text=True).split()[2] != 'go'+version:
-        raise ValueError('Probe requires locked Go')
+    verify_component_receipt(
+        ROOT,
+        artifacts,
+        'tailgate-gateway',
+        'components/gateway',
+        'linux_arm64',
+        check_binary=True,
+        go_version=version,
+        message='Gateway does not match source/build receipt',
+    )
+    verify_go_version(ROOT, message='Probe requires locked Go')
     if os.getuid() == 0: raise ValueError('Run the lab as an ordinary workstation user')
     prefix = 'tailgate-gateway-lab-'+secrets.token_hex(4)
     containers, networks = [], []
@@ -76,7 +77,7 @@ def run(artifacts):
             build = root/'build';build.mkdir()
             for name in ('headscale','tailscale','tailscaled','tailgate-gateway'):
                 shutil.copyfile(artifacts/name,build/name);(build/name).chmod(0o755)
-            env = dict(os.environ, GOTOOLCHAIN='local', GOWORK='off', GOPROXY='off', GOSUMDB='off', CGO_ENABLED='0',GOOS='linux',GOARCH='arm64')
+            env = go_env('linux_arm64')
             subprocess.run(['go','build','-trimpath','-buildvcs=false','-o',str(build/'gateway-probe'),str(ROOT/'tools/gateway-probe.go')],env=env,check=True)
             subprocess.run(['go','build','-trimpath','-buildvcs=false','-o',str(build/'tailgate-admin'),'.'],cwd=ROOT/'components/admin',env=env,check=True)
             subprocess.run(['go','build','-trimpath','-buildvcs=false','-o',str(build/'config-probe'),str(ROOT/'tools/config-probe.go')],env=env,check=True)
