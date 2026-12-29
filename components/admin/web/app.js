@@ -1271,31 +1271,6 @@ function labeledField(id, labelText, control, hintText) {
   }
   return el("div", { class: "form-field" }, ...children);
 }
-function deviceFieldset(legendText, devices, selectedSet) {
-  const items = (devices || []).map((n) => {
-    const input = el("input", {
-      type: "checkbox",
-      value: n.id,
-      onchange: () =>
-        input.checked ? selectedSet.add(n.id) : selectedSet.delete(n.id),
-    });
-    input.checked = selectedSet.has(n.id);
-    return el(
-      "label",
-      {},
-      input,
-      " " + n.name + " · " + (n.email || "No owner") + " (#" + n.id + ")",
-    );
-  });
-  return el(
-    "fieldset",
-    { class: "card approval-picker" },
-    el("legend", {}, legendText),
-    ...(items.length
-      ? items
-      : [el("p", { class: "secondary-text" }, "No eligible devices.")]),
-  );
-}
 function informationLinks() {
   if (!publicSiteURL) return null;
   return el("nav", {class:"information-links", "aria-label":"Tailgate information"},
