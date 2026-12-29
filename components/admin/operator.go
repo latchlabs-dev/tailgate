@@ -596,14 +596,19 @@ func (a *app) executeOperatorRequest(ctx context.Context, request operatorReques
 		w.mu.Unlock()
 		return nil, errors.New("workflow writes are paused while reconciler is degraded; reconcile first")
 	}
-	if len(w.state.Proposals) >= 128 {
-		w.mu.Unlock()
-		return nil, errors.New("pending proposal limit reached")
-	}
 	id := randomToken()
-	w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: inventory, Plan: request.Plan, UserAccess: userAccess, Comment: request.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: request.Actor})
-	w.record(request.Actor, "proposed", id)
-	if err = w.store.write(w.state); err != nil {
+	proposal := accessProposal{
+		ID:         id,
+		Revision:   w.state.Revision,
+		Inventory:  inventory,
+		Plan:       request.Plan,
+		UserAccess: userAccess,
+		Comment:    request.Comment,
+		Status:     "pending",
+		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+		Actor:      request.Actor,
+	}
+	if err = w.queueProposalLocked(proposal, "proposed", "workflow ledger capacity exceeded"); err != nil {
 		w.mu.Unlock()
 		return nil, err
 	}

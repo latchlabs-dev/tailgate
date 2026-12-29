@@ -217,29 +217,18 @@ func (a *app) admitApprovedCompanyDevices(ctx context.Context) error {
 		w.mu.Unlock()
 		return nil
 	}
-	previous, err := json.Marshal(w.state)
-	if err != nil {
-		w.mu.Unlock()
-		return err
-	}
-	if len(w.state.Proposals) >= 128 {
-		pruned := []accessProposal{}
-		for _, proposal := range w.state.Proposals {
-			if proposal.Status == "pending" {
-				pruned = append(pruned, proposal)
-			}
-		}
-		if len(pruned) >= 128 {
-			w.mu.Unlock()
-			return errors.New("pending proposal limit reached")
-		}
-		w.state.Proposals = pruned
-	}
 	id := randomToken()
-	w.state.Proposals = append(w.state.Proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: inventoryDigest(nodes), Plan: plan, Comment: "Automatic device admission for authorized identities", Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: "system:company-approval"})
-	w.record("system:company-approval", "proposed", id)
-	if err := w.store.write(w.state); err != nil {
-		_ = json.Unmarshal(previous, &w.state)
+	proposal := accessProposal{
+		ID:        id,
+		Revision:  w.state.Revision,
+		Inventory: inventoryDigest(nodes),
+		Plan:      plan,
+		Comment:   "Automatic device admission for authorized identities",
+		Status:    "pending",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		Actor:     "system:company-approval",
+	}
+	if err := w.queueProposalLocked(proposal, "proposed", "workflow ledger capacity exceeded"); err != nil {
 		w.mu.Unlock()
 		return err
 	}

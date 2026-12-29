@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -277,5 +280,72 @@ func TestCompanyReapprovalPreservesPerDeviceExclusionsAndSkipsSharedDevices(t *t
 	}
 	if slices.Contains(f.a.workflow.state.Plan.Devices, "5") {
 		t.Fatalf("shared device 5 was auto-re-admitted on user-level company re-approval: %+v", f.a.workflow.state.Plan.Devices)
+	}
+}
+
+func TestAutomaticCompanyAdmissionPrunesLedgerBudget(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.workflow.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	f.nodes = append(f.nodes, enrolledCompanyNode("3", "alice@example.com", "subject-1"))
+
+	// Fill historical non-pending proposals beyond the ledger byte ceiling (maxResponse-4096).
+	pad := strings.Repeat("x", 60*1024)
+	for i := range 40 {
+		f.a.workflow.state.Proposals = append(f.a.workflow.state.Proposals, accessProposal{
+			ID:      fmt.Sprintf("hist-%d", i),
+			Status:  "approved",
+			Comment: pad,
+			Actor:   "admin",
+		})
+	}
+	beforeCount := len(f.a.workflow.state.Proposals)
+
+	runAutomaticAdmission(t, f)
+
+	if !slices.Contains(f.a.workflow.state.Plan.Devices, "3") {
+		t.Fatalf("expected device 3 to be admitted after ledger-budget pruning, got %+v", f.a.workflow.state.Plan.Devices)
+	}
+	if len(f.a.workflow.state.Proposals) >= beforeCount {
+		t.Fatalf("expected non-pending proposals to be pruned for ledger budget: before=%d after=%d", beforeCount, len(f.a.workflow.state.Proposals))
+	}
+}
+
+func TestAutomaticCompanyAdmissionRollsBackOnWriteError(t *testing.T) {
+	f := newApprovalFixture(t)
+	f.a.workflow.state.Requests = []companyRequest{approvedCompanyRequest("alice@example.com", "subject-1", nil)}
+	f.nodes = append(f.nodes, enrolledCompanyNode("3", "alice@example.com", "subject-1"))
+
+	f.a.workflow.mu.Lock()
+	origStorePath := f.a.workflow.store.path
+	origProposals := len(f.a.workflow.state.Proposals)
+	origAudit := len(f.a.workflow.state.Audit)
+	f.a.workflow.store.path = filepath.Join(t.TempDir(), "missing-dir", "state.json")
+	f.a.workflow.mu.Unlock()
+	t.Cleanup(func() {
+		f.a.workflow.mu.Lock()
+		f.a.workflow.store.path = origStorePath
+		f.a.workflow.mu.Unlock()
+	})
+
+	f.a.workflow.opMu.Lock()
+	err := f.a.admitApprovedCompanyDevices(context.Background())
+	f.a.workflow.opMu.Unlock()
+	if err == nil {
+		t.Fatal("expected admitApprovedCompanyDevices to fail when store.write fails")
+	}
+
+	f.a.workflow.mu.RLock()
+	gotProposals := len(f.a.workflow.state.Proposals)
+	gotAudit := len(f.a.workflow.state.Audit)
+	gotDevices := slices.Clone(f.a.workflow.state.Plan.Devices)
+	f.a.workflow.mu.RUnlock()
+	if gotProposals != origProposals {
+		t.Fatalf("expected proposals count to remain %d after failed store.write, got %d", origProposals, gotProposals)
+	}
+	if gotAudit != origAudit {
+		t.Fatalf("expected audit count to remain %d after failed store.write, got %d", origAudit, gotAudit)
+	}
+	if len(gotDevices) != 0 {
+		t.Fatalf("expected plan devices to remain empty after failed store.write, got %+v", gotDevices)
 	}
 }

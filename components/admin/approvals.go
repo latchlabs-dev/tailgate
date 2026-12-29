@@ -531,6 +531,39 @@ func pruneProposalsForLedgerBudget(state *workflowState, limit int) error {
 	}
 }
 
+// queueProposalLocked stages, prunes, audits, budget-checks, and atomically
+// persists a newly queued proposal. Caller must hold w.mu.Lock().
+func (w *workflow) queueProposalLocked(proposal accessProposal, auditAction, capacityErr string) error {
+	candidate := w.state
+	proposals := make([]accessProposal, 0, len(w.state.Proposals)+1)
+	if len(w.state.Proposals) >= 128 {
+		for _, p := range w.state.Proposals {
+			if p.Status == "pending" {
+				proposals = append(proposals, p)
+			}
+		}
+	} else {
+		proposals = append(proposals, w.state.Proposals...)
+	}
+	if len(proposals) >= 128 {
+		return errors.New("pending proposal limit reached")
+	}
+	candidate.Proposals = append(proposals, proposal)
+	candidate.Audit = slices.Clone(w.state.Audit)
+	recordWorkflowAudit(&candidate, proposal.Actor, auditAction, proposal.ID)
+	if err := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); err != nil {
+		if capacityErr != "" {
+			return errors.New(capacityErr)
+		}
+		return err
+	}
+	if err := w.store.write(candidate); err != nil {
+		return err
+	}
+	w.state = candidate
+	return nil
+}
+
 func validateStoredEffectivePlan(w *workflow) error {
 	if w.state.EffectivePlan == nil {
 		return nil
@@ -2285,41 +2318,26 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			w.mu.Unlock()
 			break
 		}
-		candidate := w.state
-		proposals := make([]accessProposal, 0, len(w.state.Proposals)+1)
-		if len(w.state.Proposals) >= 128 {
-			for _, p := range w.state.Proposals {
-				if p.Status == "pending" {
-					proposals = append(proposals, p)
-				}
-			}
-		} else {
-			proposals = append(proposals, w.state.Proposals...)
-		}
-		if len(proposals) >= 128 {
-			err = errors.New("pending proposal limit reached")
-			w.mu.Unlock()
-			break
-		}
 		id := randomToken()
 		planDiffResult := diffPlans(w.state.Plan, in.Plan)
 		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, in.Plan)
 		projectedSSH := w.sshAccessProjectedFor(in.Plan, nodes, sshAccess, sshIdentityAccess)
-		candidate.Proposals = append(proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: in.Plan, UserAccess: userAccess, SSHAccess: sshAccess, SSHIdentityAccess: sshIdentityAccess, Comment: in.Comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
-		audit := make([]workflowAudit, 0, len(w.state.Audit)+1)
-		audit = append(audit, w.state.Audit...)
-		audit = append(audit, workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: actor(s), Action: "proposed", Proposal: id, Revision: candidate.Revision})
-		if len(audit) > 512 {
-			audit = audit[len(audit)-512:]
+		proposal := accessProposal{
+			ID:                id,
+			Revision:          w.state.Revision,
+			Inventory:         in.Inventory,
+			Plan:              in.Plan,
+			UserAccess:        userAccess,
+			SSHAccess:         sshAccess,
+			SSHIdentityAccess: sshIdentityAccess,
+			Comment:           in.Comment,
+			Status:            "pending",
+			CreatedAt:         time.Now().UTC().Format(time.RFC3339),
+			Actor:             actor(s),
 		}
-		candidate.Audit = audit
-		if budgetErr := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); budgetErr != nil {
-			err = errors.New("workflow ledger capacity exceeded")
+		if err = w.queueProposalLocked(proposal, "proposed", "workflow ledger capacity exceeded"); err != nil {
 			w.mu.Unlock()
 			break
-		}
-		if err = w.store.write(candidate); err == nil {
-			w.state = candidate
 		}
 		w.mu.Unlock()
 		response["proposal_id"] = id
@@ -2415,21 +2433,6 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			w.mu.Unlock()
 			break
 		}
-		proposals := slices.Clone(w.state.Proposals)
-		if len(proposals) >= 128 {
-			pruned := make([]accessProposal, 0, len(proposals))
-			for _, p := range proposals {
-				if p.Status == "pending" {
-					pruned = append(pruned, p)
-				}
-			}
-			proposals = pruned
-		}
-		if len(proposals) >= 128 {
-			err = errors.New("pending proposal limit reached")
-			w.mu.Unlock()
-			break
-		}
 		displayName := target.GivenName
 		if displayName == "" {
 			displayName = target.Name
@@ -2442,22 +2445,19 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 		planDiffResult := diffPlans(w.state.Plan, candidatePlan)
 		addedEdges, removedEdges := diffPlanEdges(w.state.Plan, candidatePlan)
 		sshProjected := w.sshAccessProjected(candidatePlan, nodes)
-		proposals = append(proposals, accessProposal{ID: id, Revision: w.state.Revision, Inventory: in.Inventory, Plan: candidatePlan, Comment: comment, Status: "pending", CreatedAt: time.Now().UTC().Format(time.RFC3339), Actor: actor(s)})
-		audit := append(slices.Clone(w.state.Audit), workflowAudit{At: time.Now().UTC().Format(time.RFC3339), Actor: actor(s), Action: "proposed", Proposal: id, Revision: w.state.Revision})
-		if len(audit) > 512 {
-			audit = audit[len(audit)-512:]
+		proposal := accessProposal{
+			ID:        id,
+			Revision:  w.state.Revision,
+			Inventory: in.Inventory,
+			Plan:      candidatePlan,
+			Comment:   comment,
+			Status:    "pending",
+			CreatedAt: time.Now().UTC().Format(time.RFC3339),
+			Actor:     actor(s),
 		}
-		candidate := w.state
-		candidate.Proposals = proposals
-		candidate.Audit = audit
-		if budgetErr := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); budgetErr != nil {
-			err = errors.New("workflow ledger capacity exceeded")
+		if err = w.queueProposalLocked(proposal, "proposed", "workflow ledger capacity exceeded"); err != nil {
 			w.mu.Unlock()
 			break
-		}
-		err = w.store.write(candidate)
-		if err == nil {
-			w.state = candidate
 		}
 		w.mu.Unlock()
 		response["proposal_id"] = id
@@ -2519,23 +2519,6 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			break
 		}
 		normalized := normalizeInventoryPolicy(*in.InventoryPolicy)
-		candidate := w.state
-		if len(w.state.Proposals) >= 128 {
-			pruned := make([]accessProposal, 0, len(w.state.Proposals)+1)
-			for _, p := range w.state.Proposals {
-				if p.Status == "pending" {
-					pruned = append(pruned, p)
-				}
-			}
-			candidate.Proposals = pruned
-		} else {
-			candidate.Proposals = append([]accessProposal(nil), w.state.Proposals...)
-		}
-		if len(candidate.Proposals) >= 128 {
-			err = errors.New("pending proposal limit reached")
-			w.mu.Unlock()
-			break
-		}
 		id := randomToken()
 		proposal := accessProposal{
 			ID:              id,
@@ -2548,26 +2531,7 @@ func (a *app) workflowRequest(out http.ResponseWriter, r *http.Request, s sessio
 			CreatedAt:       time.Now().UTC().Format(time.RFC3339),
 			Actor:           actor(s),
 		}
-		candidate.Proposals = append(candidate.Proposals, proposal)
-		candidate.Audit = append([]workflowAudit(nil), w.state.Audit...)
-		candidate.Audit = append(candidate.Audit, workflowAudit{
-			At:       time.Now().UTC().Format(time.RFC3339),
-			Actor:    actor(s),
-			Action:   "inventory policy proposed",
-			Proposal: id,
-			Revision: candidate.Revision,
-		})
-		if len(candidate.Audit) > 512 {
-			candidate.Audit = candidate.Audit[len(candidate.Audit)-512:]
-		}
-		if budgetErr := pruneProposalsForLedgerBudget(&candidate, maxResponse-4096); budgetErr != nil {
-			err = errors.New("inventory policy proposal exceeds approval ledger capacity")
-			w.mu.Unlock()
-			break
-		}
-		err = w.store.write(candidate)
-		if err == nil {
-			w.state = candidate
+		if err = w.queueProposalLocked(proposal, "inventory policy proposed", "inventory policy proposal exceeds approval ledger capacity"); err == nil {
 			response["proposal_id"] = id
 		}
 		w.mu.Unlock()
