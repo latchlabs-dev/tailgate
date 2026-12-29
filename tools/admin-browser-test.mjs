@@ -7563,6 +7563,28 @@ test("Guided autogroup wizard bundles inline identity group, dynamic group, port
   modal.close();
 });
 
+test("Activity separates flow endpoints and SSH programs with local search", async () => {
+  const h = await signedIn();
+  const at = "2026-12-09T10:42:00Z";
+  const reply = {host:"fixture",updated:at,
+    flows:[{at,local:"100.100.1.1:22",peer:"100.100.1.2:50001",protocol:"TCP",sent:52,received:40}],
+    commands:[{at,session:"123",account:"alice",program:"whoami",uid:1000}]};
+  for (const [hash, shown, hidden] of [["#activity","100.100.1.2:50001","whoami"],["#activity?view=commands","whoami","100.100.1.2:50001"]]) {
+    h.run('location.hash = "' + hash + '"; render();');
+    const req = h.requests.at(-1);
+    assert.equal(req.path, "/api/activity");
+    req.reply(reply);
+    await settle();
+    const content = h.element("main");
+    assert.ok(content.textContent.includes(shown),content.textContent);
+    assert.ok(!content.textContent.includes(hidden));
+    const search = content.querySelector(".audit-search input");
+    search.value="zzzz";
+    await search.dispatch("input");
+    assert.ok(content.textContent.includes("No matching records"));
+  }
+});
+
 test("Guided autogroup wizard uses semantic step nav with aria-current and preserves focus across re-renders", async () => {
   const aliceID = "a".repeat(64);
   const snap = {
