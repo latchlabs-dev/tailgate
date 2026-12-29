@@ -78,12 +78,14 @@ type googleAuth struct {
 	startAttempts                    map[string]attempt
 	startGlobal                      attempt
 	diagnosticMu                     sync.Mutex
-	diagnosticUntil                  map[googleDiagnostic]googleDiagnosticRecord
+	diagnosticUntil                  map[googleDiagnosticKey]googleDiagnosticRecord
 	diagnosticLogger                 *log.Logger
 }
 
-// Diagnostics contain only finite operator categories. Never format an error,
-// request, URL, provider response, claim or credential into authentication logs.
+// Diagnostics log finite operator categories, flow (admin/member), and
+// sanitized attempted email/hosted-domain claims when available from a
+// signature-verified ID token. Never format secrets, OAuth codes, raw tokens,
+// provider response bodies, subjects, request URLs or cookies into logs.
 type googleDiagnostic uint8
 
 const (
@@ -182,16 +184,38 @@ func (d googleDiagnostic) name() string {
 	}
 }
 
-type googleAuthError struct{ stage googleDiagnostic }
+type googleDiagnosticDetail struct {
+	email string
+	hd    string
+}
+
+type googleDiagnosticKey struct {
+	stage  googleDiagnostic
+	member bool
+	email  string
+	hd     string
+}
+
+type googleAuthError struct {
+	stage  googleDiagnostic
+	detail googleDiagnosticDetail
+}
 
 func (e googleAuthError) Error() string        { return "Google sign-in was rejected" }
 func googleError(stage googleDiagnostic) error { return googleAuthError{stage: stage} }
-func googleErrorStage(err error) googleDiagnostic {
+func googleErrorWithDetail(stage googleDiagnostic, email, hd string) error {
+	return googleAuthError{stage: stage, detail: googleDiagnosticDetail{email: email, hd: hd}}
+}
+func googleErrorInfo(err error) (googleDiagnostic, googleDiagnosticDetail) {
 	var rejected googleAuthError
 	if errors.As(err, &rejected) {
-		return rejected.stage
+		return rejected.stage, rejected.detail
 	}
-	return googleInternal
+	return googleInternal, googleDiagnosticDetail{}
+}
+func googleErrorStage(err error) googleDiagnostic {
+	stage, _ := googleErrorInfo(err)
+	return stage
 }
 
 type googleDiagnosticRecord struct {
@@ -199,28 +223,82 @@ type googleDiagnosticRecord struct {
 	reference string
 }
 
-func (g *googleAuth) diagnose(stage googleDiagnostic) string {
+func sanitizeDiagnosticValue(value string, maxLen int) string {
+	value = strings.TrimSpace(value)
+	if value == "" || maxLen <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(value), maxLen))
+	for _, r := range value {
+		if b.Len() >= maxLen {
+			break
+		}
+		if r >= 0x21 && r <= 0x7e && r != '"' && r != '\\' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func (g *googleAuth) diagnose(stage googleDiagnostic, member bool, detail googleDiagnosticDetail) string {
 	// Unknown enum values collapse to one key, keeping both labels and memory
-	// bounded. One line per category per ten seconds prevents callback spam.
+	// bounded. One line per (stage, flow, email, hd) per ten seconds prevents
+	// callback spam while preserving distinct operator diagnostics.
 	if stage == googleOK || stage > googleSessionIssue {
 		stage = googleInternal
 	}
+	email := sanitizeDiagnosticValue(detail.email, 254)
+	hd := sanitizeDiagnosticValue(detail.hd, 253)
+	key := googleDiagnosticKey{stage: stage, member: member, email: email, hd: hd}
 	now := time.Now()
 	g.diagnosticMu.Lock()
 	defer g.diagnosticMu.Unlock()
 	if g.diagnosticUntil == nil {
-		g.diagnosticUntil = map[googleDiagnostic]googleDiagnosticRecord{}
+		g.diagnosticUntil = map[googleDiagnosticKey]googleDiagnosticRecord{}
 	}
-	if record := g.diagnosticUntil[stage]; now.Before(record.until) {
+	if record := g.diagnosticUntil[key]; now.Before(record.until) {
 		return record.reference
 	}
+	for existingKey, record := range g.diagnosticUntil {
+		if !now.Before(record.until) {
+			delete(g.diagnosticUntil, existingKey)
+		}
+	}
+	if len(g.diagnosticUntil) >= 256 {
+		key = googleDiagnosticKey{stage: stage, member: member}
+		if record := g.diagnosticUntil[key]; now.Before(record.until) {
+			return record.reference
+		}
+	}
 	reference := "TG-" + randomToken()[:16]
-	g.diagnosticUntil[stage] = googleDiagnosticRecord{until: now.Add(10 * time.Second), reference: reference}
+	g.diagnosticUntil[key] = googleDiagnosticRecord{until: now.Add(10 * time.Second), reference: reference}
 	logger := g.diagnosticLogger
 	if logger == nil {
 		logger = log.Default()
 	}
-	logger.Print("google_auth result=rejected stage=" + stage.name() + " reference=" + reference)
+	flow := "admin"
+	if member {
+		flow = "member"
+	}
+	var line strings.Builder
+	line.WriteString("google_auth result=rejected flow=")
+	line.WriteString(flow)
+	line.WriteString(" stage=")
+	line.WriteString(stage.name())
+	if email != "" {
+		line.WriteString(" email=")
+		line.WriteString(email)
+	}
+	if hd != "" {
+		line.WriteString(" hd=")
+		line.WriteString(hd)
+	}
+	line.WriteString(" reference=")
+	line.WriteString(reference)
+	logger.Print(line.String())
 	return reference
 }
 
@@ -233,8 +311,8 @@ type pinnedIdentities struct {
 	Accounts map[string]pinnedIdentity `json:"accounts"`
 }
 type googleIdentity struct {
-	email, subject string
-	expires        time.Time
+	email, subject, hd string
+	expires            time.Time
 }
 
 func loadGoogle(path, origin string) (*googleAuth, error) {
@@ -390,18 +468,18 @@ func (g *googleAuth) cancel(r *http.Request) string {
 func (a *app) googleStart(w http.ResponseWriter, r *http.Request) {
 	member := r.URL.Path == "/auth/google/member/start"
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
-		a.googleRejected(w, r, googleStartOrigin, member)
+		a.googleRejected(w, r, googleStartOrigin, member, googleDiagnosticDetail{})
 		return
 	}
 	g := a.google
 	if !g.permitStart(r) {
-		a.googleRejected(w, r, googleStartBudget, member)
+		a.googleRejected(w, r, googleStartBudget, member, googleDiagnosticDetail{})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	if err := g.metadata(ctx); err != nil {
-		a.googleRejected(w, r, googleDiscovery, member)
+		a.googleRejected(w, r, googleDiscovery, member, googleDiagnosticDetail{})
 		return
 	}
 	g.cancel(r)
@@ -415,7 +493,7 @@ func (a *app) googleStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(g.flows) >= 1024 {
 		g.mu.Unlock()
-		a.googleRejected(w, r, googleStartCapacity, member)
+		a.googleRejected(w, r, googleStartCapacity, member, googleDiagnosticDetail{})
 		return
 	}
 	g.flows[state] = &googleFlow{bindingHash: sha256.Sum256([]byte(binding)), nonce: nonce, verifier: verifier, expires: now.Add(googleFlowTTL), member: member}
@@ -463,8 +541,8 @@ func (g *googleAuth) consume(r *http.Request) (*googleFlow, googleDiagnostic) {
 	flow.used = true // Single-use even if provider exchange or claims fail.
 	return flow, googleOK
 }
-func (a *app) googleRejected(w http.ResponseWriter, r *http.Request, stage googleDiagnostic, member bool) {
-	reference := a.google.diagnose(stage)
+func (a *app) googleRejected(w http.ResponseWriter, r *http.Request, stage googleDiagnostic, member bool, detail googleDiagnosticDetail) {
+	reference := a.google.diagnose(stage, member, detail)
 	// Only fixed, non-sensitive outcomes reach the browser. Never copy callback
 	// parameters, provider errors or identity claims into the destination.
 	reason := "not-accepted"
@@ -566,37 +644,39 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 	g.flowCookie(w, "", -1)
 	member := flow != nil && flow.member
 	if rejection != googleOK {
-		a.googleRejected(w, r, rejection, member)
+		a.googleRejected(w, r, rejection, member, googleDiagnosticDetail{})
 		return
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || len(query["code"]) != 1 || query.Get("code") == "" || len(query.Get("code")) > 4096 || strings.ContainsAny(query.Get("code"), "\x00\r\n") || len(query["error"]) != 0 || (len(query["iss"]) != 0 && (len(query["iss"]) != 1 || query.Get("iss") != g.provider.issuer)) {
-		a.googleRejected(w, r, googleCallbackQuery, member)
+		a.googleRejected(w, r, googleCallbackQuery, member, googleDiagnosticDetail{})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 	defer cancel()
 	identity, err := g.exchange(ctx, query.Get("code"), flow)
 	if err != nil {
-		// Never print provider errors, codes, ID tokens or rejected identities.
-		a.googleRejected(w, r, googleErrorStage(err), member)
+		// Never print provider errors, codes, ID tokens or secrets.
+		stage, detail := googleErrorInfo(err)
+		a.googleRejected(w, r, stage, member, detail)
 		return
 	}
+	detail := googleDiagnosticDetail{email: identity.email, hd: identity.hd}
 	g.mu.Lock()
 	if flow.cancelled || !time.Now().Before(flow.expires) {
 		cancelled := flow.cancelled
 		g.mu.Unlock()
 		if cancelled {
-			a.googleRejected(w, r, googleTransactionCancelled, member)
+			a.googleRejected(w, r, googleTransactionCancelled, member, detail)
 		} else {
-			a.googleRejected(w, r, googleTransactionExpired, member)
+			a.googleRejected(w, r, googleTransactionExpired, member, detail)
 		}
 		return
 	}
 	if !flow.member || g.allowed(identity.email) {
 		if err := g.pin(identity); err != nil {
 			g.mu.Unlock()
-			a.googleRejected(w, r, googleIdentityPin, member)
+			a.googleRejected(w, r, googleIdentityPin, member, detail)
 			return
 		}
 	}
@@ -604,7 +684,7 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 	// then has its own fixed lifetime, independent of the provider token.
 	if !identity.expires.After(time.Now()) {
 		g.mu.Unlock()
-		a.googleRejected(w, r, googleClaimsTime, member)
+		a.googleRejected(w, r, googleClaimsTime, member, detail)
 		return
 	}
 	if session, ok := a.issueRoleSession(w, identity.email, identity.subject, time.Now().Add(googleSessionTTL), flow.member); ok {
@@ -621,7 +701,7 @@ func (a *app) googleCallback(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, destination, http.StatusSeeOther)
 	} else {
 		g.mu.Unlock()
-		a.googleRejected(w, r, googleSessionIssue, member)
+		a.googleRejected(w, r, googleSessionIssue, member, detail)
 	}
 }
 func (g *googleAuth) exchange(ctx context.Context, code string, flow *googleFlow) (googleIdentity, error) {
@@ -853,6 +933,9 @@ func (g *googleAuth) validateRoleIDToken(ctx context.Context, token, nonce strin
 		stage = googleClaimsJSON
 		return reject()
 	}
+	reject = func() (googleIdentity, error) {
+		return googleIdentity{}, googleErrorWithDetail(stage, c.Email, c.HostedDomain)
+	}
 	now := time.Now().Unix()
 	if c.Issuer != g.provider.issuer && !(g.provider.issuer == productionGoogle.issuer && c.Issuer == "accounts.google.com") {
 		stage = googleClaimsIssuer
@@ -918,7 +1001,7 @@ func (g *googleAuth) validateRoleIDToken(ctx context.Context, token, nonce strin
 	if c.Authorized != "" && c.Authorized != g.clientID {
 		return reject()
 	}
-	return googleIdentity{email: c.Email, subject: c.Subject, expires: time.Unix(c.Expires, 0)}, nil
+	return googleIdentity{email: c.Email, subject: c.Subject, hd: c.HostedDomain, expires: time.Unix(c.Expires, 0)}, nil
 }
 
 // Reject duplicate JSON members and deep/unbounded nesting before decoding

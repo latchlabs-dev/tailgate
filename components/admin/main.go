@@ -35,10 +35,11 @@ var assets embed.FS
 const maxResponse = 2 << 20
 
 type options struct {
-	assetInventoryFile string
-	listen, origin, upstream, keyFile, loginFile, configFile, googleFile             string
-	workflowFile, operationsFile, publicSite, configServiceFile                      string
-	deviceMetadataFile, deviceAuditFile, operatorSocket                              string
+	activityFile                                                                                string
+	assetInventoryFile                                                                          string
+	listen, origin, upstream, keyFile, loginFile, configFile, googleFile                        string
+	workflowFile, operationsFile, publicSite, configServiceFile                                 string
+	deviceMetadataFile, deviceAuditFile, operatorSocket                                         string
 	verifyLease, withdrawOnly, demo, writes, keyWrites, accessWrites, configWrites, trustRealIP bool
 }
 type session struct {
@@ -429,6 +430,10 @@ func (a *app) handler() http.Handler {
 			}
 			if s.member {
 				fail(w, 403, "Administrator access required")
+				return
+			}
+			if r.URL.Path == "/api/activity" {
+				a.activity(w, r)
 				return
 			}
 			if r.URL.Path == "/api/audit" {
@@ -1639,6 +1644,7 @@ func runOperatorCLI(o options, operatorFile string, operatorApply, offlineEmerge
 
 func main() {
 	var o options
+	o.activityFile = os.Getenv("TAILGATE_ACTIVITY_FILE")
 	var operatorFile, withdrawLedger string
 	var operatorApply, offlineEmergency bool
 	flag.StringVar(&operatorFile, "operator-request-file", "", "private reviewed access request; sent over --operator-socket or run offline with --offline-emergency")
