@@ -9868,6 +9868,67 @@ function buildAuditParams({ includePagination = true, format = "" } = {}) {
 function auditCategoryLabel(category) {
   return { access: "Access", bridge: "Bridge", device: "Device" }[category] || category || "Event";
 }
+function activityPage() {
+  const commands = location.hash === "#activity?view=commands";
+  const view = (name, hash, active) => el("a", {
+    href: hash, "aria-current": active ? "page" : null,
+  }, name);
+  const views = el("nav", { class: "tabs activity-views", "aria-label": "Activity type" },
+    view("Network flows", "#activity", !commands),
+    view("SSH programs", "#activity?view=commands", commands));
+  const search = el("input", {type:"search", "aria-label":"Search activity",
+    placeholder: commands ? "Account, program or session" : "Address, port or protocol"});
+  const summary = el("p", {class:"activity-summary", role:"status"});
+  const body = el("tbody");
+  const columns = commands
+    ? ["Time", "SSH account", "Session", "Program", "UID"]
+    : ["Window end", "Local endpoint", "Peer endpoint", "Protocol", "Sent (B)", "Received (B)"];
+  const table = el("table", {class:"audit-table"},
+    el("thead", {}, el("tr", {}, columns.map(name => el("th", {scope:"col"}, name)))), body);
+  let feed;
+  const draw = () => {
+    if (!feed) return;
+    const q = search.value.trim().toLowerCase();
+    const rows = (commands ? feed.commands : feed.flows).map(row => [
+      new Date(row.at).toLocaleString(),
+      ...(commands ? [row.account, row.session, row.program, row.uid]
+        : [row.local, row.peer, row.protocol, row.sent.toLocaleString(), row.received.toLocaleString()]),
+    ]).filter(row => row.join(" ").toLowerCase().includes(q));
+    summary.textContent = [feed.running ? feed.host : feed.host + " · Monitoring interrupted", rows.length + " records", "Updated " +
+      new Date(feed.updated).toLocaleTimeString()].join(" · ");
+    body.replaceChildren(...rows.map(row => el("tr", {}, row.map(value => el("td", {}, value)))));
+    if (!rows.length) body.append(el("tr", {}, el("td", {colspan:columns.length},
+      q ? "No matching records." : "No recent records for this view.")));
+  };
+  const load = async () => {
+    refresh.disabled = true;
+    summary.textContent = "Loading activity…";
+    try {
+      feed = await request("/api/activity");
+      draw();
+    } catch (error) {
+      feed = null;
+      body.replaceChildren();
+      summary.textContent = error.message || "Activity unavailable";
+    } finally {
+      refresh.disabled = false;
+    }
+  };
+  const refresh = button("Refresh", "secondary", load);
+  search.addEventListener("input", draw);
+  load();
+  return el("section", {class:"audit-page"}, preview(),
+    heading("Activity", "Up to 300 recent records per view from the past hour. Times use your local time zone.", refresh),
+    el("section", {class:"audit-card"}, views,
+      el("div", {class:"audit-toolbar"},
+        el("div", {class:"audit-toolbar-primary"},
+          el("div", {class:"search audit-search"}, search), summary),
+        el("p", {class:"activity-note"}, commands
+          ? "Programs launched in Tailgate SSH sessions. Names may be shortened. Arguments, shell built-ins and terminal output are excluded. The proxy hides the original device."
+          : "IPv4 TCP and UDP counters for each five-second window. Local and peer identify endpoints, not which side opened the connection.")),
+      el("div", {class:"table-scroll audit-table-scroll"}, table)));
+}
+
 function auditPage() {
   const hasInvalidDateRange = () =>
     auditRange === "custom" && Boolean(auditFrom && auditTo && auditFrom > auditTo);
@@ -10207,7 +10268,7 @@ function parseRoute() {
       }
     }
   }
-  const page = ["machines", "users", "services", "access", "bridge", "dns", "settings", "audit"].includes(name)
+  const page = ["machines", "users", "services", "access", "bridge", "dns", "settings", "activity", "audit"].includes(name)
     ? name
     : "machines";
   return { page, params };
@@ -10257,7 +10318,7 @@ function render() {
     () => {
       main.replaceChildren(
         ...(alerts ? [alerts] : []),
-        { machines, users, services, access, bridge, dns, settings, audit: auditPage }[page](),
+        { machines, users, services, access, bridge, dns, settings, activity: activityPage, audit: auditPage }[page](),
       );
     },
     { fallback: main, pending },
