@@ -3990,3 +3990,7 @@ tr.row-disabled td strong {
     justify-content: flex-start;
   }
 }
+
+.activity-views { padding-inline: 16px; border-bottom: 1px solid var(--line); }
+.activity-summary, .activity-note { color: var(--text-muted); font-size: 13px; line-height: 1.5; margin: 0; }
+.activity-summary { font-variant-numeric: tabular-nums; }
