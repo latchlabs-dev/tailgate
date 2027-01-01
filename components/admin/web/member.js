@@ -69,7 +69,6 @@ async function api(path, payload, logout = false) {
       body: payload === undefined ? undefined : JSON.stringify(payload),
       signal: controller.signal
     });
-    const result = await response.json();
     if (!logout && generation !== epoch) throw new StaleRequest();
     if (response.status === 401) {
       signedIn = false; csrf = ""; lastData = null; flashMessage = ""; epoch++; clearTimeout(timer); hideToast();
@@ -79,7 +78,29 @@ async function api(path, payload, logout = false) {
       for (const request of pending) request.abort();
       pending.clear(); showLogin(); throw new StaleRequest();
     }
-    if (!response.ok) throw new Error(result.error || "Please try again.");
+    const contentType = response.headers?.get?.("Content-Type") || "";
+    const expectsJSON = !contentType || /\bjson\b/i.test(contentType);
+    let result = null;
+    let parsedJSON = false;
+    if (expectsJSON) {
+      try {
+        result = await response.json();
+        parsedJSON = true;
+      } catch {
+        result = null;
+      }
+    }
+    if (!logout && generation !== epoch) throw new StaleRequest();
+    if (!response.ok) {
+      const serverError =
+        result && typeof result === "object" && typeof result.error === "string"
+          ? result.error
+          : "";
+      throw new Error(serverError || `Request failed (HTTP ${response.status})`);
+    }
+    if (!parsedJSON) {
+      throw new Error(`Unexpected response from server (HTTP ${response.status})`);
+    }
     return result;
   } finally { pending.delete(controller); }
 }

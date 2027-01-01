@@ -954,6 +954,9 @@ main.login-shell {
   margin-top: 17px;
   width: 100%;
 }
+.login .quiet {
+  margin-top: 10px;
+}
 .login .google-signin {
   width: 177px;
   height: 40px;
